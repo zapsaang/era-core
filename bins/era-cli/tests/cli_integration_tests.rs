@@ -1019,11 +1019,12 @@ fn test_repack_preserves_content() {
 // ===========================================================================
 
 #[test]
-fn test_empty_password_works() {
+fn test_empty_password_is_rejected() {
+    // A security fix: an empty password (e.g. an unset $PASSWORD in a script)
+    // must never silently produce an unprotected archive.
     let temp = TempDir::new().unwrap();
     let input = create_test_file(temp.path(), "empty_pw.txt", b"empty password test");
     let archive = temp.path().join("empty_pw.era");
-    let out_dir = temp.path().join("out");
 
     era_cmd()
         .args([
@@ -1035,24 +1036,11 @@ fn test_empty_password_works() {
             "",
         ])
         .assert()
-        .success();
+        .failure();
 
-    era_cmd()
-        .args([
-            "extract",
-            "--input",
-            archive.to_str().unwrap(),
-            "--output",
-            out_dir.to_str().unwrap(),
-            "--password",
-            "",
-        ])
-        .assert()
-        .success();
-
-    assert_eq!(
-        fs::read(out_dir.join("empty_pw.txt")).unwrap(),
-        b"empty password test"
+    assert!(
+        !archive.exists(),
+        "no archive may be created when the password is empty"
     );
 }
 
@@ -2420,7 +2408,7 @@ fn test_create_nonexistent_input_fails() {
 }
 
 #[test]
-fn test_create_output_to_existing_file_overwrites() {
+fn test_create_output_to_existing_file_overwrites_with_force() {
     let temp = TempDir::new().unwrap();
     let input_a = create_test_file(temp.path(), "file_a.txt", b"content A");
     let input_b = create_test_file(temp.path(), "file_b.txt", b"content B");
@@ -2439,6 +2427,8 @@ fn test_create_output_to_existing_file_overwrites() {
         .assert()
         .success();
 
+    // Overwriting is an explicit opt-in now; the silent-overwrite behaviour was
+    // removed because it destroyed the previous archive on failure.
     era_cmd()
         .args([
             "create",
@@ -2447,6 +2437,7 @@ fn test_create_output_to_existing_file_overwrites() {
             archive.to_str().unwrap(),
             "--password",
             "pwd",
+            "--force",
         ])
         .assert()
         .success();

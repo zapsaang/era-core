@@ -134,6 +134,7 @@ fn t3d_output_without_era_extension_inside_input_dir_excludes_self() {
             archive_base.to_str().unwrap(),
             "--password",
             "pwd",
+            "--force",
         ])
         .assert()
         .success();

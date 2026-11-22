@@ -421,11 +421,11 @@ mod auth_mode_tests {
     }
 
     #[test]
-    fn test_password_empty_string() {
+    fn test_password_empty_string_is_rejected_on_create() {
+        // Security contract: an empty password must not create an archive.
         let temp = TempDir::new().unwrap();
         let input = create_test_file(temp.path(), "empty_pw.txt", b"empty password test");
         let archive = temp.path().join("empty_pw.era");
-        let out_dir = temp.path().join("out");
 
         era_cmd()
             .args([
@@ -437,24 +437,11 @@ mod auth_mode_tests {
                 "",
             ])
             .assert()
-            .success();
+            .failure();
 
-        era_cmd()
-            .args([
-                "extract",
-                "--input",
-                archive.to_str().unwrap(),
-                "--output",
-                out_dir.to_str().unwrap(),
-                "--password",
-                "",
-            ])
-            .assert()
-            .success();
-
-        assert_eq!(
-            fs::read(out_dir.join("empty_pw.txt")).unwrap(),
-            b"empty password test"
+        assert!(
+            !archive.exists(),
+            "rejected create must not leave an archive"
         );
     }
 
@@ -5066,11 +5053,11 @@ mod regression_tests {
     }
 
     #[test]
-    fn test_regression_empty_password() {
+    fn test_regression_empty_password_is_rejected() {
+        // Security contract: an empty password must not create an archive.
         let temp = TempDir::new().unwrap();
         let input = create_test_file(temp.path(), "reg_ep.txt", b"empty password regression");
         let archive = temp.path().join("reg_ep.era");
-        let out_dir = temp.path().join("out");
 
         era_cmd()
             .args([
@@ -5082,24 +5069,11 @@ mod regression_tests {
                 "",
             ])
             .assert()
-            .success();
+            .failure();
 
-        era_cmd()
-            .args([
-                "extract",
-                "--input",
-                archive.to_str().unwrap(),
-                "--output",
-                out_dir.to_str().unwrap(),
-                "--password",
-                "",
-            ])
-            .assert()
-            .success();
-
-        assert_eq!(
-            fs::read(out_dir.join("reg_ep.txt")).unwrap(),
-            b"empty password regression"
+        assert!(
+            !archive.exists(),
+            "rejected create must not leave an archive"
         );
     }
 
@@ -5285,6 +5259,7 @@ mod stress_edge_case_tests {
                     archive.to_str().unwrap(),
                     "--password",
                     "pwd",
+                    "--force",
                 ])
                 .assert()
                 .success();
