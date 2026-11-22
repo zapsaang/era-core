@@ -427,6 +427,13 @@ fn apply_config_overrides(
     if config.packing.k_factor == 0 {
         anyhow::bail!("Packing k-factor must be >= 1");
     }
+    if config.packing.k_factor > era_common::MAX_PACKING_K_FACTOR {
+        anyhow::bail!(
+            "Packing k-factor must be <= {} (got {})",
+            era_common::MAX_PACKING_K_FACTOR,
+            config.packing.k_factor
+        );
+    }
     if config.packing.flush_threshold == 0 || config.packing.flush_threshold > 100 {
         anyhow::bail!(
             "Packing flush threshold must be between 1 and 100 (got {})",
@@ -475,6 +482,8 @@ pub struct CreateArgs<'a> {
     pub compact: bool,
     /// Skip symbolic links found while walking directories instead of failing.
     pub skip_symlinks: bool,
+    /// Replace an existing archive at `output` instead of refusing.
+    pub force: bool,
 }
 
 fn validate_and_register_create_entry(
@@ -712,7 +721,16 @@ pub async fn create(args: CreateArgs<'_>) -> Result<()> {
         block_target_size,
         compact,
         skip_symlinks,
+        force,
     } = args;
+
+    // SECURITY: an empty password would silently create an unprotected archive
+    // (e.g. an unset $PASSWORD in a script). The engine tolerates it for tests,
+    // the CLI must not.
+    if passwords.iter().any(|password| password.is_empty()) {
+        anyhow::bail!("Password must not be empty");
+    }
+
     let mut config = if let Some(path) = config_path {
         info!("Loading configuration from: {}", path.display());
         let content = std::fs::read_to_string(path)
@@ -879,6 +897,15 @@ pub async fn create(args: CreateArgs<'_>) -> Result<()> {
         .filter(|p| p.exists())
         .cloned()
         .collect();
+    // DATA SAFETY: create used to truncate an existing archive in place with no
+    // prompt, backup or atomic replace. Refuse by default; --force is explicit.
+    if !preexisting_volumes.is_empty() && !force {
+        anyhow::bail!(
+            "Archive output already exists ({} volume file(s) for {}); refusing to overwrite it. Use --force to replace it or choose a different --output.",
+            preexisting_volumes.len(),
+            output.display()
+        );
+    }
     let collected_inputs = collect_create_inputs(inputs, &excluded_paths, skip_symlinks)?;
     if !collected_inputs.skipped_symlinks.is_empty() {
         let count = collected_inputs.skipped_symlinks.len();
@@ -2364,6 +2391,7 @@ mod tests {
             block_target_size: None,
             compact: false,
             skip_symlinks: false,
+            force: false,
         })
         .await
         .expect("hybrid create should succeed");
@@ -2409,6 +2437,7 @@ mod tests {
             block_target_size: None,
             compact: false,
             skip_symlinks: false,
+            force: false,
         })
         .await
         .unwrap();
@@ -2446,6 +2475,7 @@ mod tests {
             block_target_size: None,
             compact: false,
             skip_symlinks: false,
+            force: false,
         })
         .await
         .expect_err("4 volumes for 4+2 should fail");
@@ -2486,6 +2516,7 @@ mod tests {
             block_target_size: None,
             compact: false,
             skip_symlinks: false,
+            force: false,
         })
         .await
         .expect_err("max_volume_size below 1 MiB should fail");
@@ -2577,6 +2608,7 @@ mod tests {
             block_target_size: Some(64 * 1024),
             compact: false,
             skip_symlinks: false,
+            force: false,
         })
         .await
         .unwrap();
@@ -2628,6 +2660,7 @@ mod tests {
             block_target_size: None,
             compact: false,
             skip_symlinks: false,
+            force: false,
         })
         .await
         .unwrap();

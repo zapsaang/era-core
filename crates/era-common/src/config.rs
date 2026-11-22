@@ -222,6 +222,42 @@ pub struct PackingConfig {
     pub flush_threshold: usize,
 }
 
+/// Hard upper bound for the packing k-factor (number of active bins).
+///
+/// The packer allocates one bin state per k unit, and the value can arrive from
+/// an untrusted archive header (append) or CLI/config input, so it must be
+/// bounded before any allocation. 4096 bins is far above any sane configuration
+/// (default 8, compact preset 32).
+pub const MAX_PACKING_K_FACTOR: usize = 4096;
+
+impl PackingConfig {
+    /// Validate the packing configuration envelope.
+    ///
+    /// # Errors
+    /// Returns `EraError::InvalidConfig` when the k-factor is zero or above
+    /// [`MAX_PACKING_K_FACTOR`], or when the flush threshold is outside 1..=100.
+    pub fn validate(&self) -> crate::Result<()> {
+        if self.k_factor == 0 {
+            return Err(crate::EraError::InvalidConfig(
+                "Packing k-factor must be >= 1".into(),
+            ));
+        }
+        if self.k_factor > MAX_PACKING_K_FACTOR {
+            return Err(crate::EraError::InvalidConfig(format!(
+                "Packing k-factor {} exceeds maximum {MAX_PACKING_K_FACTOR}",
+                self.k_factor
+            )));
+        }
+        if self.flush_threshold == 0 || self.flush_threshold > 100 {
+            return Err(crate::EraError::InvalidConfig(format!(
+                "Packing flush threshold must be between 1 and 100 (got {})",
+                self.flush_threshold
+            )));
+        }
+        Ok(())
+    }
+}
+
 impl Default for PackingConfig {
     fn default() -> Self {
         Self {

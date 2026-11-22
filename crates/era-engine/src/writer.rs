@@ -464,6 +464,10 @@ impl ArchiveWriterBuilder {
     /// Build the archive writer
     pub async fn build(self) -> Result<ArchiveWriter> {
         use rand::RngCore as _;
+        // SECURITY/ROBUSTNESS: bound packing parameters before any pipeline stage
+        // allocates per-k bin state (CLI/config and append-header values are both
+        // checked here).
+        self.config.packing.validate()?;
         let output_preexisted = tokio::fs::try_exists(&self.output_path).await?;
         let append_to_existing = self.append_existing && output_preexisted;
         if !append_to_existing {
@@ -3287,6 +3291,34 @@ mod tests {
             .unwrap();
 
         assert_eq!(writer.packing.bin_count(), 3);
+    }
+
+    #[tokio::test]
+    async fn test_builder_rejects_out_of_range_packing_k_factor_before_allocation() {
+        // Regression for the CLI crash: `--packing-k 1000000000000000` used to
+        // reach StagingPool::new and abort on a 32 PB allocation.
+        let temp_dir = TempDir::new().unwrap();
+        let archive_path = temp_dir.path().join("packing_k_too_large.era");
+        let mut config = ArchiveConfig::default();
+        config.packing.k_factor = era_common::MAX_PACKING_K_FACTOR + 1;
+
+        let err = match ArchiveWriter::builder(&archive_path)
+            .password("test_password")
+            .config(config)
+            .build()
+            .await
+        {
+            Ok(_) => panic!("k-factor above the bound must be rejected"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, era_common::EraError::InvalidConfig(_)),
+            "{err:?}"
+        );
+        assert!(
+            !archive_path.exists(),
+            "a rejected build must not create the archive file"
+        );
     }
 
     #[tokio::test]

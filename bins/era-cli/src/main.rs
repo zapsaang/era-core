@@ -171,6 +171,11 @@ enum Commands {
         /// links named explicitly as inputs are still followed.
         #[arg(long)]
         skip_symlinks: bool,
+
+        /// Replace an existing archive at --output.
+        /// Without this flag, create refuses to touch an existing archive.
+        #[arg(long)]
+        force: bool,
     },
 
     /// Extract files from an ERA archive
@@ -567,6 +572,7 @@ async fn main() -> anyhow::Result<()> {
             block_target_size,
             compact,
             skip_symlinks,
+            force,
         } => {
             commands::create(commands::CreateArgs {
                 inputs: &input,
@@ -590,6 +596,7 @@ async fn main() -> anyhow::Result<()> {
                 block_target_size,
                 compact,
                 skip_symlinks,
+                force,
             })
             .await
         }

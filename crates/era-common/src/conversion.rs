@@ -58,7 +58,7 @@ impl TryFrom<proto::ArchiveConfig> for ArchiveConfig {
             packing: proto
                 .packing
                 .ok_or_else(|| crate::EraError::CorruptedHeader("Missing packing config".into()))?
-                .into(),
+                .try_into()?,
         })
     }
 }
@@ -496,12 +496,19 @@ impl From<PackingConfig> for proto::PackingConfig {
     }
 }
 
-impl From<proto::PackingConfig> for PackingConfig {
-    fn from(proto: proto::PackingConfig) -> Self {
-        Self {
+impl TryFrom<proto::PackingConfig> for PackingConfig {
+    type Error = crate::EraError;
+
+    fn try_from(proto: proto::PackingConfig) -> Result<Self, Self::Error> {
+        let parsed = Self {
             k_factor: proto.k_factor as usize,
             flush_threshold: proto.flush_threshold as usize,
-        }
+        };
+        // Untrusted header/config values: reject before any packer allocation.
+        parsed.validate().map_err(|e| {
+            crate::EraError::Deserialization(format!("invalid packing configuration: {e}"))
+        })?;
+        Ok(parsed)
     }
 }
 
@@ -602,5 +609,43 @@ mod tests {
         let parsed = ErasureBlockInfo::try_from(valid).unwrap();
         assert_eq!(parsed.data_shards, 4);
         assert_eq!(parsed.parity_shards, 2);
+    }
+
+    #[test]
+    fn packing_config_rejects_out_of_range_proto_values() {
+        let valid = proto::PackingConfig {
+            k_factor: 8,
+            flush_threshold: 95,
+        };
+        let parsed = PackingConfig::try_from(valid).expect("default packing config must be valid");
+        assert_eq!(parsed.k_factor, 8);
+
+        let invalid = [
+            proto::PackingConfig {
+                k_factor: 0,
+                flush_threshold: 95,
+            },
+            proto::PackingConfig {
+                k_factor: u32::MAX,
+                flush_threshold: 95,
+            },
+            proto::PackingConfig {
+                k_factor: 8,
+                flush_threshold: 0,
+            },
+            proto::PackingConfig {
+                k_factor: 8,
+                flush_threshold: 101,
+            },
+        ];
+        for case in invalid {
+            let err = PackingConfig::try_from(case).expect_err(&format!(
+                "out-of-range packing config must be rejected: {case:?}"
+            ));
+            assert!(
+                matches!(err, crate::EraError::Deserialization(_)),
+                "{err:?}"
+            );
+        }
     }
 }
