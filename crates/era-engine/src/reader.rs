@@ -2652,15 +2652,27 @@ impl ArchiveReader {
                 // Restore mtime and xattrs BEFORE permissions, because a read-only
                 // mode (e.g. 0444) would prevent subsequent write operations.
                 if let Some(mtime_secs) = entry.mtime {
-                    let target_time = std::time::SystemTime::UNIX_EPOCH
-                        + std::time::Duration::from_secs(mtime_secs);
-                    let times = std::fs::FileTimes::new().set_modified(target_time);
-                    if let Err(e) = file.set_times(times) {
-                        warn!(
-                            "Failed to restore mtime for {}: {}",
-                            output_path.display(),
-                            e
-                        );
+                    // Untrusted catalog timestamps may overflow SystemTime; do not
+                    // panic inside the blocking metadata task (the join error would
+                    // silently skip the remaining metadata for every entry).
+                    match std::time::SystemTime::UNIX_EPOCH
+                        .checked_add(std::time::Duration::from_secs(mtime_secs))
+                    {
+                        Some(target_time) => {
+                            let times = std::fs::FileTimes::new().set_modified(target_time);
+                            if let Err(e) = file.set_times(times) {
+                                warn!(
+                                    "Failed to restore mtime for {}: {}",
+                                    output_path.display(),
+                                    e
+                                );
+                            }
+                        }
+                        None => warn!(
+                            "Refusing out-of-range mtime {} for {}",
+                            mtime_secs,
+                            output_path.display()
+                        ),
                     }
                 }
 
@@ -4386,6 +4398,43 @@ mod tests {
                 .any(|e| e.contains("declares unreasonable size")),
             "verify must reject unreasonable declared size symmetrically with extract, got errors: {:?}",
             verify_stats.errors
+        );
+    }
+
+    #[tokio::test]
+    async fn apply_extracted_metadata_survives_out_of_range_mtime_and_continues() {
+        let temp_dir = TempDir::new().unwrap();
+        let out_dir = temp_dir.path().join("out");
+        fs::create_dir_all(&out_dir).unwrap();
+
+        let overflow_path = out_dir.join("overflow.bin");
+        fs::write(&overflow_path, b"a").unwrap();
+        let normal_path = out_dir.join("normal.bin");
+        fs::write(&normal_path, b"b").unwrap();
+
+        let mut overflow = FileEntry::file(PathBuf::from("overflow.bin"), 1);
+        overflow.mtime = Some(u64::MAX);
+        let mut normal = FileEntry::file(PathBuf::from("normal.bin"), 1);
+        normal.mtime = Some(1_000_000);
+
+        // A u64::MAX timestamp would overflow SystemTime; the metadata task must
+        // skip that entry instead of panicking (which would abort the whole batch
+        // and silently drop the remaining entries' metadata).
+        ArchiveReader::apply_extracted_metadata(
+            vec![overflow, normal],
+            &out_dir,
+            &[overflow_path, normal_path.clone()],
+        )
+        .await;
+
+        let restored = fs::metadata(&normal_path).unwrap().modified().unwrap();
+        let restored = restored
+            .duration_since(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap();
+        assert_eq!(
+            restored.as_secs(),
+            1_000_000,
+            "metadata restore must continue after an out-of-range timestamp"
         );
     }
 
