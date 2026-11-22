@@ -66,6 +66,13 @@ impl AuthProvider for PasswordProvider {
             parallelism: archived.kdf_parallelism.into(),
             // Output length is implicit 32
         };
+        // SECURITY: these parameters come from the unauthenticated archive header.
+        // Bound them before Argon2 can allocate attacker-chosen amounts of memory.
+        kdf_params.validate().map_err(|e| {
+            EraError::CorruptedHeader(format!(
+                "invalid password KDF parameters in recipient slot: {e}"
+            ))
+        })?;
 
         let salt = Salt::from_bytes(archived.salt);
 
@@ -187,5 +194,31 @@ mod tests {
     #[test]
     fn frozen_aad_mk_wrap() {
         assert_eq!(MK_WRAP_AAD_DOMAIN, b"ERA_MK_WRAP_v8.1");
+    }
+
+    #[test]
+    fn password_provider_rejects_unbounded_kdf_params_before_argon2() {
+        // SECURITY: the params blob is plaintext header data; a crafted archive
+        // must not be able to make the open path allocate attacker-chosen memory.
+        let params = PasswordSlotParams {
+            salt: [0x11; 16],
+            kdf_memory_cost: u32::MAX,
+            kdf_time_cost: 1,
+            kdf_parallelism: 1,
+        };
+        let params_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&params)
+            .expect("serialize password slot params")
+            .to_vec();
+        let slot = RecipientSlot::new(
+            RecipientType::Argon2idPassword,
+            None,
+            params_bytes,
+            vec![0u8; 24 + 16],
+        );
+        let provider = PasswordProvider::new("correct horse battery staple".to_string());
+        let err = provider
+            .try_unlock(&slot)
+            .expect_err("unbounded KDF params must be rejected before derivation");
+        assert!(matches!(err, EraError::CorruptedHeader(_)), "{err:?}");
     }
 }

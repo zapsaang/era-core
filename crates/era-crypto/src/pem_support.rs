@@ -423,6 +423,13 @@ fn decrypt_hybrid_key_file(payload: &[u8], password: &str) -> Result<zeroize::Ze
         time_cost: read_u32(9..13)?,
         parallelism: read_u32(13..17)?,
     };
+    // SECURITY: the KDF costs come from an untrusted PEM container and are used
+    // before the container is authenticated; bound them before deriving.
+    kdf_params.validate().map_err(|e| {
+        EraError::InvalidFormat(format!(
+            "encrypted hybrid key file has out-of-bounds KDF parameters: {e}"
+        ))
+    })?;
 
     let salt_bytes: [u8; 16] = payload[17..33]
         .try_into()
@@ -853,5 +860,24 @@ mod tests {
         let _ = std::fs::remove_file(&openssh_key);
         let _ = std::fs::remove_file(openssh_key.with_extension("pub"));
         let _ = std::fs::remove_dir(&temp_dir);
+    }
+
+    #[test]
+    fn encrypted_hybrid_key_file_rejects_unbounded_kdf_params_before_argon2() {
+        // SECURITY: the KDF costs are read from the untrusted container header and
+        // used before the AEAD tag authenticates anything.
+        let mut payload = Vec::with_capacity(HYBRID_KEY_FILE_HEADER_LEN + 16);
+        payload.extend_from_slice(HYBRID_KEY_FILE_MAGIC);
+        payload.push(HYBRID_KEY_FILE_VERSION);
+        payload.extend_from_slice(&u32::MAX.to_le_bytes()); // memory_cost KiB
+        payload.extend_from_slice(&1u32.to_le_bytes()); // time_cost
+        payload.extend_from_slice(&1u32.to_le_bytes()); // parallelism
+        payload.extend_from_slice(&[0x22; 16]); // salt
+        payload.extend_from_slice(&[0x33; 24]); // nonce
+        payload.extend_from_slice(&[0u8; 16]); // AEAD tag/ciphertext
+
+        let err = decrypt_hybrid_key_file(&payload, "password")
+            .expect_err("out-of-bounds KDF params must be rejected before derivation");
+        assert!(matches!(err, EraError::InvalidFormat(_)), "{err:?}");
     }
 }

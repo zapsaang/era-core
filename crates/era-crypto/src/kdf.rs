@@ -20,6 +20,19 @@ pub struct KdfParams {
     pub parallelism: u32,
 }
 
+/// Hard upper bounds for KDF parameters that arrive from untrusted storage
+/// (archive headers, PEM containers) or user configuration.
+///
+/// Argon2 allocates `memory_cost` KiB up front and spins for `time_cost`
+/// iterations, so an attacker-supplied value can otherwise turn archive-open
+/// into a multi-terabyte allocation or an unbounded CPU burn *before* the
+/// archive is authenticated. These bounds are intentionally generous for real
+/// archives (production profile is 256 MiB / t=3 / p=4) while keeping the
+/// worst case bounded.
+pub const MAX_KDF_MEMORY_COST_KIB: u32 = 1024 * 1024; // 1 GiB
+pub const MAX_KDF_TIME_COST: u32 = 64;
+pub const MAX_KDF_PARALLELISM: u32 = 16;
+
 impl Default for KdfParams {
     fn default() -> Self {
         Self {
@@ -54,10 +67,52 @@ impl KdfParams {
             parallelism: 4,
         }
     }
+
+    /// Validate that the parameters are inside the supported, safe envelope.
+    ///
+    /// Callers MUST validate parameters that come from untrusted input before
+    /// running Argon2; `derive_key` also calls this as defence in depth.
+    ///
+    /// # Errors
+    /// Returns `EraError::InvalidKey` when any parameter is zero, exceeds the
+    /// documented maximum, or violates Argon2's `m_cost >= 8 * p_cost` rule.
+    pub fn validate(&self) -> Result<()> {
+        if self.parallelism == 0 || self.parallelism > MAX_KDF_PARALLELISM {
+            return Err(EraError::InvalidKey(format!(
+                "KDF parallelism {} is out of bounds [1..={MAX_KDF_PARALLELISM}]",
+                self.parallelism
+            )));
+        }
+        if self.time_cost == 0 || self.time_cost > MAX_KDF_TIME_COST {
+            return Err(EraError::InvalidKey(format!(
+                "KDF time_cost {} is out of bounds [1..={MAX_KDF_TIME_COST}]",
+                self.time_cost
+            )));
+        }
+        if self.memory_cost > MAX_KDF_MEMORY_COST_KIB {
+            return Err(EraError::InvalidKey(format!(
+                "KDF memory_cost {} KiB exceeds maximum {MAX_KDF_MEMORY_COST_KIB} KiB",
+                self.memory_cost
+            )));
+        }
+        let min_memory = self.parallelism.checked_mul(8).ok_or_else(|| {
+            EraError::InvalidKey("KDF parallelism overflow while validating memory_cost".into())
+        })?;
+        if self.memory_cost < min_memory {
+            return Err(EraError::InvalidKey(format!(
+                "KDF memory_cost {} KiB is below the Argon2 minimum (8 * parallelism = {min_memory} KiB)",
+                self.memory_cost
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// Derive a key from a password using Argon2id
 pub fn derive_key(password: &[u8], salt: &Salt, params: &KdfParams) -> Result<DerivedKey> {
+    // Refuse attacker-controlled/absurd parameters before Argon2 allocates.
+    params.validate()?;
+
     let argon2_params = Params::new(
         params.memory_cost,
         params.time_cost,
@@ -230,5 +285,81 @@ mod tests {
         let mut d = a;
         d[15] = 0;
         assert!(!bool::from(a.ct_eq(&d)));
+    }
+
+    #[test]
+    fn kdf_params_validate_rejects_untrusted_extreme_costs() {
+        let valid = KdfParams::default();
+        valid.validate().expect("default parameters must be valid");
+
+        let invalid = [
+            KdfParams {
+                memory_cost: 0,
+                time_cost: 1,
+                parallelism: 1,
+            },
+            KdfParams {
+                memory_cost: MAX_KDF_MEMORY_COST_KIB + 1,
+                time_cost: 1,
+                parallelism: 1,
+            },
+            KdfParams {
+                memory_cost: u32::MAX,
+                time_cost: 1,
+                parallelism: 1,
+            },
+            KdfParams {
+                memory_cost: 1024,
+                time_cost: 0,
+                parallelism: 1,
+            },
+            KdfParams {
+                memory_cost: 1024,
+                time_cost: MAX_KDF_TIME_COST + 1,
+                parallelism: 1,
+            },
+            KdfParams {
+                memory_cost: 1024,
+                time_cost: u32::MAX,
+                parallelism: 1,
+            },
+            KdfParams {
+                memory_cost: 1024,
+                time_cost: 1,
+                parallelism: 0,
+            },
+            KdfParams {
+                memory_cost: 1024,
+                time_cost: 1,
+                parallelism: MAX_KDF_PARALLELISM + 1,
+            },
+            // Argon2 requires m_cost >= 8 * p_cost.
+            KdfParams {
+                memory_cost: 8,
+                time_cost: 1,
+                parallelism: 2,
+            },
+        ];
+        for params in invalid {
+            let err = params
+                .validate()
+                .expect_err(&format!("must reject {params:?}"));
+            assert!(matches!(err, EraError::InvalidKey(_)), "{err:?}");
+        }
+    }
+
+    #[test]
+    fn derive_key_rejects_oversized_memory_cost_before_argon2_allocates() {
+        // Regression for the pre-auth KDF DoS: an attacker-controlled cost of
+        // u32::MAX KiB would otherwise request a multi-terabyte allocation.
+        let salt = Salt::generate();
+        let params = KdfParams {
+            memory_cost: MAX_KDF_MEMORY_COST_KIB + 1,
+            time_cost: 1,
+            parallelism: 1,
+        };
+        let err = derive_key(b"password", &salt, &params)
+            .expect_err("oversized memory cost must be rejected before allocation");
+        assert!(matches!(err, EraError::InvalidKey(_)), "{err:?}");
     }
 }
