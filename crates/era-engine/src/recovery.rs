@@ -88,74 +88,11 @@ pub struct RecoveryStatus {
 /// allocates reader state). This is the same lightweight pattern used by
 /// `CheckpointManager::exists()`.
 async fn volume_has_checkpoint(archive_path: &Path) -> Result<bool> {
-    let path = archive_path.to_path_buf();
-    let footer_has_checkpoint = |footer: &era_volume::Footer| footer.last_checkpoint_offset() > 0;
-    tokio::task::spawn_blocking(move || -> Result<bool> {
-        use std::io::{Read, Seek, SeekFrom};
-
-        let metadata = std::fs::metadata(&path).map_err(EraError::Io)?;
-        let file_len = metadata.len();
-        if file_len < era_volume::FOOTER_SIZE as u64 {
-            return Ok(false);
-        }
-
-        let mut file = std::fs::File::open(&path).map_err(EraError::Io)?;
-
-        // Read primary footer (last FOOTER_SIZE bytes)
-        if file
-            .seek(SeekFrom::End(-(era_volume::FOOTER_SIZE as i64)))
-            .is_err()
-        {
-            return Err(EraError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "failed to seek to primary footer",
-            )));
-        }
-        let mut buf = [0u8; era_volume::FOOTER_SIZE];
-        if file.read_exact(&mut buf).is_err() {
-            return Err(EraError::Io(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "failed to read primary footer",
-            )));
-        }
-
-        match era_volume::Footer::from_bytes(&buf) {
-            Ok(footer) => Ok(footer_has_checkpoint(&footer)),
-            Err(_) => {
-                // Try backup footer at HEADER_SIZE offset
-                if file_len < (era_volume::HEADER_SIZE + era_volume::FOOTER_SIZE) as u64 {
-                    return Ok(false);
-                }
-                if file
-                    .seek(SeekFrom::Start(era_volume::HEADER_SIZE as u64))
-                    .is_err()
-                {
-                    return Err(EraError::Io(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "failed to seek to backup footer",
-                    )));
-                }
-                let mut backup_buf = [0u8; era_volume::FOOTER_SIZE];
-                if file.read_exact(&mut backup_buf).is_err() {
-                    return Err(EraError::Io(std::io::Error::new(
-                        std::io::ErrorKind::UnexpectedEof,
-                        "failed to read backup footer",
-                    )));
-                }
-                match era_volume::Footer::from_bytes(&backup_buf) {
-                    Ok(footer) => Ok(footer_has_checkpoint(&footer)),
-                    Err(_) => Ok(false),
-                }
-            }
-        }
-    })
-    .await
-    .unwrap_or_else(|e| {
-        Err(EraError::AsyncError(format!(
-            "volume_has_checkpoint task panicked: {}",
-            e
-        )))
-    })
+    Ok(
+        crate::checkpoint::CheckpointManager::find_checkpoint_volume(archive_path)
+            .await?
+            .is_some(),
+    )
 }
 
 /// Recovery manager for handling interrupted archive creation

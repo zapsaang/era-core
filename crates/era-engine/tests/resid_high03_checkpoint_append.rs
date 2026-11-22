@@ -475,6 +475,22 @@ async fn finalize_checkpoint_respects_max_volume_size_when_volume_near_full() {
         1024 * 1024
     );
 
+    // The durable checkpoint rotated to volume 1; every checkpoint-discovery
+    // entry point must find it there, not only in volume 0.
+    assert!(
+        era_engine::CheckpointManager::exists(&archive_path)
+            .await
+            .unwrap(),
+        "durable checkpoint in a rotated volume must be discovered by exists()"
+    );
+    let recovery_status = era_engine::RecoveryManager::analyze(&archive_path)
+        .await
+        .unwrap();
+    assert!(
+        recovery_status.checkpoint_exists,
+        "RecoveryManager::analyze must report the rotated-volume checkpoint"
+    );
+
     let mut reader = era_engine::ArchiveReader::open(&archive_path, PASSWORD)
         .await
         .unwrap();

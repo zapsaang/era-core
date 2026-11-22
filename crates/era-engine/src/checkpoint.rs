@@ -241,66 +241,92 @@ impl CheckpointManager {
         Self::load_or_create(archive_path)
     }
 
-    /// Check if a checkpoint exists by reading the volume footer.
+    /// Read a volume's primary footer, falling back to the backup footer copy at
+    /// `HEADER_SIZE` when the primary copy is unreadable.
+    fn read_volume_footer_sync(path: &Path) -> Option<era_volume::Footer> {
+        use std::io::{Read, Seek, SeekFrom};
+
+        let file_len = std::fs::metadata(path).ok()?.len();
+        if file_len < era_volume::FOOTER_SIZE as u64 {
+            return None;
+        }
+        let mut file = std::fs::File::open(path).ok()?;
+        let mut buf = [0u8; era_volume::FOOTER_SIZE];
+        if file
+            .seek(SeekFrom::End(-(era_volume::FOOTER_SIZE as i64)))
+            .is_ok()
+            && file.read_exact(&mut buf).is_ok()
+        {
+            if let Ok(footer) = era_volume::Footer::from_bytes(&buf) {
+                return Some(footer);
+            }
+        }
+        if file_len < (era_volume::HEADER_SIZE + era_volume::FOOTER_SIZE) as u64 {
+            return None;
+        }
+        if file
+            .seek(SeekFrom::Start(era_volume::HEADER_SIZE as u64))
+            .is_ok()
+            && file.read_exact(&mut buf).is_ok()
+        {
+            if let Ok(footer) = era_volume::Footer::from_bytes(&buf) {
+                return Some(footer);
+            }
+        }
+        None
+    }
+
+    /// Find the newest volume that carries a durable checkpoint.
     ///
-    /// Reads the archive file synchronously and checks if the footer's
-    /// `last_checkpoint_offset > 0`. Returns `false` if the file doesn't
-    /// exist, is too small, or has no valid footer.
-    pub async fn exists(archive_path: impl AsRef<Path>) -> Result<bool> {
-        let path = archive_path.as_ref().to_path_buf();
-        tokio::task::spawn_blocking(move || {
-            let metadata = match std::fs::metadata(&path) {
-                Ok(m) => m,
-                Err(_) => return false,
-            };
-            let file_len = metadata.len();
-            if file_len < era_volume::FOOTER_SIZE as u64 {
-                return false;
-            }
-            // Try reading the last FOOTER_SIZE bytes (primary footer location)
-            let mut file = match std::fs::File::open(&path) {
-                Ok(f) => f,
-                Err(_) => return false,
-            };
-            use std::io::{Read, Seek, SeekFrom};
-            if file
-                .seek(SeekFrom::End(-(era_volume::FOOTER_SIZE as i64)))
-                .is_err()
-            {
-                return false;
-            }
-            let mut buf = [0u8; era_volume::FOOTER_SIZE];
-            if file.read_exact(&mut buf).is_err() {
-                return false;
-            }
-            match era_volume::Footer::from_bytes(&buf) {
-                Ok(footer) => footer.last_checkpoint_offset() > 0,
-                Err(_) => {
-                    // Try backup footer at HEADER_SIZE offset
-                    if file_len < (era_volume::HEADER_SIZE + era_volume::FOOTER_SIZE) as u64 {
-                        return false;
-                    }
-                    if file
-                        .seek(SeekFrom::Start(era_volume::HEADER_SIZE as u64))
-                        .is_err()
-                    {
-                        return false;
-                    }
-                    let mut backup_buf = [0u8; era_volume::FOOTER_SIZE];
-                    if file.read_exact(&mut backup_buf).is_err() {
-                        return false;
-                    }
-                    match era_volume::Footer::from_bytes(&backup_buf) {
-                        Ok(footer) => footer.last_checkpoint_offset() > 0,
-                        Err(_) => false,
+    /// The writer commits checkpoints to the active volume slot, whose sequence can
+    /// be > 0 after rotation on multi-volume archives. Probing only volume 0 made
+    /// `exists()`/`load_from_durable_checkpoint()` silently miss those checkpoints
+    /// (and `RecoveryManager::analyze` report "no checkpoint"). Read volume 0's
+    /// header for `total_volumes`, then scan sequences newest-first.
+    pub(crate) async fn find_checkpoint_volume(
+        archive_path: &Path,
+    ) -> Result<Option<(std::path::PathBuf, era_volume::Footer)>> {
+        let archive_path = archive_path.to_path_buf();
+        tokio::task::spawn_blocking(
+            move || -> Result<Option<(std::path::PathBuf, era_volume::Footer)>> {
+                use std::io::Read;
+
+                let mut header_bytes = [0u8; era_volume::HEADER_SIZE];
+                let mut header_file = match std::fs::File::open(&archive_path) {
+                    Ok(file) => file,
+                    Err(_) => return Ok(None),
+                };
+                if header_file.read_exact(&mut header_bytes).is_err() {
+                    return Ok(None);
+                }
+                let total_volumes = match era_volume::SuperHeader::from_bytes(&header_bytes) {
+                    Ok(header) => header.total_volumes().max(1),
+                    Err(_) => 1,
+                };
+                for sequence in (0..total_volumes).rev() {
+                    let volume_path = era_volume::volume_path(&archive_path, sequence);
+                    if let Some(footer) = Self::read_volume_footer_sync(&volume_path) {
+                        if footer.last_checkpoint_offset() > 0 {
+                            return Ok(Some((volume_path, footer)));
+                        }
                     }
                 }
-            }
-        })
+                Ok(None)
+            },
+        )
         .await
-        .map_err(|e| {
-            EraError::CheckpointError(format!("Failed to check checkpoint existence: {}", e))
-        })
+        .map_err(|e| EraError::AsyncError(format!("checkpoint-volume scan task failed: {e}")))?
+    }
+
+    /// Check if a checkpoint exists anywhere in the archive.
+    ///
+    /// Scans volume footers newest-first so checkpoints that rotated to a
+    /// volume sequence > 0 are still discovered. Returns `false` if the file
+    /// doesn't exist, is too small, or has no valid footer/checkpoint.
+    pub async fn exists(archive_path: impl AsRef<Path>) -> Result<bool> {
+        Ok(Self::find_checkpoint_volume(archive_path.as_ref())
+            .await?
+            .is_some())
     }
 
     /// Load checkpoint from durable storage (for resume-state validation tests).
@@ -317,12 +343,18 @@ impl CheckpointManager {
         epoch_id: u32,
     ) -> Result<Self> {
         let archive_path = archive_path.as_ref();
+        let Some((checkpoint_path, _)) = Self::find_checkpoint_volume(archive_path).await? else {
+            return Ok(Self {
+                checkpoint: Checkpoint::new(0, 0, 0, 0, 0, std::collections::HashMap::new()),
+                archive_path: archive_path.to_path_buf(),
+            });
+        };
         let backend = era_storage::LocalStorageBackend::new(
-            archive_path
+            checkpoint_path
                 .parent()
                 .ok_or_else(|| EraError::InvalidFormat("Invalid archive path".to_string()))?,
         );
-        let file_name = archive_path
+        let file_name = checkpoint_path
             .file_name()
             .ok_or_else(|| EraError::InvalidFormat("Invalid archive file name".to_string()))?;
 
@@ -335,13 +367,6 @@ impl CheckpointManager {
             .footer()
             .ok_or_else(|| EraError::InvalidFormat("No footer found in archive".to_string()))?;
         let checkpoint_offset = footer.last_checkpoint_offset();
-
-        if checkpoint_offset == 0 {
-            return Ok(Self {
-                checkpoint: Checkpoint::new(0, 0, 0, 0, 0, std::collections::HashMap::new()),
-                archive_path: archive_path.to_path_buf(),
-            });
-        }
 
         let nonce_context = salt;
         // A footer block id of 0 means "absent" for legacy v2.x volumes; passing
