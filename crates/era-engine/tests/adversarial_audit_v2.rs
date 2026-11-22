@@ -461,17 +461,27 @@ fn v2_qual_12_small_file_packer_push_validates_state() {
 
 #[test]
 fn v2_qual_13_volume_has_checkpoint_not_using_unwrap_or_false() {
-    let source = include_str!("../src/recovery.rs");
+    // recovery::volume_has_checkpoint delegates to
+    // checkpoint::find_checkpoint_volume. The invariant is that a panicked
+    // background scan must surface as an error, not be collapsed to "false"
+    // (which would silently report "no checkpoint").
+    let source = include_str!("../src/checkpoint.rs");
     let start = source
-        .find("async fn volume_has_checkpoint")
-        .expect("volume_has_checkpoint exists");
+        .find("pub(crate) async fn find_checkpoint_volume")
+        .expect("find_checkpoint_volume exists");
     let end = source[start..]
-        .find("pub struct RecoveryManager")
+        .find("/// Read the checkpoint-bearing footer")
         .map(|p| start + p)
-        .expect("recovery manager marker");
+        .unwrap_or_else(|| (start + 2600).min(source.len()));
     let area = &source[start..end];
-    assert!(!area.contains("unwrap_or(false)"));
-    assert!(area.contains("unwrap_or_else"));
+    assert!(
+        !area.contains("unwrap_or(false)"),
+        "checkpoint discovery must not collapse scan failures to false"
+    );
+    assert!(
+        area.contains("map_err"),
+        "checkpoint discovery must propagate scan-task failures as errors"
+    );
 }
 
 #[test]
