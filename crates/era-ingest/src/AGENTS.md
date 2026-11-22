@@ -7,8 +7,8 @@ File ingestion, FastCDC content-defined chunking, and directory scanning. L3.
 | File | Lines | Purpose |
 |------|-------|---------|
 | `lib.rs` | 28 | Facade. Re-exports: Chunker, StreamingChunker, StreamingChunkerZeroCopy, DirectoryScanner, FileReader |
-| `chunker.rs` | 498 | FastCDC chunking (16KB-64KB-256KB) |
-| `chunker_zerocopy.rs` | 371 | `StreamingChunkerZeroCopy` — zero-copy streaming chunker |
+| `chunker.rs` | 477 | FastCDC chunking (16KB-64KB-256KB) |
+| `chunker_zerocopy.rs` | 387 | `StreamingChunkerZeroCopy` — zero-copy streaming chunker |
 | `entry.rs` | 477 | Ingest entry types: Catalog/FileEntry/ChunkRef |
 | `reader.rs` | 466 | FileReader/DirectoryScanner |
 | `acl.rs` | 226 | POSIX ACL handling, unix cfg-gated |

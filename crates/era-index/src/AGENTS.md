@@ -7,9 +7,9 @@ V2.1 embedded deduplication index. L3. Depends on era-common, era-crypto, era-st
 | File | LOC | Role |
 |------|----:|------|
 | `lib.rs` | 652 | Crate facade. Anomaly: inlines `IndexEntry`/`IndexPage`/`MetaIndex`/`PagePointer` type definitions instead of re-exporting from builder/reader. Flag if moving them. |
-| `reader.rs` | 1282 | IndexReader — Bloom + L1 MetaIndex + L2 page lookup, legacy fallback, cold recovery from volume (`recover_from_volume`) |
-| `store.rs` | 780 | Persists index as encrypted typed blocks in-volume |
-| `builder.rs` | 596 | IndexBuilder — constructs index from chunk hashes |
+| `reader.rs` | 1288 | IndexReader — Bloom + L1 MetaIndex + L2 page lookup, legacy fallback, cold recovery from volume (`recover_from_volume`) |
+| `store.rs` | 809 | Persists index as encrypted typed blocks in-volume |
+| `builder.rs` | 603 | IndexBuilder — constructs index from chunk hashes |
 | `chunk_index.rs` | 367 | ChunkIndex — redb-backed orchestrator across builder/reader/store |
 | `bloom_serde.rs` | 238 | Bloom filter serialization (rkyv zero-copy) |
 | `schema.rs` | 13 | Database schema (redb tables) |

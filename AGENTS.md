@@ -1,10 +1,10 @@
 # ERA-CORE KNOWLEDGE BASE
 
-**Generated:** 2026-11-22
-**Commit:** c12c976
+**Generated:** 2026-11-23
+**Commit:** f930fbd
 **Branch:** feat_fly
 
-Post-quantum encrypted archival storage engine in Rust. 3-layer envelope encryption, FastCDC chunking, Reed-Solomon erasure coding, Shamir's secret sharing. 147.6k LOC (55.4k src), 273 .rs files, 10 workspace members.
+Post-quantum encrypted archival storage engine in Rust. 3-layer envelope encryption, FastCDC chunking, Reed-Solomon erasure coding, Shamir's secret sharing. 148.4k LOC (55.9k src), 274 .rs files, 10 workspace members.
 
 ## STRUCTURE
 
@@ -12,7 +12,7 @@ Post-quantum encrypted archival storage engine in Rust. 3-layer envelope encrypt
 era-core/
 ├── bins/era-cli/        CLI (create/extract/list/info/verify/repair/repack/keygen) + tests/common harness
 ├── crates/
-│   ├── era-engine/      L4: archive orchestration, async pipeline (writer.rs 4586 LOC is the god object)
+│   ├── era-engine/      L4: archive orchestration, async pipeline (writer.rs 4618 LOC is the god object)
 │   ├── era-packing/     L3: k-Bounded Best-Fit MacroBlock packing
 │   ├── era-ingest/      L3: FastCDC chunking (16KB-64KB-256KB), DirectoryScanner
 │   ├── era-index/       L3: V2.1 embedded dedup (Bloom + L1/L2, redb ACID)

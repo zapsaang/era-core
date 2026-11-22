@@ -8,7 +8,7 @@ k-Bounded Best-Fit MacroBlock packing with resilient AEAD unpacking. L3.
 |------|-------|---------|
 | `lib.rs` | 56 | Facade. Re-exports: MacroBlockBuilder, SessionBlockBuilder, StagingPool, ResilientBlockUnpacker, BlockContext |
 | `builder.rs` | 370 | `MacroBlockBuilder`; `nonce_context` MUST be unique per archive |
-| `session_builder.rs` | 523 | `SessionBlockBuilder` — session-aware construction |
+| `session_builder.rs` | 828 | `SessionBlockBuilder` — session-aware construction |
 | `session_erasure_builder.rs` | 604 | Combined session + erasure builder |
 | `erasure_builder.rs` | 231 | Erasure-aware builder |
 | `unpacker.rs` | 369 | `ResilientBlockUnpacker` |
@@ -17,7 +17,7 @@ k-Bounded Best-Fit MacroBlock packing with resilient AEAD unpacking. L3.
 | `packed_chunk.rs` | 430 | Packed chunk types |
 | `resilient_aead.rs` | 415 | 4-tier corruption detection (see SECURITY; security contract, do not weaken) |
 | `block_codec.rs` | 233 | Block encoding helpers |
-| `stripe.rs` | 121 | Stripe layout math |
+| `stripe.rs` | 80 | Stripe layout math |
 | `test_helpers.rs` | 43 | #[cfg(test)] cross-crate fixtures: test_key/test_session/TEST_NONCE_CONTEXT — used by era-crypto tests |
 | `integration_performance_tests.rs` | 664 | FLAG: test file living in src/; #[cfg(test)]-gated (verified) — anomaly, keep gating |
 

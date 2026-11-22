@@ -7,12 +7,12 @@ Orchestration layer for archive create/extract/verify/repair/repack. This file o
 | File | Lines | Purpose |
 |------|------:|---------|
 | `lib.rs` | 90 | Crate facade. Re-exports archive APIs, iterators, checkpoint types, recovery, repair, and repack entrypoints. |
-| `writer.rs` | 4586 | Archive creation. MK generation, auth modes, VK wrapping, CDC→pack→encode→encrypt→volume. Append + create state machine. Stage split prevents further growth. |
-| `reader.rs` | 4486 | Archive extraction. Multi-volume discovery, VK unwrap, per-block HKDF key derivation, chunk reassembly. |
+| `writer.rs` | 4618 | Archive creation. MK generation, auth modes, VK wrapping, CDC→pack→encode→encrypt→volume. Append + create state machine. Stage split prevents further growth. |
+| `reader.rs` | 4535 | Archive extraction. Multi-volume discovery, VK unwrap, per-block HKDF key derivation, chunk reassembly. |
 | `block_iter.rs` | 1939 | 5 iterator types: `StandardBlockIterator`, `ErasureBlockIterator`, `SessionBlockIterator`, `MultiVolumeSessionBlockIterator`, `SessionErasureBlockIterator`. Virtual striping with `MAX_PROBE_ATTEMPTS = 256` (see `block_iter.rs:69`). |
 | `repair.rs` | 2339 | RS-based shard recovery. Scans volumes for CRC failures, reconstructs via Reed-Solomon, applies repairs on blocking pool. |
-| `checkpoint.rs` | 1156 | WAL-based binary checkpoints. V2.2+ stores as typed blocks in-volume. Canonical header scan fallback when `checkpoint_block_id` is omitted. `commit()`/`sync()` DEPRECATED in favor of `commit_to_volume()`. |
-| `recovery.rs` | 911 | Crash recovery: checkpoint detection, in-progress file tracking, resume logic. |
+| `checkpoint.rs` | 1248 | WAL-based binary checkpoints. V2.2+ stores as typed blocks in-volume. Canonical header scan fallback when `checkpoint_block_id` is omitted. `commit()`/`sync()` DEPRECATED in favor of `commit_to_volume()`. |
+| `recovery.rs` | 848 | Crash recovery: checkpoint detection, in-progress file tracking, resume logic. |
 | `write_pipeline.rs` | 662 | Pipeline orchestration: encryption→erasure buffering→volume→index stages. |
 | `volume_stage.rs` | 650 | Physical persistence and volume rotation. |
 | `chunk_processor.rs` | 1191 | Shared extraction/verification logic: MultiChunkState, path containment enforcement. |

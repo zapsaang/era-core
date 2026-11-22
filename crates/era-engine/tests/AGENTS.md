@@ -1,6 +1,6 @@
 # Engine Integration Tests
 
-52 Rust test files (~23.5k LOC) plus this `AGENTS.md` in the era-engine integration/audit surface. 279+ adversarial security audit tests. Per convention, files are grouped by role rather than enumerated individually.
+73 Rust test files (~30.5k LOC) plus this `AGENTS.md` in the era-engine integration/audit surface. 279+ adversarial security audit tests. Per convention, files are grouped by role rather than enumerated individually.
 
 ## Audit Suites (numbered rounds)
 

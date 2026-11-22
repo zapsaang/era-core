@@ -8,7 +8,7 @@ An encrypted archival storage engine written in Rust, featuring 3-layer envelope
 
 **Status**: Pre-alpha — API unstable, breaking changes expected. Not production-ready.
 
-**Last Verified**: 2026-11-22 (frozen code tree `feat_fly @ c12c976`) — `cargo test --release --locked --workspace` under `ulimit -n 1024`: 2989 passed, 0 failed, 17 ignored (172 suites/doc-tests).
+**Last Verified**: 2026-11-23 (frozen code tree `feat_fly @ f930fbd`) — `cargo test --release --locked --workspace` under `ulimit -n 1024`: 3005 passed, 0 failed, 17 ignored (173 suites/doc-tests; the workspace job already includes the CLI suite).
 
 ## Features
 
@@ -344,7 +344,7 @@ Password recipient slots derive their wrapping key with Argon2id and AEAD-wrap t
 - **Header validation**: Corrupted magic bytes cause hard failure (no silent recovery)
 - **Threshold enforcement**: Reader rejects `Threshold(T<2)` to prevent policy downgrade
 - **Erasure validation**: Extraction fails explicitly when insufficient shards are available
-- **Path traversal prevention**: Filenames are sanitized on extraction — absolute paths, `..`, and symlinks are rejected
+- **Path traversal prevention**: Filenames are sanitized on extraction — absolute paths and `..` are rejected. Symbolic-link/directory catalog entries are not materialized on extraction (the writer never emits them; create rejects or explicitly skips them)
 - **Bounded deserialization**: All `TryFrom` conversions enforce maximum sizes to prevent allocation bombs from malicious headers
 - **Resilient shard pipeline**: `VerifiedShard` carries CRC status through the pipeline; `ResilientBlockUnpacker` uses 4-tier corruption detection: CRC flag → CRC re-verify → size check → all-same-byte heuristic
 
@@ -358,7 +358,7 @@ Password recipient slots derive their wrapping key with Argon2id and AEAD-wrap t
 
 ERA Core has undergone multiple rounds of adversarial security auditing (316 test cases across historical and V5 suites in `era-engine` / `era-index`, plus workspace-wide audit waves).
 
-**Authoritative Audit Report:** [final-audit-and-remediation-2026-11-22.md](docs/final-audit-and-remediation-2026-11-22.md)
+**Authoritative Audit Report:** [final-audit-and-remediation-2026-11-23.md](docs/final-audit-and-remediation-2026-11-23.md) (issue list: [issue-list-2026-11-23.md](docs/issue-list-2026-11-23.md))
 
 | Audit | Tests | Focus Areas |
 |-------|-------|-------------|
@@ -372,7 +372,7 @@ ERA Core has undergone multiple rounds of adversarial security auditing (316 tes
 | `adversarial_audit_v2` | 53 | Skeptical baseline verification (all fixed) |
 | `index_persistence_audit` | 29 | V2.1 embedded index: Bloom correctness, L1/L2 pages, cold recovery |
 
-Workspace verification recorded 2989 passed, 0 failed, 17 ignored (2026-11-22, frozen code tree `feat_fly @ c12c976` under `ulimit -n 1024`). The independent two-round audit verdict, fixed findings, and residual accepted risks are recorded in `docs/final-audit-and-remediation-2026-11-22.md`. Note: Both legacy X25519 certificate mode and hybrid KEM (X25519 + ML-KEM-768) certificate mode are supported via CLI.
+Workspace verification recorded 3005 passed, 0 failed, 17 ignored (2026-11-23, frozen code tree `feat_fly @ f930fbd` under `ulimit -n 1024`; the workspace job already includes the CLI suite, so CLI numbers must not be added on top). The independent audit verdict, fixed findings, and residual accepted risks are recorded in `docs/final-audit-and-remediation-2026-11-23.md` (issue list: `docs/issue-list-2026-11-23.md`). Note: Both legacy X25519 certificate mode and hybrid KEM (X25519 + ML-KEM-768) certificate mode are supported via CLI.
 
 ## Development
 
@@ -403,7 +403,7 @@ bash -c 'ulimit -n 1024 && cargo test --release --locked -p era-cli && cargo tes
 
 ### Testing
 
-2026-11-22 workspace verification recorded 2989 passed, 0 failed, 17 ignored across 10 crates, covering:
+2026-11-23 workspace verification recorded 3005 passed, 0 failed, 17 ignored across 10 crates, covering:
 
 - **316+ adversarial audit tests** across core security audit suites (historical and V5, plus workspace audit crates)
 - Unit tests for all cryptographic operations (AEAD, KEM, KDF, secret sharing)
@@ -535,9 +535,9 @@ Too many missing or corrupted volumes. With 4+2 erasure coding, you can lose up 
 | Metric | Value |
 |--------|-------|
 | Language | Rust 100% |
-| Lines of Code | 147,587 (55,425 `src` + 89,289 `tests` + 2,873 benches/examples) |
-| Source Files | 273 `.rs` files |
-| Tests | `cargo test --release --locked --workspace` under `ulimit -n 1024` (2026-11-22, `feat_fly @ c12c976`): 2989 passed, 0 failed, 17 ignored (172 suites/doc-tests) |
+| Lines of Code | 148,361 (55,929 `src` + 89,559 `tests` + 2,864 benches/examples + 9 build script) |
+| Source Files | 274 `.rs` files |
+| Tests | `cargo test --release --locked --workspace` under `ulimit -n 1024` (2026-11-23, `feat_fly @ f930fbd`): 3005 passed, 0 failed, 17 ignored (173 suites/doc-tests; workspace includes the CLI suite) |
 | Security Audit Tests | 350+ across multiple suites |
 | Fuzz Targets | Planned (fuzz workspace not yet in repo) |
 | Crates | 9 library + 1 binary |

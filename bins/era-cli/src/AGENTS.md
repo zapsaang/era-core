@@ -6,8 +6,8 @@ CLI binary source tree. L5 — top of stack, delegates all archive work to era-e
 
 | File | Lines | Purpose |
 |------|------:|---------|
-| `main.rs` | 600 | clap `Cli` struct + `Commands` enum (8 subcommands). `#[tokio::main]`, disables core dumps, delegates to `commands::*`. |
-| `commands.rs` | 2056 | All 8 command implementations. dialoguer password prompts. Uses ArchiveWriter/ArchiveReader/RecoveryManager, repair/repack from era-engine. |
+| `main.rs` | 736 | clap `Cli` struct + `Commands` enum (8 subcommands). `#[tokio::main]`, disables core dumps, delegates to `commands::*`. |
+| `commands.rs` | 2747 | All 8 command implementations. dialoguer password prompts. Uses ArchiveWriter/ArchiveReader/RecoveryManager, repair/repack from era-engine. |
 | `progress.rs` | 251 | Progress UI. |
 
 ## EXAMPLES
