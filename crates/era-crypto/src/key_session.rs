@@ -220,9 +220,14 @@ pub fn unwrap_volume_key(
 ) -> Result<VolumeKey> {
     let aead_key = AeadKey::from_bytes(ik.as_bytes())?;
     let nonce = Nonce::from_bytes(nonce)?;
-    let plaintext = AeadCipher
-        .decrypt(&aead_key, &nonce, VK_WRAP_AAD_DOMAIN, ciphertext)
-        .map_err(|_| era_common::EraError::Security("Key Tampering Detected".into()))?;
+    // The decrypted VK must not linger in a freed heap allocation on any path
+    // (success, wrong-length rejection or a later error): wrap it so Drop
+    // zeroizes the buffer.
+    let plaintext = zeroize::Zeroizing::new(
+        AeadCipher
+            .decrypt(&aead_key, &nonce, VK_WRAP_AAD_DOMAIN, ciphertext)
+            .map_err(|_| era_common::EraError::Security("Key Tampering Detected".into()))?,
+    );
 
     let mut vk_bytes = [0u8; 32];
     if plaintext.len() != 32 {
@@ -494,6 +499,16 @@ mod tests {
     /// FROZEN — changing this value breaks all existing archives.
     #[test]
     fn frozen_aad_vk_wrap() {
+        assert_eq!(VK_WRAP_AAD_DOMAIN, b"ERA_VK_WRAP_v8.1");
+    }
+
+    #[test]
+    fn frozen_key_derivation_domains() {
+        // FROZEN: these HKDF info strings are part of the on-disk envelope
+        // construction; changing one makes every existing archive unreadable.
+        assert_eq!(IK_DOMAIN, b"ERA_KeyWrap_v1");
+        assert_eq!(BLOCK_KEY_DOMAIN, b"ERA_BLOCK_KEY_v8.1");
+        assert_eq!(VERIFICATION_DOMAIN, b"ERA_PASSWORD_VERIFICATION_v8.1");
         assert_eq!(VK_WRAP_AAD_DOMAIN, b"ERA_VK_WRAP_v8.1");
     }
 

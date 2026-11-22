@@ -288,6 +288,67 @@ mod tests {
     const TEST_VOLUME_INDEX: u32 = 0;
 
     #[test]
+    fn frozen_aad_type_identifiers_and_layout() {
+        // FROZEN: these bytes authenticate every typed block. Changing a label or
+        // the concatenation order silently breaks every existing archive, so pin
+        // the exact encoding (archive_id | epoch LE | type id | volume LE | id LE).
+        let archive_id = [0x11u8; 16];
+        let epoch_id = 0x0102_0304u32;
+        let volume_index = 7u32;
+        let block_id = BlockId::new(0x0102_0304_0506_0708);
+
+        let expected = |type_id: &[u8]| {
+            let mut aad = Vec::new();
+            aad.extend_from_slice(&archive_id);
+            aad.extend_from_slice(&epoch_id.to_le_bytes());
+            aad.extend_from_slice(type_id);
+            aad.extend_from_slice(&volume_index.to_le_bytes());
+            aad.extend_from_slice(&block_id.sequence().to_le_bytes());
+            aad
+        };
+
+        let cases: [(BlockType, &[u8]); 8] = [
+            (BlockType::Data, b"DATA"),
+            (BlockType::IndexPage, b"INDEX_PAGE"),
+            (BlockType::IndexManifest, b"INDEX"),
+            (BlockType::Catalog, b"CATALOG"),
+            (BlockType::LsmManifest, b"LSM_MANIFEST"),
+            (BlockType::Manifest, b"MANIFEST"),
+            (BlockType::Checkpoint, b"CHECKPOINT"),
+            (BlockType::Reserved, b"RESERVED"),
+        ];
+        for (block_type, type_id) in cases {
+            assert_eq!(
+                build_aad(&archive_id, epoch_id, block_type, volume_index, block_id),
+                expected(type_id),
+                "frozen AAD layout/type identifier changed for {block_type:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn frozen_nonce_derivation_prefix_and_layout() {
+        // FROZEN: nonce = BLAKE3("ERA-NONCE-V2" | context | block_id LE | volume LE)[..24]
+        let context = [0x22u8; 16];
+        let block_id = BlockId::new(0x0102_0304_0506_0708u64);
+        let volume_index = 3u32;
+
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"ERA-NONCE-V2");
+        hasher.update(&context);
+        hasher.update(&block_id.sequence().to_le_bytes());
+        hasher.update(&volume_index.to_le_bytes());
+        let digest = hasher.finalize();
+        let expected: [u8; NONCE_SIZE] = digest.as_bytes()[..NONCE_SIZE].try_into().unwrap();
+
+        assert_eq!(
+            derive_nonce_with_volume_index(&context, block_id, volume_index),
+            expected,
+            "frozen nonce derivation prefix/layout changed"
+        );
+    }
+
+    #[test]
     fn test_xchacha20_context() {
         let key = [0x42u8; 32];
         let _context = XChaCha20Poly1305Context::new(&key).unwrap();
