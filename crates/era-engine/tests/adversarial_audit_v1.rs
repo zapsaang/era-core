@@ -385,21 +385,33 @@ fn test_audit_v1_encryption_context_overflow_returns_error() {
 /// Task 20: volume_has_checkpoint checks footer for checkpoint presence
 #[test]
 fn test_audit_v1_volume_has_checkpoint_lightweight() {
-    let source = include_str!("../src/recovery.rs");
+    // Checkpoint detection is shared by CheckpointManager::exists,
+    // load_from_durable_checkpoint and RecoveryManager (volume_has_checkpoint
+    // delegates to it). The scan must stay footer-based: it reads the primary
+    // footer (or the HEADER_SIZE backup footer) and checks last_checkpoint_offset.
+    let source = include_str!("../src/checkpoint.rs");
 
     let fn_start = source
-        .find("async fn volume_has_checkpoint")
-        .expect("volume_has_checkpoint must exist in recovery.rs");
-    let fn_body = &source[fn_start..fn_start + 1200.min(source.len() - fn_start)];
+        .find("fn read_volume_footer_sync")
+        .expect("read_volume_footer_sync must exist in checkpoint.rs");
+    let fn_body = &source[fn_start..fn_start + 1400.min(source.len() - fn_start)];
 
     assert!(
-        fn_body.contains("last_checkpoint_offset"),
-        "volume_has_checkpoint must check footer's last_checkpoint_offset field"
+        fn_body.contains("Footer::from_bytes"),
+        "the checkpoint footer scan must parse the on-disk footer"
     );
 
+    let scan_start = source
+        .find("pub(crate) async fn find_checkpoint_volume")
+        .expect("find_checkpoint_volume must exist in checkpoint.rs");
+    let scan_body = &source[scan_start..(scan_start + 2600).min(source.len())];
     assert!(
-        fn_body.contains("footer"),
-        "volume_has_checkpoint must read footer to detect checkpoints"
+        scan_body.contains("last_checkpoint_offset"),
+        "checkpoint discovery must check the footer's last_checkpoint_offset field"
+    );
+    assert!(
+        scan_body.contains("volume_path"),
+        "checkpoint discovery must scan per-volume footers (including rotated volumes)"
     );
 }
 
