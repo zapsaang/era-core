@@ -344,7 +344,11 @@ impl CheckpointManager {
         }
 
         let nonce_context = salt;
-        let checkpoint_block_id = Some(footer.last_checkpoint_block_id());
+        // A footer block id of 0 means "absent" for legacy v2.x volumes; passing
+        // Some(0) would try a single wrong AEAD context and hard-fail instead of
+        // reaching the canonical-header scan fallback.
+        let checkpoint_block_id =
+            (footer.last_checkpoint_block_id() != 0).then_some(footer.last_checkpoint_block_id());
 
         let checkpoint = read_checkpoint(
             &volume_reader,
@@ -801,17 +805,8 @@ pub async fn read_checkpoint<R: era_storage::StorageReader>(
         .unwrap_or(0);
     let max_footer_seq = u64::from(volume_reader.block_count()).min(max_possible_blocks);
 
-    let mut candidates = Vec::new();
-    if scan_offset == checkpoint_offset {
-        candidates.push(scanned_seq);
-    }
-    let mut seq = 0u64;
-    while seq <= max_footer_seq {
-        if !candidates.contains(&seq) {
-            candidates.push(seq);
-        }
-        seq = seq.saturating_add(1);
-    }
+    let scanned_seq = (scan_offset == checkpoint_offset).then_some(scanned_seq);
+    let candidates = legacy_checkpoint_candidates(scanned_seq, max_footer_seq);
 
     for seq_id in candidates {
         if let Some(checkpoint) = try_decrypt_checkpoint_block(
@@ -837,6 +832,42 @@ pub async fn read_checkpoint<R: era_storage::StorageReader>(
     Err(EraError::Decryption(
         "Could not decrypt checkpoint with any candidate block ID".into(),
     ))
+}
+
+/// Worst-case number of AEAD attempts the legacy checkpoint fallback may make.
+///
+/// The correct block id is unique (it is bound into the AAD), so this only
+/// bounds recovery cost on crafted/huge volumes; legitimate volumes find the id
+/// in the first few candidates (canonical scan, or a checkpoint near the end).
+const MAX_LEGACY_CHECKPOINT_CANDIDATES: usize = 65_536;
+
+/// Build the bounded, deduplicated candidate block-id list for a legacy
+/// checkpoint whose footer does not carry a block id.
+///
+/// Ordering: the canonical-header scan result first (the common case), then
+/// newest-first from the footer block count. Newest-first matters because the
+/// footer's last checkpoint is usually close to the end of the volume, so the
+/// correct id is found in a handful of attempts instead of an O(block_count)
+/// ascending scan.
+fn legacy_checkpoint_candidates(scanned_seq: Option<u64>, max_footer_seq: u64) -> Vec<u64> {
+    let mut candidates = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    if let Some(seq) = scanned_seq {
+        if seen.insert(seq) {
+            candidates.push(seq);
+        }
+    }
+    let mut seq = max_footer_seq;
+    while candidates.len() < MAX_LEGACY_CHECKPOINT_CANDIDATES {
+        if seen.insert(seq) {
+            candidates.push(seq);
+        }
+        if seq == 0 {
+            break;
+        }
+        seq -= 1;
+    }
+    candidates
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1152,5 +1183,41 @@ mod tests {
         assert_eq!(recovered.len(), 1);
         assert_eq!(recovered[0].chunks_written, 7);
         assert_eq!(recovered[0].total_files_processed, 3);
+
+        // End-to-end: the production append-resume entry point must also treat a
+        // footer block id of 0 as "absent" and use the canonical-header scan.
+        let path = temp_dir.path().join(file_name);
+        let loaded = CheckpointManager::load_from_durable_checkpoint(
+            &path,
+            &session,
+            &volume_key,
+            nonce_context,
+            archive_id,
+            epoch_id,
+        )
+        .await
+        .expect("manager-level legacy checkpoint recovery must use the None scan path");
+        assert_eq!(loaded.checkpoint().chunks_written, 7);
+        assert_eq!(loaded.checkpoint().total_files_processed, 3);
+    }
+
+    #[test]
+    fn legacy_checkpoint_candidates_are_bounded_deduplicated_and_newest_first() {
+        let candidates = super::legacy_checkpoint_candidates(Some(5), 10);
+        assert_eq!(
+            candidates[0], 5,
+            "canonical scan result must be tried first"
+        );
+        assert_eq!(candidates.len(), 11, "ids 0..=10 plus the scanned id 5");
+        assert_eq!(candidates[1], 10, "fallback must start from the newest id");
+        assert!(candidates.contains(&0));
+
+        let huge = super::legacy_checkpoint_candidates(None, u64::MAX);
+        assert_eq!(huge.len(), super::MAX_LEGACY_CHECKPOINT_CANDIDATES);
+        assert_eq!(huge[0], u64::MAX);
+        assert_eq!(
+            huge[huge.len() - 1],
+            u64::MAX - (super::MAX_LEGACY_CHECKPOINT_CANDIDATES as u64 - 1)
+        );
     }
 }
