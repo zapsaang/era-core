@@ -391,9 +391,16 @@ fn check_mlock_available() -> bool {
     // Quick test: try to mlock a small buffer and release it immediately.
     let test_buf = [0u8; 16];
     if mlock(test_buf.as_ptr(), 16).is_ok() {
-        let _ = munlock(test_buf.as_ptr(), 16);
+        // The probe must not leak lock quota: munlock is the whole point of the
+        // LL-11 fix, so make failures observable to the regression test instead
+        // of ignoring the result (which made the old test vacuous).
+        let unlocked = munlock(test_buf.as_ptr(), 16).is_ok();
         #[cfg(test)]
-        MLOCK_PROBE_UNLOCKS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if unlocked {
+            MLOCK_PROBE_UNLOCKS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        #[cfg(not(test))]
+        let _ = unlocked;
         true
     } else {
         false

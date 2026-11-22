@@ -622,6 +622,130 @@ mod meta_gates {
         );
     }
 
+    /// Lints that must never be suppressed in production sources.
+    ///
+    /// `unused` is included because it is the lint group that covers
+    /// `unused_mut`/`unused_imports`; forbidding only the leaf lints would let
+    /// `#[allow(unused)]` through.
+    const FORBIDDEN_ALLOW_LINTS: &[&str] = &[
+        "dead_code",
+        "unused",
+        "unused_mut",
+        "unused_imports",
+        "unused_variables",
+    ];
+
+    fn is_ident_byte(byte: u8) -> bool {
+        byte.is_ascii_alphanumeric() || byte == b'_'
+    }
+
+    fn split_top_level_commas(inner: &str) -> Vec<&str> {
+        let mut items = Vec::new();
+        let mut depth = 0i32;
+        let mut start = 0usize;
+        for (index, character) in inner.char_indices() {
+            match character {
+                '(' | '[' | '{' | '<' => depth += 1,
+                ')' | ']' | '}' | '>' => depth -= 1,
+                ',' if depth == 0 => {
+                    items.push(&inner[start..index]);
+                    start = index + 1;
+                }
+                _ => {}
+            }
+        }
+        items.push(&inner[start..]);
+        items
+    }
+
+    /// Return every allow attribute (inner, outer or nested in cfg_attr) whose
+    /// lint list contains a forbidden lint, with the 1-based line number.
+    ///
+    /// A structural parser (balanced parentheses, top-level comma split) is used
+    /// instead of substring matching so that mixed lists, whitespace/newline
+    /// separated attributes and nested cfg_attr forms cannot bypass the gate.
+    fn forbidden_allow_lints(content: &str) -> Vec<(usize, String)> {
+        let bytes = content.as_bytes();
+        let mut violations = Vec::new();
+        let mut search = 0usize;
+        while let Some(relative) = content[search..].find("allow") {
+            let start = search + relative;
+            let end_word = start + "allow".len();
+            let preceded_by_ident = start > 0 && is_ident_byte(bytes[start - 1]);
+            let mut cursor = end_word;
+            while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                cursor += 1;
+            }
+            if preceded_by_ident || cursor >= bytes.len() || bytes[cursor] != b'(' {
+                search = end_word;
+                continue;
+            }
+            let mut depth = 0i32;
+            let mut close = cursor;
+            while close < bytes.len() {
+                match bytes[close] {
+                    b'(' => depth += 1,
+                    b')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                close += 1;
+            }
+            if close >= bytes.len() {
+                break;
+            }
+            let line = content[..start].matches('\n').count() + 1;
+            for item in split_top_level_commas(&content[cursor + 1..close]) {
+                let lint = item
+                    .split('=')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .rsplit("::")
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                if FORBIDDEN_ALLOW_LINTS
+                    .iter()
+                    .any(|forbidden| forbidden.eq_ignore_ascii_case(lint))
+                {
+                    violations.push((line, lint.to_string()));
+                }
+            }
+            search = close + 1;
+        }
+        violations
+    }
+
+    #[test]
+    fn forbidden_allow_scanner_rejects_mixed_multiline_and_cfg_attr_forms() {
+        let rejected = [
+            ("#[allow(dead_code)]\nfn a() {}", 1),
+            ("#[allow(dead_code, unused_variables)]\nfn a() {}", 2),
+            ("#[allow( unused_mut , dead_code )]\nfn a() {}", 2),
+            (
+                "#[allow(\n    dead_code,\n    unused_imports,\n)]\nfn a() {}",
+                2,
+            ),
+            ("#[cfg_attr(test, allow(dead_code))]\nfn a() {}", 1),
+            ("#![allow(unused)]\n", 1),
+        ];
+        for (source, expected) in rejected {
+            assert_eq!(
+                forbidden_allow_lints(source).len(),
+                expected,
+                "must reject forbidden suppression: {source:?}"
+            );
+        }
+
+        assert!(forbidden_allow_lints("#[allow(clippy::too_many_arguments)]").is_empty());
+        assert!(forbidden_allow_lints("#[allow(deprecated)]").is_empty());
+    }
+
     fn collect_rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
         let Ok(entries) = std::fs::read_dir(dir) else {
             return;
@@ -651,11 +775,6 @@ mod meta_gates {
             }
         }
 
-        let forbidden = [
-            "allow(dead_code)",
-            "allow(unused_mut)",
-            "allow(unused_imports)",
-        ];
         let mut rs_files = Vec::new();
         for src_root in src_roots {
             collect_rs_files(&src_root, &mut rs_files);
@@ -671,12 +790,8 @@ mod meta_gates {
                 .to_string();
             let content = std::fs::read_to_string(&path)
                 .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
-            for (idx, line) in content.lines().enumerate() {
-                for pattern in forbidden {
-                    if line.contains(pattern) {
-                        violations.push(format!("{rel}:{}: contains {pattern}", idx + 1));
-                    }
-                }
+            for (line, lint) in forbidden_allow_lints(&content) {
+                violations.push(format!("{rel}:{line}: suppresses {lint}"));
             }
         }
 
