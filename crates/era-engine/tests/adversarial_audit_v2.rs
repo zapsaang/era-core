@@ -168,9 +168,30 @@ fn v2_sec_12_redb_put_persistent_before_memory() {
         .find("impl ChunkIndex for RedbChunkIndex")
         .expect("RedbChunkIndex impl exists");
     let area = &source[impl_start..];
-    assert!(area.contains("builder.insert(entry?)"));
-    assert!(area.contains("insert_result?;"));
-    assert!(area.contains("self.lookup.write().insert(hash, location);"));
+    let put_start = area.find("fn put(").expect("RedbChunkIndex::put exists");
+    let put_end = area[put_start..]
+        .find("fn delete(")
+        .expect("delete follows put in RedbChunkIndex");
+    let put_area = &area[put_start..put_start + put_end];
+
+    let persist_pos = put_area
+        .find("builder.insert(entry?)?;")
+        .expect("RedbChunkIndex::put must insert into persistent IndexBuilder");
+    let propagate_pos = put_area[persist_pos..]
+        .find("})?;")
+        .map(|rel| persist_pos + rel)
+        .expect("persistent Redb write must propagate errors before cache update");
+    let cache_lock_pos = put_area
+        .find("self.lookup.write()")
+        .expect("RedbChunkIndex::put updates in-memory lookup cache");
+    assert!(
+        persist_pos < propagate_pos && propagate_pos < cache_lock_pos,
+        "persistent Redb write and error propagation must happen before touching lookup cache"
+    );
+    assert!(
+        put_area[cache_lock_pos..].contains("guard.insert(hash, location);"),
+        "bounded cache insertion must happen only after acquiring lookup write lock"
+    );
 }
 
 // ============================================================================
