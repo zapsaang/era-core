@@ -86,13 +86,36 @@ impl PemFormat {
     }
 }
 
+/// Maximum key or certificate PEM file size accepted by file loaders (1 MiB).
+const MAX_KEY_FILE_SIZE: usize = 1024 * 1024;
+
+fn read_bounded_pem_file<P: AsRef<Path>>(path: P) -> Result<zeroize::Zeroizing<String>> {
+    use std::io::Read;
+
+    let file = std::fs::File::open(path.as_ref())
+        .map_err(|e| EraError::InvalidFormat(format!("Failed to read PEM file: {}", e)))?;
+    let mut raw = zeroize::Zeroizing::new(Vec::new());
+    file.take((MAX_KEY_FILE_SIZE + 1) as u64)
+        .read_to_end(&mut raw)
+        .map_err(|e| EraError::InvalidFormat(format!("Failed to read PEM file: {}", e)))?;
+    if raw.len() > MAX_KEY_FILE_SIZE {
+        return Err(EraError::InvalidFormat(format!(
+            "PEM file exceeds maximum allowed size of {} bytes",
+            MAX_KEY_FILE_SIZE
+        )));
+    }
+    let bytes = std::mem::take(&mut *raw);
+    String::from_utf8(bytes)
+        .map(zeroize::Zeroizing::new)
+        .map_err(|e| EraError::InvalidFormat(format!("PEM file is not valid UTF-8: {}", e)))
+}
+
 /// Load a private key from a PEM file
 pub fn load_private_key_from_pem<P: AsRef<Path>>(
     path: P,
     password: Option<&str>,
 ) -> Result<EraKeyPair> {
-    let content = std::fs::read_to_string(&path)
-        .map_err(|e| EraError::InvalidFormat(format!("Failed to read PEM file: {}", e)))?;
+    let content = read_bounded_pem_file(path)?;
 
     load_private_key_from_pem_string(&content, password)
 }
@@ -212,8 +235,7 @@ fn build_pkcs8_private_key_der(keypair: &EraKeyPair) -> zeroize::Zeroizing<Vec<u
 
 /// Load a public key from a PEM file
 pub fn load_public_key_from_pem<P: AsRef<Path>>(path: P) -> Result<EraCertificate> {
-    let content = std::fs::read_to_string(&path)
-        .map_err(|e| EraError::InvalidFormat(format!("Failed to read PEM file: {}", e)))?;
+    let content = read_bounded_pem_file(path)?;
 
     load_public_key_from_pem_string(&content)
 }
@@ -336,22 +358,36 @@ fn hybrid_key_file_aad(header: &[u8]) -> Vec<u8> {
 
 /// Load a hybrid public key from a PEM file
 pub fn load_hybrid_public_key_from_pem<P: AsRef<Path>>(path: P) -> Result<HybridCertificate> {
-    let content = std::fs::read_to_string(&path)
-        .map_err(|e| EraError::InvalidFormat(format!("Failed to read PEM file: {}", e)))?;
+    let content = read_bounded_pem_file(path)?;
     load_hybrid_public_key_from_pem_string(&content)
+}
+
+fn set_public_block(slot: &mut Option<Vec<u8>>, bytes: Vec<u8>) -> Result<()> {
+    match slot {
+        Some(existing) if existing == &bytes => Ok(()),
+        Some(_) => Err(EraError::InvalidFormat(
+            "Conflicting duplicate ERA HYBRID PUBLIC KEY blocks in PEM file".into(),
+        )),
+        None => {
+            *slot = Some(bytes);
+            Ok(())
+        }
+    }
 }
 
 /// Load a hybrid public key from PEM content
 pub fn load_hybrid_public_key_from_pem_string(pem_content: &str) -> Result<HybridCertificate> {
     let pem_blocks = extract_pem_blocks(pem_content)?;
+    let mut public_bytes: Option<Vec<u8>> = None;
     for (tag, contents) in pem_blocks {
         if tag == "ERA HYBRID PUBLIC KEY" {
-            return HybridCertificate::from_bytes(&contents);
+            set_public_block(&mut public_bytes, contents)?;
         }
     }
-    Err(EraError::InvalidFormat(
-        "No ERA HYBRID PUBLIC KEY block found in PEM file".into(),
-    ))
+    let bytes = public_bytes.ok_or_else(|| {
+        EraError::InvalidFormat("No ERA HYBRID PUBLIC KEY block found in PEM file".into())
+    })?;
+    HybridCertificate::from_bytes(&bytes)
 }
 
 /// Load a passphrase-protected hybrid private key from PEM content.
@@ -368,9 +404,15 @@ pub fn load_hybrid_private_key_from_pem_string_encrypted(
     let mut public_bytes: Option<Vec<u8>> = None;
     for (tag, contents) in pem_blocks {
         if tag == ENCRYPTED_HYBRID_PRIVATE_KEY_LABEL {
+            if payload.is_some() {
+                return Err(EraError::InvalidFormat(format!(
+                    "Duplicate {} block in PEM file",
+                    ENCRYPTED_HYBRID_PRIVATE_KEY_LABEL
+                )));
+            }
             payload = Some(contents);
         } else if tag == "ERA HYBRID PUBLIC KEY" {
-            public_bytes = Some(contents);
+            set_public_block(&mut public_bytes, contents)?;
         }
     }
     let payload = payload.ok_or_else(|| {
@@ -455,21 +497,25 @@ fn decrypt_hybrid_key_file(payload: &[u8], password: &str) -> Result<zeroize::Ze
 
 /// Load a hybrid private key from a PEM file
 pub fn load_hybrid_private_key_from_pem<P: AsRef<Path>>(path: P) -> Result<HybridKeyPair> {
-    let content = std::fs::read_to_string(&path)
-        .map_err(|e| EraError::InvalidFormat(format!("Failed to read PEM file: {}", e)))?;
+    let content = read_bounded_pem_file(path)?;
     load_hybrid_private_key_from_pem_string(&content)
 }
 
 /// Load a hybrid private key from PEM content
 pub fn load_hybrid_private_key_from_pem_string(pem_content: &str) -> Result<HybridKeyPair> {
     let pem_blocks = extract_pem_blocks(pem_content)?;
-    let mut secret_bytes: Option<Vec<u8>> = None;
+    let mut secret_bytes: Option<zeroize::Zeroizing<Vec<u8>>> = None;
     let mut public_bytes: Option<Vec<u8>> = None;
     for (tag, contents) in pem_blocks {
         if tag == "ERA HYBRID PRIVATE KEY" {
-            secret_bytes = Some(contents);
+            if secret_bytes.is_some() {
+                return Err(EraError::InvalidFormat(
+                    "Duplicate ERA HYBRID PRIVATE KEY block in PEM file".into(),
+                ));
+            }
+            secret_bytes = Some(zeroize::Zeroizing::new(contents));
         } else if tag == "ERA HYBRID PUBLIC KEY" {
-            public_bytes = Some(contents);
+            set_public_block(&mut public_bytes, contents)?;
         }
     }
     match (secret_bytes, public_bytes) {
@@ -488,8 +534,7 @@ pub fn load_any_private_key_from_pem<P: AsRef<Path>>(
     path: P,
     password: Option<&str>,
 ) -> Result<EitherKeyPair> {
-    let content = std::fs::read_to_string(&path)
-        .map_err(|e| EraError::InvalidFormat(format!("Failed to read PEM file: {}", e)))?;
+    let content = read_bounded_pem_file(path)?;
     load_any_private_key_from_pem_string(&content, password)
 }
 
@@ -560,6 +605,64 @@ fn decode_pkcs8_private_key(der_bytes: &[u8]) -> Result<EraKeyPair> {
     extract_private_key_from_pkcs8(der_bytes)
 }
 
+fn validate_pbes2_kdf_params(scheme: &pkcs5::EncryptionScheme<'_>) -> Result<()> {
+    const MAX_SCRYPT_N: u64 = 1 << 20;
+    const MAX_SCRYPT_R: u16 = 64;
+    const MAX_SCRYPT_P: u16 = 16;
+    const MAX_SCRYPT_MEM_BYTES: u128 = 1024 * 1024 * 1024;
+    const MAX_PBKDF2_ITERATIONS: u32 = 2_000_000;
+
+    let params = scheme.pbes2().ok_or_else(|| {
+        EraError::InvalidFormat(
+            "Unsupported PKCS#8 encryption scheme: only PBES2 is supported".into(),
+        )
+    })?;
+
+    match &params.kdf {
+        pkcs5::pbes2::Kdf::Scrypt(scrypt) => {
+            if scrypt.cost_parameter < 2 || !scrypt.cost_parameter.is_power_of_two() {
+                return Err(EraError::InvalidFormat(format!(
+                    "Invalid PKCS#8 scrypt cost_parameter: {}",
+                    scrypt.cost_parameter
+                )));
+            }
+            if scrypt.cost_parameter > MAX_SCRYPT_N
+                || scrypt.block_size == 0
+                || scrypt.block_size > MAX_SCRYPT_R
+                || scrypt.parallelization == 0
+                || scrypt.parallelization > MAX_SCRYPT_P
+            {
+                return Err(EraError::InvalidFormat(
+                    "PKCS#8 scrypt KDF parameters exceed safety bounds".into(),
+                ));
+            }
+            let mem = 128u128
+                .saturating_mul(u128::from(scrypt.block_size))
+                .saturating_mul(u128::from(scrypt.cost_parameter));
+            if mem > MAX_SCRYPT_MEM_BYTES {
+                return Err(EraError::InvalidFormat(
+                    "PKCS#8 scrypt memory cost exceeds 1 GiB bound".into(),
+                ));
+            }
+        }
+        pkcs5::pbes2::Kdf::Pbkdf2(pbkdf2) => {
+            if pbkdf2.iteration_count == 0 || pbkdf2.iteration_count > MAX_PBKDF2_ITERATIONS {
+                return Err(EraError::InvalidFormat(format!(
+                    "PKCS#8 PBKDF2 iteration_count {} is out of safe bounds (1..={})",
+                    pbkdf2.iteration_count, MAX_PBKDF2_ITERATIONS
+                )));
+            }
+        }
+        _ => {
+            return Err(EraError::InvalidFormat(
+                "Unsupported PBES2 KDF algorithm".into(),
+            ));
+        }
+    }
+
+    Ok(())
+}
+
 /// Decode an encrypted PKCS#8 private key (RFC 8018 PBES2).
 ///
 /// The KDF and cipher parameters are read from the DER structure; only the
@@ -576,6 +679,10 @@ fn decode_encrypted_pkcs8_private_key(
 
     let encrypted_info = pkcs8::EncryptedPrivateKeyInfo::from_der(der_bytes)
         .map_err(|e| EraError::InvalidFormat(format!("Failed to parse encrypted PKCS#8: {}", e)))?;
+
+    // SECURITY: KDF parameters in PBES2 are unauthenticated; bound them before
+    // pkcs5 allocates memory or burns unbounded CPU.
+    validate_pbes2_kdf_params(&encrypted_info.encryption_algorithm)?;
 
     let decrypted_doc = encrypted_info.decrypt(password.as_bytes()).map_err(|_| {
         EraError::Decryption("Failed to decrypt PKCS#8 private key (wrong passphrase?)".into())
@@ -678,8 +785,8 @@ fn encode_spki_public_key(public_key: &[u8; KEY_LEN]) -> Result<String> {
 
 /// Extract private key from PKCS#8 DER (pkcs8 crate)
 fn extract_private_key_from_pkcs8(der_bytes: &[u8]) -> Result<EraKeyPair> {
-    // Parse PKCS#8 via pkcs8 crate
     use pkcs8::PrivateKeyInfo;
+    use subtle::ConstantTimeEq;
 
     let private_key_info = PrivateKeyInfo::try_from(der_bytes)
         .map_err(|e| EraError::InvalidFormat(format!("Failed to parse PKCS#8: {}", e)))?;
@@ -704,14 +811,28 @@ fn extract_private_key_from_pkcs8(der_bytes: &[u8]) -> Result<EraKeyPair> {
         private_key_bytes = &private_key_bytes[2..];
     }
 
-    if private_key_bytes.len() < KEY_LEN {
-        return Err(EraError::InvalidKey("PKCS#8 private key too short".into()));
+    if private_key_bytes.len() != KEY_LEN {
+        return Err(EraError::InvalidKey(format!(
+            "Invalid PKCS#8 X25519 private key length: expected {}, got {}",
+            KEY_LEN,
+            private_key_bytes.len()
+        )));
     }
 
-    let mut secret_bytes = [0u8; KEY_LEN];
-    secret_bytes.copy_from_slice(&private_key_bytes[0..KEY_LEN]);
+    let mut secret_bytes = zeroize::Zeroizing::new([0u8; KEY_LEN]);
+    secret_bytes.copy_from_slice(private_key_bytes);
 
-    EraKeyPair::from_bytes(&secret_bytes)
+    let keypair = EraKeyPair::from_bytes(&secret_bytes)?;
+    if let Some(embedded_pk) = private_key_info.public_key {
+        let derived_pk = keypair.public_key_bytes();
+        if embedded_pk.len() != KEY_LEN || !bool::from(embedded_pk.ct_eq(&derived_pk)) {
+            return Err(EraError::InvalidKey(
+                "PKCS#8 v2 embedded public key does not match private key".into(),
+            ));
+        }
+    }
+
+    Ok(keypair)
 }
 
 /// Extract public key from SPKI DER (spki crate)

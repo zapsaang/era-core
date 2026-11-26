@@ -273,6 +273,11 @@ impl EraKeyPair {
         // Perform ECDH with recipient public key
         let recipient_public = PublicKey::from(recipient.public_key);
         let shared_secret = ephemeral.secret.diffie_hellman(&recipient_public);
+        if !shared_secret.was_contributory() {
+            return Err(EraError::InvalidKey(
+                "Non-contributory X25519 recipient public key".into(),
+            ));
+        }
 
         // Derive wrapping key via HKDF
         let wrap_key = Self::derive_wrap_key(shared_secret.as_bytes())?;
@@ -299,6 +304,11 @@ impl EraKeyPair {
 
         // Perform ECDH
         let shared_secret = self.secret_key.diffie_hellman(&ephemeral_public);
+        if !shared_secret.was_contributory() {
+            return Err(EraError::InvalidKey(
+                "Non-contributory X25519 ephemeral public key".into(),
+            ));
+        }
 
         // Derive unwrapping key via HKDF
         let wrap_key = Self::derive_wrap_key(shared_secret.as_bytes())?;
@@ -450,9 +460,17 @@ impl EraCertificate {
 
     /// Load certificate from file
     pub fn load<P: AsRef<Path>>(path: P) -> Result<Self> {
-        let mut file = fs::File::open(path)?;
+        const MAX_CERT_FILE_SIZE: usize = 1024 * 1024;
+        let file = fs::File::open(path)?;
         let mut file_data = Vec::new();
-        file.read_to_end(&mut file_data)?;
+        file.take((MAX_CERT_FILE_SIZE + 1) as u64)
+            .read_to_end(&mut file_data)?;
+        if file_data.len() > MAX_CERT_FILE_SIZE {
+            return Err(EraError::InvalidFormat(format!(
+                "Certificate file exceeds maximum allowed size of {} bytes",
+                MAX_CERT_FILE_SIZE
+            )));
+        }
 
         if file_data.len() < 9 {
             return Err(EraError::InvalidFormat("Certificate file too short".into()));
@@ -475,12 +493,15 @@ impl EraCertificate {
                 .try_into()
                 .map_err(|_| EraError::InvalidFormat("Invalid certificate length field".into()))?,
         ) as usize;
-        if file_data.len() < 9 + cert_len {
+        let end = 9usize
+            .checked_add(cert_len)
+            .ok_or_else(|| EraError::InvalidFormat("Certificate length overflow".into()))?;
+        if file_data.len() < end {
             return Err(EraError::InvalidFormat("Certificate file truncated".into()));
         }
 
         let proto: era_common::proto::EraCertificate =
-            era_common::deserialize_proto(&file_data[9..9 + cert_len])?;
+            era_common::deserialize_proto(&file_data[9..end])?;
         Self::from_proto(proto)
     }
 
@@ -495,6 +516,8 @@ impl EraCertificate {
     }
 
     pub fn from_proto(proto: era_common::proto::EraCertificate) -> Result<Self> {
+        use subtle::ConstantTimeEq;
+
         let created_at = Timestamp::from_unix_timestamp(proto.created_at as u64)?;
         let expires_at = match proto.expires_at {
             Some(ts) => OptionalTimestamp(Some(Timestamp::from_unix_timestamp(ts as u64)?)),
@@ -504,10 +527,19 @@ impl EraCertificate {
             .public_key
             .try_into()
             .map_err(|_| EraError::Deserialization("Invalid public key length".into()))?;
+        if public_key.iter().all(|&b| b == 0) {
+            return Err(EraError::InvalidKey("Public key is all zeros".into()));
+        }
         let key_id: [u8; KEY_ID_LEN] = proto
             .key_id
             .try_into()
             .map_err(|_| EraError::Deserialization("Invalid key ID length".into()))?;
+        let expected_hash = crate::hash(&public_key);
+        if !bool::from(key_id.ct_eq(&expected_hash.0[..KEY_ID_LEN])) {
+            return Err(EraError::InvalidKey(
+                "Certificate key_id does not match public key".into(),
+            ));
+        }
 
         Ok(Self {
             public_key,

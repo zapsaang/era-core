@@ -124,9 +124,28 @@ impl HybridPublicKey {
         let x25519_bytes: [u8; 32] = bytes[..32]
             .try_into()
             .map_err(|_| EraError::Deserialization("Failed to parse X25519 public key".into()))?;
+        if x25519_bytes.iter().all(|&b| b == 0) {
+            return Err(EraError::InvalidKey(
+                "Hybrid X25519 public key is all zeros".into(),
+            ));
+        }
         let x25519 = X25519PublicKey::from(x25519_bytes);
 
-        let kyber = mlkem768::PublicKey::from_bytes(&bytes[32..]).map_err(|e| {
+        let kyber_bytes = &bytes[32..];
+        // FIPS 203 Section 7.2 encapsulation key check: every 12-bit polynomial
+        // coefficient in t (first 1152 bytes) must be strictly less than q = 3329.
+        const MLKEM_Q: u16 = 3329;
+        for chunk in kyber_bytes[..1152].as_chunks::<3>().0 {
+            let c0 = u16::from(chunk[0]) | (u16::from(chunk[1] & 0x0F) << 8);
+            let c1 = (u16::from(chunk[1]) >> 4) | (u16::from(chunk[2]) << 4);
+            if c0 >= MLKEM_Q || c1 >= MLKEM_Q {
+                return Err(EraError::InvalidKey(
+                    "Invalid ML-KEM-768 encapsulation key: coefficient out of range".into(),
+                ));
+            }
+        }
+
+        let kyber = mlkem768::PublicKey::from_bytes(kyber_bytes).map_err(|e| {
             EraError::Deserialization(format!("Failed to parse Kyber public key: {}", e))
         })?;
 
@@ -222,6 +241,11 @@ pub fn encapsulate(recipient_pk: &HybridPublicKey) -> Result<(Vec<u8>, AeadKey)>
 
     // Step 2: X25519 ECDH
     let x25519_shared = ephemeral_secret.diffie_hellman(&recipient_pk.x25519);
+    if !x25519_shared.was_contributory() {
+        return Err(EraError::InvalidKey(
+            "Non-contributory X25519 recipient public key".into(),
+        ));
+    }
 
     // Step 3: Kyber-768 encapsulation
     let (kyber_shared, kyber_ciphertext) = mlkem768::encapsulate(&recipient_pk.kyber);
@@ -274,6 +298,11 @@ pub fn decapsulate(
 
     // Step 3: X25519 ECDH
     let x25519_shared = recipient_sk.x25519.diffie_hellman(&ephemeral_pk);
+    if !x25519_shared.was_contributory() {
+        return Err(EraError::InvalidKey(
+            "Non-contributory X25519 ephemeral public key".into(),
+        ));
+    }
 
     // Step 4: Parse Kyber ciphertext
     let kyber_ct = mlkem768::Ciphertext::from_bytes(&ciphertext[32..])
