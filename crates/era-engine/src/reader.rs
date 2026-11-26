@@ -442,7 +442,8 @@ impl ArchiveReader {
         let volume_reader = &discovered.volume_readers[0];
         let header = volume_reader.header().clone();
 
-        let (session, volume_key) = crate::auth::unlock_header_session(&header, &providers)?;
+        let (session, volume_key) =
+            crate::auth::unlock_header_session_async(header.clone(), providers).await?;
 
         let mut reader = Self::from_discovered(discovered, session, volume_key, &header);
         reader.load_manifest().await?;

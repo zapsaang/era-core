@@ -252,6 +252,17 @@ pub(crate) fn unlock_header_session(
     Ok((session, volume_key))
 }
 
+/// Offload `unlock_header_session` (Argon2id / KEM decapsulation) onto Tokio's blocking pool
+/// so async runtime worker threads are never stalled by KDF work.
+pub(crate) async fn unlock_header_session_async(
+    header: SuperHeader,
+    providers: Vec<Box<dyn AuthProvider>>,
+) -> Result<(era_crypto::KeySession, era_crypto::VolumeKey)> {
+    tokio::task::spawn_blocking(move || unlock_header_session(&header, &providers))
+        .await
+        .map_err(|e| EraError::Other(format!("Header unlock task failed: {e}")))?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

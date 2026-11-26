@@ -220,7 +220,8 @@ impl RecoveryManager {
         let backend = LocalStorageBackend::new(parent_dir);
         let reader = VolumeReader::open(&backend, Path::new(volume_name)).await?;
         let header = reader.header().clone();
-        let (session, volume_key) = crate::auth::unlock_header_session(&header, &providers)?;
+        let (session, volume_key) =
+            crate::auth::unlock_header_session_async(header.clone(), providers).await?;
         Self::open_with_session(
             archive_path,
             &session,

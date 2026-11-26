@@ -984,7 +984,7 @@ pub async fn repair_archive_with_providers(
             };
             (repairs, catalogs, verify_stats)
         } else {
-            let _ = crate::auth::unlock_header_session(header, &providers)?;
+            let _ = crate::auth::unlock_header_session_async(header.clone(), providers).await?;
             (Vec::new(), Vec::new(), None)
         };
 
@@ -1749,7 +1749,7 @@ async fn repair_archive_matrix_with_providers(
             let volume_key = session.unwrap_volume_key(wrapped.nonce(), wrapped.ciphertext())?;
             (session, volume_key)
         } else {
-            crate::auth::unlock_header_session(header, &_providers)?
+            crate::auth::unlock_header_session_async(header.clone(), _providers).await?
         };
     let keys = Arc::new((session, volume_key));
     let archive_id = *header.archive_id().0.as_bytes();

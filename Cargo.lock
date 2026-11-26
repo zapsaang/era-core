@@ -837,7 +837,6 @@ dependencies = [
  "serde_json",
  "smallvec",
  "thiserror",
- "tracing",
  "uuid",
 ]
 
@@ -990,7 +989,6 @@ dependencies = [
  "serde",
  "tempfile",
  "thiserror",
- "time",
  "tokio",
  "toml",
  "tracing",

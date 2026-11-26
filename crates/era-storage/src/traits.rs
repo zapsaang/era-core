@@ -41,6 +41,11 @@ pub trait StorageWriter: Send {
     /// Get the current size of the storage object
     fn current_size(&self) -> u64;
 
+    /// Return the temporary staged sibling path when backed by `create_staged_replace`.
+    fn staged_path(&self) -> Option<&Path> {
+        None
+    }
+
     /// Truncate storage to a specific size
     async fn truncate(&mut self, size: u64) -> Result<()>;
 

@@ -20,7 +20,7 @@ use crate::auth::{
     AuthProvider, CertificateProvider, HybridCertificateProvider, PasswordProvider,
     PasswordSlotParams,
 };
-use crate::block_iter::{BlockIterator, SessionBlockIterator};
+use crate::block_iter::{BlockIterator, MultiVolumeSessionBlockIterator};
 use bytes::Bytes;
 use checkpoint_append::{
     extend_data_ends_for_rotation, scan_retained_create_resume_region, scan_retained_data_region,
@@ -29,7 +29,7 @@ use checkpoint_append::{
 use era_common::{
     ArchiveConfig, ArchiveId, ArchiveManifest, BlockId, BlockLocation, ChunkHash,
     EncryptedMacroBlock, EraError, ErasureCodeConfig, MatrixDistributionStrategy, Result,
-    UniqueChunk,
+    UniqueChunk, VolumeId,
 };
 use era_crypto::certificate::{EraCertificate, EraKeyPair, KeyEncapsulation};
 use era_crypto::hybrid_certificate::{HybridCertificate, HybridKeyPair};
@@ -42,8 +42,8 @@ use era_ingest::{Catalog, ChunkRef, ChunkerConfig, FileEntry, FileReader};
 use era_packing::{PackedBlock, PackedChunk};
 use era_storage::LocalStorageBackend;
 use era_volume::{
-    validate_erasure_volume_count, Footer, RecipientSlot, RecipientType, SuperHeader, VolumePool,
-    VolumePoolConfig, VolumeReader, VolumeWriter,
+    validate_erasure_volume_count, ExistingAppendVolume, Footer, RecipientSlot, RecipientType,
+    SuperHeader, VolumePool, VolumePoolConfig, VolumeReader, VolumeWriter,
 };
 use rand::rngs::OsRng;
 use rand::RngCore;
@@ -614,6 +614,8 @@ impl ArchiveWriterBuilder {
         let mut recipients = Vec::new();
         let mut recovered_session: Option<(KeySession, VolumeKey)> = None;
         let mut append_retained_end = era_volume::DATA_REGION_START;
+        let mut append_retained_ends: Vec<u64> = Vec::new();
+        let mut append_existing_volumes: Vec<ExistingAppendVolume> = Vec::new();
         let mut append_data_block_count = 0u32;
         let mut append_metadata_block_id = crate::encryption_context::METADATA_BLOCK_ID_BASE;
         let mut append_checkpoint_exists = false;
@@ -658,11 +660,6 @@ impl ArchiveWriterBuilder {
                     "Append mode is not supported for erasure-coded archives".into(),
                 ));
             }
-            if loaded_header.total_volumes() > 1 {
-                return Err(era_common::EraError::InvalidFormat(
-                    "Append mode is only supported for single-volume archives".into(),
-                ));
-            }
             drop(vol0_reader);
 
             // 2. Inherit archive DNA
@@ -682,44 +679,20 @@ impl ArchiveWriterBuilder {
                 ArchiveReader::open_with_providers(&self.output_path, providers).await?;
             reader.preflight_metadata_recovery().await?;
 
-            let session = reader.session().try_clone()?;
-            let volume_key = session.unwrap_volume_key(
-                loaded_header.encrypted_volume_key().nonce(),
-                loaded_header.encrypted_volume_key().ciphertext(),
-            )?;
-            recovered_session = Some((session, volume_key));
-
-            let footer = reader
-                .volume_readers()
-                .first()
-                .and_then(|vr| vr.footer().cloned())
-                .ok_or_else(|| {
-                    era_common::EraError::CorruptedHeader(
-                        "Existing archive has no footer - cannot append".into(),
-                    )
-                })?;
-
-            let mut manifest_opt = reader.manifest().cloned();
-            if let Some(ref manifest) = manifest_opt {
-                let seq = loaded_header.volume_sequence();
-                if let Some(&committed_end) = manifest.volume_committed_ends.get(usize::from(seq)) {
-                    if footer.data_end_offset() < committed_end {
-                        return Err(EraError::IntegrityError(format!(
-                            "Volume {} footer data_end_offset {} is less than manifest committed end {}. \
-                             This indicates footer corruption or manifest mismatch.",
-                            seq, footer.data_end_offset(), committed_end
-                        )));
-                    }
-                }
+            let expected_volumes = usize::from(loaded_header.total_volumes().max(1));
+            if reader.volume_readers().len() != expected_volumes {
+                return Err(era_common::EraError::CorruptedHeader(format!(
+                    "Expected {} volumes for non-EC append, found {}",
+                    expected_volumes,
+                    reader.volume_readers().len()
+                )));
             }
 
-            let vol0 = reader.volume_readers().first().ok_or_else(|| {
-                era_common::EraError::CorruptedHeader("Missing volume 0 reader".into())
-            })?;
-            let manifest_committed_end = manifest_opt
-                .as_ref()
-                .and_then(|m| m.volume_committed_ends.first().copied());
-            append_checkpoint_exists = footer.last_checkpoint_offset() > 0;
+            let mut manifest_opt = reader.manifest().cloned();
+            append_checkpoint_exists = reader
+                .volume_readers()
+                .iter()
+                .any(|vr| vr.footer().is_some_and(|f| f.last_checkpoint_offset() > 0));
             if self.enable_checkpoint
                 && self.recovery_options_explicit
                 && self.recovery_options.strategy == RecoveryStrategy::Abort
@@ -730,23 +703,84 @@ impl ArchiveWriterBuilder {
                         .into(),
                 ));
             }
-            let retained = scan_retained_data_region(RetainedVolume {
-                reader: vol0,
-                footer: &footer,
-                manifest_committed_end,
-            })
-            .await?;
-            let committed_end = retained.end;
-            append_retained_end = committed_end;
-            append_data_block_count = retained.block_count;
 
             let append_resume_requested = self.enable_checkpoint
                 && append_checkpoint_exists
                 && (!self.recovery_options_explicit
                     || self.recovery_options.strategy == RecoveryStrategy::Resume);
-            // Authenticate the old checkpoint before truncation, but never import its
-            // locations or progress into a new append session.
-            if let Some(legacy_ckpt_offset) = retained.legacy_terminal_checkpoint_offset {
+
+            let mut global_block_spans: Vec<(VolumeId, u64, u32)> = Vec::new();
+            let mut legacy_ckpt_matches: Vec<(usize, u64, u32)> = Vec::new();
+            for (idx, vr) in reader.volume_readers().iter().enumerate() {
+                let header = vr.header().clone();
+                if usize::from(header.volume_sequence()) != idx {
+                    return Err(era_common::EraError::CorruptedHeader(format!(
+                        "Non-contiguous volume sequence at index {idx}: found {}",
+                        header.volume_sequence()
+                    )));
+                }
+                let footer = vr.footer().cloned().ok_or_else(|| {
+                    era_common::EraError::CorruptedHeader(format!(
+                        "Existing archive volume {idx} has no footer - cannot append"
+                    ))
+                })?;
+                let manifest_committed_end = manifest_opt
+                    .as_ref()
+                    .and_then(|m| m.volume_committed_ends.get(idx).copied());
+                if let Some(committed_end) = manifest_committed_end {
+                    if footer.data_end_offset() < committed_end {
+                        return Err(EraError::IntegrityError(format!(
+                            "Volume {} footer data_end_offset {} is less than manifest committed end {}. \
+                             This indicates footer corruption or manifest mismatch.",
+                            idx,
+                            footer.data_end_offset(),
+                            committed_end
+                        )));
+                    }
+                }
+                let retained = scan_retained_data_region(RetainedVolume {
+                    reader: vr,
+                    footer: &footer,
+                    manifest_committed_end,
+                })
+                .await?;
+                append_data_block_count = append_data_block_count
+                    .checked_add(retained.block_count)
+                    .ok_or_else(|| EraError::InvalidFormat("data block count overflow".into()))?;
+                append_retained_ends.push(retained.end);
+                let vol_id = header.volume_id();
+                for (offset, len) in retained.block_spans {
+                    global_block_spans.push((vol_id, offset, len));
+                }
+                if let Some(legacy_ckpt_offset) = retained.legacy_terminal_checkpoint_offset {
+                    legacy_ckpt_matches.push((idx, legacy_ckpt_offset, retained.block_count));
+                }
+                append_existing_volumes.push(ExistingAppendVolume {
+                    header,
+                    footer,
+                    retained_end: retained.end,
+                    block_count: retained.block_count,
+                });
+            }
+
+            let last_vol = append_existing_volumes.last().ok_or_else(|| {
+                era_common::EraError::CorruptedHeader("Missing existing volumes for append".into())
+            })?;
+            let last_header = last_vol.header.clone();
+            let last_footer = last_vol.footer.clone();
+            let committed_end = last_vol.retained_end;
+            append_retained_end = committed_end;
+
+            let session = reader.session().try_clone()?;
+            let volume_key = session.unwrap_volume_key(
+                last_header.encrypted_volume_key().nonce(),
+                last_header.encrypted_volume_key().ciphertext(),
+            )?;
+            recovered_session = Some((session, volume_key));
+
+            // Authenticate any legacy terminal checkpoint before truncation, without importing
+            // old progress into a new append session.
+            if !legacy_ckpt_matches.is_empty() {
                 if append_checkpoint_exists {
                     CheckpointManager::load_from_durable_checkpoint(
                         &self.output_path,
@@ -757,26 +791,32 @@ impl ArchiveWriterBuilder {
                         reader.epoch_id(),
                     )
                     .await?;
-                } else {
-                    // A prior StartFresh append session cleared the footer checkpoint pointer
-                    // before exiting without finalizing; authenticate the legacy/metadata
-                    // checkpoint block at the retained boundary before trimming it at finalization.
-                    crate::checkpoint::read_checkpoint(
-                        vol0,
-                        reader.session(),
-                        reader.volume_key(),
-                        *reader.header().salt(),
-                        reader.archive_id_bytes(),
-                        reader.epoch_id(),
-                        legacy_ckpt_offset,
-                        None,
-                    )
-                    .await?;
                 }
-                if let Some(manifest) = manifest_opt.as_mut() {
-                    manifest.committed_horizon = committed_end;
-                    if let Some(old_end) = manifest.volume_committed_ends.first_mut() {
-                        *old_end = committed_end;
+                for (idx, legacy_ckpt_offset, _) in legacy_ckpt_matches {
+                    if !append_checkpoint_exists {
+                        let vr = &reader.volume_readers()[idx];
+                        crate::checkpoint::read_checkpoint(
+                            vr,
+                            reader.session(),
+                            reader.volume_key(),
+                            *vr.header().salt(),
+                            reader.archive_id_bytes(),
+                            reader.epoch_id(),
+                            legacy_ckpt_offset,
+                            None,
+                        )
+                        .await?;
+                    }
+                    if let Some(manifest) = manifest_opt.as_mut() {
+                        if let Some(old_end) = manifest.volume_committed_ends.get_mut(idx) {
+                            *old_end = append_retained_ends[idx];
+                        }
+                        manifest.committed_horizon = manifest
+                            .volume_committed_ends
+                            .iter()
+                            .copied()
+                            .max()
+                            .unwrap_or(era_volume::DATA_REGION_START);
                     }
                 }
             } else if append_resume_requested {
@@ -795,8 +835,8 @@ impl ArchiveWriterBuilder {
             recovered_index_entries = recover_append_index_entries(
                 &reader,
                 &catalog,
-                committed_end,
-                &retained.block_spans,
+                &append_retained_ends,
+                &global_block_spans,
                 &config.compression,
             )
             .await?;
@@ -806,8 +846,8 @@ impl ArchiveWriterBuilder {
                 reader.volume_readers().iter().filter_map(|vr| vr.footer()),
             );
             append_catalog = Some(catalog);
-            append_footer = Some(footer);
-            append_header = Some(loaded_header);
+            append_footer = Some(last_footer);
+            append_header = Some(last_header);
         } else if self.enable_checkpoint {
             let checkpoint_hit = if output_preexisted {
                 CheckpointManager::find_checkpoint_volume(&self.output_path).await?
@@ -926,8 +966,11 @@ impl ArchiveWriterBuilder {
                             self.append_keypair.as_ref(),
                             self.append_hybrid_keypair.as_ref(),
                         )?;
-                        let (session, volume_key) =
-                            crate::auth::unlock_header_session(&loaded_header, &providers)?;
+                        let (session, volume_key) = crate::auth::unlock_header_session_async(
+                            loaded_header.clone(),
+                            providers,
+                        )
+                        .await?;
                         let mgr = CheckpointManager::load_from_durable_checkpoint(
                             &self.output_path,
                             &session,
@@ -1475,7 +1518,24 @@ impl ArchiveWriterBuilder {
             None
         };
 
-        let volume_pool = if append_to_existing || is_create_resume {
+        let volume_pool = if append_to_existing {
+            if enable_erasure {
+                return Err(era_common::EraError::InvalidFormat(
+                    "Append mode is not supported for erasure-coded archives".into(),
+                ));
+            }
+            let mut pool = VolumePool::open_append_non_ec_at(
+                backend.clone(),
+                pool_config,
+                append_existing_volumes,
+                append_retained_ends,
+            )
+            .await?;
+            if clear_checkpoint_after_open {
+                pool.clear_backup_footer_gap(0).await?;
+            }
+            pool
+        } else if is_create_resume {
             if enable_erasure {
                 return Err(era_common::EraError::InvalidFormat(
                     "Append mode is not supported for erasure-coded archives".into(),
@@ -1484,11 +1544,6 @@ impl ArchiveWriterBuilder {
             let footer = append_footer
                 .as_ref()
                 .ok_or_else(|| era_common::EraError::CorruptedHeader("Missing footer".into()))?;
-            let initial_ends = if is_create_resume {
-                Vec::new()
-            } else {
-                vec![append_retained_end]
-            };
             let mut pool = VolumePool::open_append_single_at(
                 backend.clone(),
                 pool_config,
@@ -1496,7 +1551,7 @@ impl ArchiveWriterBuilder {
                 footer,
                 append_retained_end,
                 append_data_block_count,
-                initial_ends,
+                Vec::new(),
             )
             .await?;
             if clear_checkpoint_after_open {
@@ -3080,8 +3135,8 @@ fn build_append_auth_providers(
 async fn recover_append_index_entries(
     reader: &ArchiveReader,
     catalog: &Catalog,
-    committed_end: u64,
-    block_spans: &[(u64, u32)],
+    retained_ends: &[u64],
+    block_spans: &[(VolumeId, u64, u32)],
     compression: &era_common::CompressionConfig,
 ) -> Result<Vec<(ChunkHash, BlockLocation)>> {
     let mut loc_by_slot: HashMap<u32, BlockLocation> =
@@ -3105,11 +3160,11 @@ async fn recover_append_index_entries(
             let slot_index = u32::try_from(entry.block_id().sequence())
                 .map_err(|_| EraError::IntegrityError("Index block_id exceeds u32".into()))?;
             let location = loc_by_slot.get(&slot_index).cloned().unwrap_or_else(|| {
-                let (offset, len) = block_spans
+                let (vol_id, offset, len) = block_spans
                     .get(slot_index as usize)
                     .copied()
-                    .unwrap_or((0, entry.length()));
-                BlockLocation::single(entry.volume_id(), slot_index, offset, len)
+                    .unwrap_or((entry.volume_id(), 0, entry.length()));
+                BlockLocation::single(vol_id, slot_index, offset, len)
             });
             entries.push((*entry.hash(), location));
         }
@@ -3120,9 +3175,10 @@ async fn recover_append_index_entries(
         return Ok(Vec::new());
     }
 
-    let vol0 = reader
-        .volume_readers()
+    let volume_readers = reader.volume_readers();
+    let fallback_vol_id = volume_readers
         .first()
+        .map(|vr| vr.header().volume_id())
         .ok_or_else(|| era_common::EraError::CorruptedHeader("Missing volume 0 reader".into()))?;
     let compressor: Box<dyn era_codec::Compressor> = match compression.algorithm {
         era_common::CompressionAlgorithm::None => Box::new(era_codec::NoCompressor),
@@ -3133,17 +3189,16 @@ async fn recover_append_index_entries(
             Box::new(era_codec::LZ4Compressor::new(compression.level))
         }
     };
-    let mut iter = SessionBlockIterator::new(
-        vol0,
+    let mut iter = MultiVolumeSessionBlockIterator::new(
+        volume_readers,
         reader.session(),
         reader.volume_key(),
         reader.nonce_context(),
         reader.archive_id_bytes(),
         reader.epoch_id(),
         compressor,
-        Some(vec![committed_end]),
+        Some(retained_ends.to_vec()),
     );
-    let vol_id = vol0.header().volume_id();
     let mut entries = Vec::new();
     while let Some(block_res) = iter.next_block().await {
         let decoded = block_res?;
@@ -3151,10 +3206,10 @@ async fn recover_append_index_entries(
             .get(&decoded.block_index)
             .cloned()
             .unwrap_or_else(|| {
-                let (offset, len) = block_spans
+                let (vol_id, offset, len) = block_spans
                     .get(decoded.block_index as usize)
                     .copied()
-                    .unwrap_or((0, 1));
+                    .unwrap_or((fallback_vol_id, 0, 1));
                 BlockLocation::single(vol_id, decoded.block_index, offset, len)
             });
         for (hash, _) in decoded.chunks {

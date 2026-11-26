@@ -312,6 +312,10 @@ impl StorageWriter for MemoryStorageWriter {
         }
         Ok(None)
     }
+
+    fn staged_path(&self) -> Option<&Path> {
+        self.staging.as_ref().map(|s| s.staged_path.as_path())
+    }
 }
 
 /// In-memory storage reader

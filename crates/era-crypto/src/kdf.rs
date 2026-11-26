@@ -29,9 +29,9 @@ pub struct KdfParams {
 /// archive is authenticated. These bounds are intentionally generous for real
 /// archives (production profile is 256 MiB / t=3 / p=4) while keeping the
 /// worst case bounded.
-pub const MAX_KDF_MEMORY_COST_KIB: u32 = 1024 * 1024; // 1 GiB
-pub const MAX_KDF_TIME_COST: u32 = 64;
-pub const MAX_KDF_PARALLELISM: u32 = 16;
+pub use era_common::{
+    MAX_KDF_MEMORY_COST_KIB, MAX_KDF_PARALLELISM, MAX_KDF_TIME_COST, MIN_KDF_MEMORY_PER_LANE_KIB,
+};
 
 impl Default for KdfParams {
     fn default() -> Self {
@@ -95,9 +95,12 @@ impl KdfParams {
                 self.memory_cost
             )));
         }
-        let min_memory = self.parallelism.checked_mul(8).ok_or_else(|| {
-            EraError::InvalidKey("KDF parallelism overflow while validating memory_cost".into())
-        })?;
+        let min_memory = self
+            .parallelism
+            .checked_mul(MIN_KDF_MEMORY_PER_LANE_KIB)
+            .ok_or_else(|| {
+                EraError::InvalidKey("KDF parallelism overflow while validating memory_cost".into())
+            })?;
         if self.memory_cost < min_memory {
             return Err(EraError::InvalidKey(format!(
                 "KDF memory_cost {} KiB is below the Argon2 minimum (8 * parallelism = {min_memory} KiB)",

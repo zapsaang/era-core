@@ -32,7 +32,7 @@ pub(crate) fn superheader_digest(header: &SuperHeader) -> Result<[u8; 32]> {
 /// Metadata snapshot of a retired volume whose write handle was closed to bound file descriptors.
 pub(crate) struct RetiredVolumeState {
     pub(crate) header: SuperHeader,
-    position: u64,
+    pub(crate) position: u64,
     block_count: u32,
     raw_bytes_written: u64,
     sequence: u64,
@@ -49,6 +49,72 @@ pub(crate) struct RetiredVolumeState {
     last_manifest_block_id: u32,
     pub(crate) staged_path: Option<PathBuf>,
     staged_base_offset: Option<u64>,
+}
+
+impl RetiredVolumeState {
+    pub(crate) fn from_existing_retired(
+        header: SuperHeader,
+        footer: &Footer,
+        retained_end: u64,
+        block_count: u32,
+    ) -> Self {
+        let (last_checkpoint_offset, last_checkpoint_block_id) =
+            if footer.last_checkpoint_offset() < retained_end {
+                (
+                    footer.last_checkpoint_offset(),
+                    footer.last_checkpoint_block_id(),
+                )
+            } else {
+                (0, 0)
+            };
+        let (last_catalog_offset, last_catalog_size, last_catalog_block_id) =
+            if footer.catalog_offset() < retained_end {
+                (
+                    footer.catalog_offset(),
+                    footer.catalog_size(),
+                    footer.catalog_block_id(),
+                )
+            } else {
+                (0, 0, 0)
+            };
+        let (last_index_offset, last_index_size, last_index_block_id) =
+            if footer.index_offset() < retained_end {
+                (
+                    footer.index_offset(),
+                    footer.index_size(),
+                    footer.index_block_id(),
+                )
+            } else {
+                (0, 0, 0)
+            };
+        let (last_manifest_offset, last_manifest_block_id) =
+            if footer.manifest_offset() < retained_end {
+                (footer.manifest_offset(), footer.manifest_block_id())
+            } else {
+                (0, 0)
+            };
+
+        Self {
+            header,
+            position: retained_end,
+            block_count,
+            raw_bytes_written: 0,
+            sequence: footer.sequence_number(),
+            max_size: None,
+            last_checkpoint_offset,
+            last_checkpoint_block_id,
+            last_catalog_offset,
+            last_catalog_size,
+            last_catalog_block_id,
+            last_index_offset,
+            last_index_size,
+            last_index_block_id,
+            last_manifest_offset,
+            last_manifest_block_id,
+            staged_path: None,
+            staged_base_offset: None,
+        }
+    }
 }
 
 /// Writer for a single volume
@@ -931,6 +997,48 @@ impl<W: StorageWriter> VolumeWriter<W> {
         };
 
         Ok((self.header, staged_path))
+    }
+
+    /// Return the temporary staged sibling path when this writer uses COW staging.
+    pub(crate) fn staged_path(&self) -> Option<&Path> {
+        self.writer.staged_path()
+    }
+
+    /// Stage `[0..prefix_len)` from an existing volume into a sibling `.era-tmp` file
+    /// without mutating the live volume until Phase 2 commit.
+    pub(crate) async fn stage_existing_prefix<B: StorageBackend<Writer = W>>(
+        backend: &B,
+        path: &Path,
+        prefix_len: u64,
+    ) -> Result<PathBuf> {
+        let reader = backend.open_read(path).await?;
+        let actual_size = reader.size();
+        if prefix_len < DATA_REGION_START || prefix_len > actual_size {
+            return Err(EraError::CorruptedFooter(format!(
+                "retired prefix_len {prefix_len} out of bounds [{DATA_REGION_START}..={actual_size}]"
+            )));
+        }
+        let mut staged = backend.create_staged_replace(path).await?;
+        let mut offset = 0u64;
+        while offset < prefix_len {
+            let chunk_len = usize::try_from((prefix_len - offset).min(COW_COPY_CHUNK_SIZE as u64))
+                .unwrap_or(COW_COPY_CHUNK_SIZE);
+            let chunk = reader.read_at(offset, chunk_len).await?;
+            if chunk.len() != chunk_len {
+                return Err(EraError::CorruptedFooter(format!(
+                    "short read while COW-staging retired volume prefix at offset {offset}"
+                )));
+            }
+            staged.append(&chunk).await?;
+            offset = offset
+                .checked_add(chunk.len() as u64)
+                .ok_or_else(|| EraError::InvalidFormat("COW copy offset overflow".into()))?;
+        }
+        drop(reader);
+        staged
+            .close_without_commit()
+            .await?
+            .ok_or_else(|| EraError::Other("create_staged_replace returned no staged path".into()))
     }
 
     /// Digest the bytes that finalization writes to both header locations.

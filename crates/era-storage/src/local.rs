@@ -488,6 +488,10 @@ impl StorageWriter for LocalStorageWriter {
         }
         Ok(None)
     }
+
+    fn staged_path(&self) -> Option<&Path> {
+        self.staging.as_ref().map(|s| s.staged_path.as_path())
+    }
 }
 
 #[cfg(unix)]

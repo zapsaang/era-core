@@ -10,7 +10,7 @@ use era_common::{
     Result, ShardHeader, VolumeId,
 };
 use era_storage::{StorageBackend, StorageReader, StorageWriter};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
 
@@ -150,8 +150,18 @@ pub struct VolumePool<B: StorageBackend> {
     initial_committed_ends: Vec<u64>,
     /// Position when each volume was opened for append, keyed by volume sequence (append mode only).
     append_start_positions: HashMap<u16, u64>,
+    /// Volume count when this pool was opened for append (used to detect rotation of retired headers).
+    initial_total_volumes: u16,
     /// Newly created rotated volume filenames during an uncommitted append session.
     uncommitted_rotated_files: Vec<String>,
+}
+
+/// Snapshot of an existing volume supplied to [`VolumePool::open_append_non_ec_at`].
+pub struct ExistingAppendVolume {
+    pub header: SuperHeader,
+    pub footer: crate::Footer,
+    pub retained_end: u64,
+    pub block_count: u32,
 }
 
 async fn clear_live_checkpoint_pointers<B: StorageBackend>(backend: &B, path: &Path) -> Result<()> {
@@ -274,6 +284,7 @@ impl<B: StorageBackend> VolumePool<B> {
             stats,
             initial_committed_ends: Vec::new(),
             append_start_positions: HashMap::new(),
+            initial_total_volumes: 0,
             uncommitted_rotated_files: Vec::new(),
         };
 
@@ -367,6 +378,7 @@ impl<B: StorageBackend> VolumePool<B> {
             stats,
             initial_committed_ends,
             append_start_positions,
+            initial_total_volumes: total_volumes,
             uncommitted_rotated_files: Vec::new(),
         })
     }
@@ -401,7 +413,7 @@ impl<B: StorageBackend> VolumePool<B> {
     /// continuing canonical block numbering from `initial_block_count`.
     pub async fn open_append_single_at(
         backend: B,
-        mut config: VolumePoolConfig,
+        config: VolumePoolConfig,
         header: SuperHeader,
         footer: &crate::Footer,
         append_offset: u64,
@@ -417,43 +429,119 @@ impl<B: StorageBackend> VolumePool<B> {
                     .into(),
             ));
         }
-        config.initial_volume_count = 1;
-        let volume_path = config.volume_path(0);
-        let volume_filename = extract_filename(&volume_path)?;
-
-        check_retained_volume_size(append_offset, config.max_volume_size)?;
-        let writer = VolumeWriter::open_append_at(
-            &backend,
-            Path::new(volume_filename),
-            header.clone(),
-            footer,
-            append_offset,
-            initial_block_count,
+        Self::open_append_non_ec_at(
+            backend,
+            config,
+            vec![ExistingAppendVolume {
+                header,
+                footer: footer.clone(),
+                retained_end: append_offset,
+                block_count: initial_block_count,
+            }],
+            initial_committed_ends,
         )
-        .await?;
-        let block_sequence = writer.block_count() as u64;
+        .await
+    }
 
+    /// Open a non-erasure single- or multi-volume archive for COW appending.
+    ///
+    /// Volumes `0..N-1` stay retired on disk (rewritten via COW staging only if
+    /// appending rotates beyond `N` volumes and updates `total_volumes`), while
+    /// volume `N-1` is opened via COW staging at its retained boundary.
+    pub async fn open_append_non_ec_at(
+        backend: B,
+        mut config: VolumePoolConfig,
+        existing_volumes: Vec<ExistingAppendVolume>,
+        initial_committed_ends: Vec<u64>,
+    ) -> Result<Self> {
+        if existing_volumes.is_empty() {
+            return Err(era_common::EraError::InvalidConfig(
+                "non-EC append requires at least one existing volume".into(),
+            ));
+        }
+        let total_volumes = checked_manifest_volume_count(existing_volumes.len())?;
+        if !initial_committed_ends.is_empty()
+            && initial_committed_ends.len() != existing_volumes.len()
+        {
+            return Err(era_common::EraError::InvalidConfig(format!(
+                "committed ends length {} does not match existing volume count {}",
+                initial_committed_ends.len(),
+                existing_volumes.len()
+            )));
+        }
+        config.initial_volume_count = 1;
+
+        let mut retired_volumes = Vec::with_capacity(existing_volumes.len().saturating_sub(1));
+        let mut volume_sizes = Vec::with_capacity(existing_volumes.len().saturating_sub(1));
+        let mut append_start_positions = HashMap::with_capacity(existing_volumes.len());
+        let last_idx = existing_volumes.len() - 1;
+        let template_header = existing_volumes[0].header.clone();
+        let mut active_writer = None;
+        let mut active_seq = 0u16;
+
+        for (expected_idx, vol) in existing_volumes.into_iter().enumerate() {
+            let seq = u16::try_from(expected_idx)
+                .map_err(|_| EraError::InvalidConfig("volume sequence exceeds u16".into()))?;
+            if usize::from(vol.header.volume_sequence()) != expected_idx {
+                return Err(era_common::EraError::InvalidConfig(format!(
+                    "expected volume sequence {expected_idx}, found {}",
+                    vol.header.volume_sequence()
+                )));
+            }
+            if expected_idx < last_idx {
+                append_start_positions.insert(seq, vol.retained_end);
+                volume_sizes.push((seq, vol.retained_end));
+                retired_volumes.push((
+                    seq,
+                    RetiredVolumeState::from_existing_retired(
+                        vol.header,
+                        &vol.footer,
+                        vol.retained_end,
+                        vol.block_count,
+                    ),
+                ));
+            } else {
+                let volume_path = config.volume_path(seq);
+                let volume_filename = extract_filename(&volume_path)?;
+                check_retained_volume_size(vol.retained_end, config.max_volume_size)?;
+                let writer = VolumeWriter::open_append_at(
+                    &backend,
+                    Path::new(volume_filename),
+                    vol.header,
+                    &vol.footer,
+                    vol.retained_end,
+                    vol.block_count,
+                )
+                .await?;
+                append_start_positions.insert(seq, vol.retained_end);
+                active_seq = seq;
+                active_writer = Some(writer);
+            }
+        }
+
+        let writer = active_writer.ok_or_else(|| {
+            era_common::EraError::InvalidConfig("missing active volume writer".into())
+        })?;
+        let block_sequence = writer.block_count() as u64;
         let stats = VolumePoolStats {
-            volume_count: 1,
+            volume_count: usize::from(total_volumes),
+            volume_sizes,
             ..Default::default()
         };
 
         Ok(Self {
             backend,
             config,
-            template_header: header,
+            template_header,
             writers: vec![writer],
-            sequences: vec![0],
-            retired_volumes: Vec::new(),
+            sequences: vec![active_seq],
+            retired_volumes,
             active_canonical_slot: 0,
             block_sequence,
             stats,
             initial_committed_ends,
-            append_start_positions: {
-                let mut map = HashMap::new();
-                map.insert(0, append_offset);
-                map
-            },
+            append_start_positions,
+            initial_total_volumes: total_volumes,
             uncommitted_rotated_files: Vec::new(),
         })
     }
@@ -1306,6 +1394,8 @@ impl<B: StorageBackend> VolumePool<B> {
             }
         }
 
+        let final_total_volumes =
+            checked_manifest_volume_count(self.retired_volumes.len() + self.writers.len())?;
         self.install_final_volume_count()?;
         let mut stats = std::mem::take(&mut self.stats);
 
@@ -1351,14 +1441,25 @@ impl<B: StorageBackend> VolumePool<B> {
             }
         } else {
             // Two-phase COW commit for append sessions:
-            // Phase 1 finalizes and syncs ALL staged volumes (new active + retired) without renaming
-            // any visible path. Any failure drops/deletes staged siblings and leaves the original
-            // archive 100% intact.
-            // Phase 2 publishes newly rotated volumes first, and replaces original volumes LAST.
-            let mut prepared_active: Vec<(PathBuf, Option<PathBuf>)> =
-                Vec::with_capacity(writers.len());
-            let mut prepared_retired: Vec<(PathBuf, Option<PathBuf>)> =
-                Vec::with_capacity(retired_volumes.len());
+            // Phase 1 finalizes and syncs ALL staged volumes (new active + modified retired)
+            // without renaming any visible path. Every staged sibling is registered in
+            // `pending_staged` BEFORE any async I/O so partial Phase 1 failure leaks nothing.
+            // Phase 2 publishes all newly created volumes BEFORE overwriting existing files,
+            // and never deletes published new volumes once any existing file has been overwritten.
+            let mut pending_staged: HashSet<PathBuf> = HashSet::new();
+            for writer in &writers {
+                if let Some(staged) = writer.staged_path() {
+                    pending_staged.insert(staged.to_path_buf());
+                }
+            }
+            for (_, state) in &retired_volumes {
+                if let Some(ref staged) = state.staged_path {
+                    pending_staged.insert(staged.clone());
+                }
+            }
+
+            let mut prepared_entries: Vec<(PathBuf, Option<PathBuf>, bool)> =
+                Vec::with_capacity(writers.len() + retired_volumes.len());
 
             let mut writers_iter = writers.into_iter().enumerate();
             let mut retired_iter = retired_volumes.into_iter();
@@ -1386,13 +1487,33 @@ impl<B: StorageBackend> VolumePool<B> {
                             idx_block_id,
                         )
                         .await?;
-                    prepared_active.push((target, staged_opt));
+                    if let Some(ref staged) = staged_opt {
+                        pending_staged.insert(staged.clone());
+                    }
+                    let is_new_volume = !self.append_start_positions.contains_key(&sequence);
+                    prepared_entries.push((target, staged_opt, is_new_volume));
                 }
 
-                for (seq, state) in &mut retired_iter {
+                for (seq, mut state) in &mut retired_iter {
+                    if state.staged_path.is_none()
+                        && final_total_volumes == self.initial_total_volumes
+                    {
+                        // Pre-existing retired volume untouched when no rotation updated total_volumes.
+                        continue;
+                    }
                     let volume_path = self.config.volume_path(seq);
                     let volume_filename = extract_filename(&volume_path)?;
                     let target = PathBuf::from(volume_filename);
+                    if state.staged_path.is_none() {
+                        let staged = VolumeWriter::<B::Writer>::stage_existing_prefix(
+                            &self.backend,
+                            Path::new(volume_filename),
+                            state.position,
+                        )
+                        .await?;
+                        pending_staged.insert(staged.clone());
+                        state.staged_path = Some(staged);
+                    }
                     let staged_opt = state.staged_path.clone();
                     let mut writer = VolumeWriter::reopen_for_finalize(
                         &self.backend,
@@ -1405,7 +1526,8 @@ impl<B: StorageBackend> VolumePool<B> {
                     writer
                         .finalize_with_catalog_staged(0, 0, 0, 0, 0, 0)
                         .await?;
-                    prepared_retired.push((target, staged_opt));
+                    let is_new_volume = !self.append_start_positions.contains_key(&seq);
+                    prepared_entries.push((target, staged_opt, is_new_volume));
                 }
                 Ok(())
             }
@@ -1413,49 +1535,52 @@ impl<B: StorageBackend> VolumePool<B> {
 
             if let Err(err) = phase1_res {
                 drop(writers_iter);
-                for (_, remaining_retired) in retired_iter {
-                    if let Some(staged) = remaining_retired.staged_path {
-                        let _ = self.backend.delete(&staged).await;
-                    }
-                }
-                for (_, staged_opt) in prepared_active.into_iter().chain(prepared_retired) {
-                    if let Some(staged) = staged_opt {
-                        let _ = self.backend.delete(&staged).await;
-                    }
+                drop(retired_iter);
+                for staged in pending_staged {
+                    let _ = self.backend.delete(&staged).await;
                 }
                 return Err(err);
             }
 
-            let has_rotated_retired = !prepared_retired.is_empty();
-            let mut published_new: Vec<PathBuf> = Vec::new();
-            let mut active_iter = prepared_active.into_iter();
-            let mut retired_commit_iter = prepared_retired.into_iter();
-            let phase2_res: Result<()> = async {
-                for (target, staged_opt) in &mut active_iter {
-                    if let Some(staged) = staged_opt {
-                        self.backend.rename_replace(&staged, &target).await?;
-                        if has_rotated_retired {
-                            published_new.push(target);
-                        }
+            let mut new_entries: Vec<(PathBuf, PathBuf)> = Vec::new();
+            let mut existing_entries: Vec<(PathBuf, PathBuf)> = Vec::new();
+            let mut remaining_staged: HashSet<PathBuf> = HashSet::new();
+            for (target, staged_opt, is_new) in prepared_entries {
+                if let Some(staged) = staged_opt {
+                    remaining_staged.insert(staged.clone());
+                    if is_new {
+                        new_entries.push((target, staged));
+                    } else {
+                        existing_entries.push((target, staged));
                     }
                 }
-                for (target, staged_opt) in &mut retired_commit_iter {
-                    if let Some(staged) = staged_opt {
-                        self.backend.rename_replace(&staged, &target).await?;
-                    }
+            }
+
+            let mut published_new: Vec<PathBuf> = Vec::new();
+            let mut any_existing_overwritten = false;
+            let phase2_res: Result<()> = async {
+                for (target, staged) in new_entries {
+                    self.backend.rename_replace(&staged, &target).await?;
+                    remaining_staged.remove(&staged);
+                    published_new.push(target);
+                }
+                for (target, staged) in existing_entries {
+                    self.backend.rename_replace(&staged, &target).await?;
+                    any_existing_overwritten = true;
+                    remaining_staged.remove(&staged);
                 }
                 Ok(())
             }
             .await;
 
             if let Err(err) = phase2_res {
-                for new_target in published_new {
-                    let _ = self.backend.delete(&new_target).await;
-                }
-                for (_, staged_opt) in active_iter.chain(retired_commit_iter) {
-                    if let Some(staged) = staged_opt {
-                        let _ = self.backend.delete(&staged).await;
+                if !any_existing_overwritten {
+                    for new_target in published_new {
+                        let _ = self.backend.delete(&new_target).await;
                     }
+                }
+                for staged in remaining_staged {
+                    let _ = self.backend.delete(&staged).await;
                 }
                 return Err(err);
             }

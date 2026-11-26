@@ -113,40 +113,64 @@ pub struct KdfConfig {
 impl KdfConfig {
     /// Validate the configuration
     pub fn validate(&self) -> Result<()> {
-        if let Some(ref profile) = self.profile {
-            if profile != "fast" && profile != "standard" && profile != "production" {
+        let (default_mem, default_parallelism) = match self.profile.as_deref() {
+            Some("fast") => (1024u32, 1u32),
+            Some("standard") | None => (65536u32, 4u32),
+            Some("production") => (262_144u32, 4u32),
+            Some(other) => {
                 return Err(EraError::InvalidConfig(format!(
                     "profile must be 'fast', 'standard', or 'production', got '{}'",
-                    profile
+                    other
                 )));
             }
-        }
+        };
 
         if let Some(mem) = self.memory_cost {
-            if mem < 1 {
+            if !(1..=era_common::MAX_KDF_MEMORY_COST_KIB).contains(&mem) {
                 return Err(EraError::InvalidConfig(format!(
-                    "memory_cost must be >= 1, got {}",
+                    "memory_cost must be in 1..={}, got {}",
+                    era_common::MAX_KDF_MEMORY_COST_KIB,
                     mem
                 )));
             }
         }
 
         if let Some(time) = self.time_cost {
-            if time < 1 {
+            if !(1..=era_common::MAX_KDF_TIME_COST).contains(&time) {
                 return Err(EraError::InvalidConfig(format!(
-                    "time_cost must be >= 1, got {}",
+                    "time_cost must be in 1..={}, got {}",
+                    era_common::MAX_KDF_TIME_COST,
                     time
                 )));
             }
         }
 
         if let Some(parallelism) = self.parallelism {
-            if parallelism < 1 {
+            if !(1..=era_common::MAX_KDF_PARALLELISM).contains(&parallelism) {
                 return Err(EraError::InvalidConfig(format!(
-                    "parallelism must be >= 1, got {}",
+                    "parallelism must be in 1..={}, got {}",
+                    era_common::MAX_KDF_PARALLELISM,
                     parallelism
                 )));
             }
+        }
+
+        let effective_mem = self.memory_cost.unwrap_or(default_mem);
+        let effective_parallelism = self.parallelism.unwrap_or(default_parallelism);
+        let min_mem = effective_parallelism
+            .checked_mul(era_common::MIN_KDF_MEMORY_PER_LANE_KIB)
+            .ok_or_else(|| {
+                EraError::InvalidConfig(
+                    "KDF parallelism overflow while validating memory_cost".into(),
+                )
+            })?;
+        if effective_mem < min_mem {
+            return Err(EraError::InvalidConfig(format!(
+                "memory_cost {} KiB is below the Argon2 minimum ({} * parallelism = {} KiB)",
+                effective_mem,
+                era_common::MIN_KDF_MEMORY_PER_LANE_KIB,
+                min_mem
+            )));
         }
 
         Ok(())

@@ -208,6 +208,16 @@ impl IndexBuilder {
         self.pending_hashes.contains(hash) || self.store.bloom_contains(hash)
     }
 
+    /// Look up an entry by chunk hash across unflushed buffer and committed Redb storage.
+    pub fn get(&self, hash: &ChunkHash) -> Result<Option<IndexEntry>> {
+        if self.pending_hashes.contains(hash) {
+            if let Some(entry) = self.buffer.iter().rfind(|entry| &entry.hash == hash) {
+                return Ok(Some(*entry));
+            }
+        }
+        self.store.get(hash)
+    }
+
     /// Get reference to the bloom filter
     #[must_use]
     pub fn bloom(&self) -> &Bloom<ChunkHash> {

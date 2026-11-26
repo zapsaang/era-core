@@ -54,7 +54,7 @@ pub use multi_volume::{
     DEFAULT_MAX_VOLUME_SIZE, MIN_VOLUME_SIZE,
 };
 pub use reader::VolumeReader;
-pub use volume_pool::{VolumePool, VolumePoolConfig, VolumePoolStats};
+pub use volume_pool::{ExistingAppendVolume, VolumePool, VolumePoolConfig, VolumePoolStats};
 pub use writer::{VolumeWriter, BACKUP_HEADER_FOOTER_RESERVED};
 
 use era_common::Result;

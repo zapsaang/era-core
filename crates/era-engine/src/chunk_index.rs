@@ -9,6 +9,7 @@
 
 use std::any::Any;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use era_common::{BlockId, BlockLocation, ChunkHash, Result as EraResult};
@@ -17,6 +18,8 @@ use parking_lot::{Condvar, Mutex, RwLock};
 
 /// Maximum number of entries allowed in `MemoryChunkIndex` to prevent unbounded memory growth.
 const MAX_MEMORY_INDEX_ENTRIES: usize = 1_000_000;
+/// Maximum fast-path cache size inside `RedbChunkIndex` before falling back to Redb lookups.
+const DEFAULT_MAX_CACHE_ENTRIES: usize = 256_000;
 
 /// Trait for chunk deduplication index implementations.
 ///
@@ -154,8 +157,10 @@ pub(crate) struct RedbChunkIndex {
     /// IndexBuilder accumulates entries for volume-embedded finalization.
     builder_state: Mutex<BuilderState>,
     builder_cv: Condvar,
-    /// Fast point-lookup map for dedup during the write session.
+    /// Bounded fast-path point-lookup cache for dedup during the write session.
     lookup: RwLock<HashMap<ChunkHash, BlockLocation>>,
+    max_cache_entries: usize,
+    total_entries: AtomicUsize,
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -173,13 +178,28 @@ impl RedbChunkIndex {
     }
 
     pub fn new_with_context(archive_id: [u8; 16], epoch_id: u32) -> EraResult<Self> {
+        Self::with_cache_limit(archive_id, epoch_id, DEFAULT_MAX_CACHE_ENTRIES)
+    }
+
+    pub(crate) fn with_cache_limit(
+        archive_id: [u8; 16],
+        epoch_id: u32,
+        max_cache_entries: usize,
+    ) -> EraResult<Self> {
         Ok(Self {
             builder_state: Mutex::new(BuilderState::Ready(IndexBuilder::new_default_with_context(
                 archive_id, epoch_id,
             )?)),
             builder_cv: Condvar::new(),
             lookup: RwLock::new(HashMap::new()),
+            max_cache_entries,
+            total_entries: AtomicUsize::new(0),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn in_memory_cache_len(&self) -> usize {
+        self.lookup.read().len()
     }
 
     /// Take the `IndexBuilder` out for finalization.
@@ -241,9 +261,9 @@ impl Drop for BusyBuilderGuard<'_> {
 }
 
 impl RedbChunkIndex {
-    fn put_with<F>(&self, op: F) -> EraResult<()>
+    fn try_with_builder<R, F>(&self, op: F) -> EraResult<Option<R>>
     where
-        F: FnOnce(&mut IndexBuilder) -> EraResult<()>,
+        F: FnOnce(&mut IndexBuilder) -> EraResult<R>,
     {
         let builder = {
             let mut state = self.builder_state.lock();
@@ -259,10 +279,7 @@ impl RedbChunkIndex {
                     }
                     BuilderState::Taken => {
                         *state = BuilderState::Taken;
-                        return Err(era_common::EraError::InvalidConfig(
-                            "Cannot insert after builder taken — finalization already started"
-                                .into(),
-                        ));
+                        return Ok(None);
                     }
                 }
             }
@@ -273,31 +290,66 @@ impl RedbChunkIndex {
             cv: &self.builder_cv,
             builder: Some(builder),
         };
-        let insert_result = if let Some(ref mut builder) = guard.builder {
-            op(builder)
+        let res = if let Some(ref mut builder) = guard.builder {
+            op(builder)?
         } else {
             return Err(era_common::EraError::InvalidConfig(
-                "Missing builder during index insert".into(),
+                "Missing builder during index operation".into(),
             ));
         };
         drop(guard);
-        insert_result
+        Ok(Some(res))
+    }
+
+    fn put_with<R, F>(&self, op: F) -> EraResult<R>
+    where
+        F: FnOnce(&mut IndexBuilder) -> EraResult<R>,
+    {
+        self.try_with_builder(op)?.ok_or_else(|| {
+            era_common::EraError::InvalidConfig(
+                "Cannot insert after builder taken — finalization already started".into(),
+            )
+        })
     }
 }
 
 impl ChunkIndex for RedbChunkIndex {
     fn contains(&self, hash: &ChunkHash) -> EraResult<bool> {
-        Ok(self.lookup.read().contains_key(hash))
+        Ok(self.get(hash)?.is_some())
     }
 
     fn get(&self, hash: &ChunkHash) -> EraResult<Option<BlockLocation>> {
-        Ok(self.lookup.read().get(hash).cloned())
+        let cached_len = {
+            let guard = self.lookup.read();
+            if let Some(loc) = guard.get(hash) {
+                return Ok(Some(loc.clone()));
+            }
+            guard.len()
+        };
+        if self.total_entries.load(Ordering::Acquire) <= cached_len {
+            return Ok(None);
+        }
+        let Some(entry_opt) =
+            self.try_with_builder(|builder| run_blocking_io(|| builder.get(hash)))?
+        else {
+            return Ok(None);
+        };
+        Ok(entry_opt.map(|entry| {
+            BlockLocation::single(
+                entry.volume_id(),
+                entry.block_id().sequence() as u32,
+                u64::from(entry.offset()),
+                entry.length(),
+            )
+        }))
     }
 
     fn put(&self, hash: ChunkHash, location: BlockLocation) -> EraResult<()> {
+        let cached_before = self.lookup.read().contains_key(&hash);
         // Insert into IndexBuilder for volume finalization FIRST.
-        let insert_result = self.put_with(|builder| {
+        let inserted_new = self.put_with(|builder| {
             run_blocking_io(|| {
+                let existed = cached_before || builder.get(&hash)?.is_some();
                 let entry = IndexEntry::new(
                     hash,
                     location.volume_id,
@@ -305,27 +357,45 @@ impl ChunkIndex for RedbChunkIndex {
                     0, // offset within block (not tracked at this level)
                     location.encrypted_size,
                 );
-                builder.insert(entry?)
+                builder.insert(entry?)?;
+                Ok(!existed)
             })
-        });
+        })?;
 
-        insert_result?;
+        if inserted_new {
+            self.total_entries.fetch_add(1, Ordering::AcqRel);
+        }
 
-        // Insert into lookup map for point queries (in-memory, non-blocking)
-        // Only execute this if the persistent write succeeded (after the ? above)
-        self.lookup.write().insert(hash, location);
+        // Cache hot entries in memory up to `max_cache_entries`; evicted hashes
+        // fall back cleanly to `IndexBuilder::get` on miss.
+        let mut guard = self.lookup.write();
+        if guard.contains_key(&hash) || guard.len() < self.max_cache_entries {
+            guard.insert(hash, location);
+        }
 
         Ok(())
     }
 
     fn delete(&self, hash: &ChunkHash) -> EraResult<()> {
-        self.lookup.write().remove(hash);
+        if self.lookup.write().remove(hash).is_some() {
+            loop {
+                let current = self.total_entries.load(Ordering::Acquire);
+                let next = current.saturating_sub(1);
+                if self
+                    .total_entries
+                    .compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    break;
+                }
+            }
+        }
         // No delete on IndexBuilder (append-only)
         Ok(())
     }
 
     fn len(&self) -> usize {
-        self.lookup.read().len()
+        self.total_entries.load(Ordering::Acquire)
     }
 
     fn flush(&self) -> EraResult<()> {
@@ -414,6 +484,47 @@ mod tests {
                 .contains("Cannot insert after builder taken"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn r2_02_redb_chunk_index_bounded_cache_falls_back_to_redb() {
+        let index = RedbChunkIndex::with_cache_limit([0x55; 16], 1, 4).unwrap();
+        let mut expected = Vec::new();
+        for i in 0..20u8 {
+            let mut hash_bytes = [0u8; 32];
+            hash_bytes[0] = i;
+            hash_bytes[31] = i.wrapping_mul(7);
+            let hash = ChunkHash::from_bytes(hash_bytes);
+            let loc = create_test_location(u32::from(i) + 10);
+            index.put(hash, loc.clone()).unwrap();
+            expected.push((hash, loc));
+        }
+
+        assert!(
+            index.in_memory_cache_len() <= 4,
+            "cache exceeded configured limit: {}",
+            index.in_memory_cache_len()
+        );
+        assert_eq!(index.len(), 20);
+
+        for (hash, loc) in &expected {
+            assert!(
+                index.contains(hash).unwrap(),
+                "missing chunk after eviction"
+            );
+            let fetched = index.get(hash).unwrap().expect("get via Redb fallback");
+            assert_eq!(fetched.volume_id, loc.volume_id);
+            assert_eq!(fetched.slot_index, loc.slot_index);
+            assert_eq!(fetched.encrypted_size, loc.encrypted_size);
+        }
+
+        let absent = ChunkHash::from_bytes([0xFE; 32]);
+        assert!(!index.contains(&absent).unwrap());
+        assert!(index.get(&absent).unwrap().is_none());
+
+        assert!(index.take_builder().is_some());
+        // Querying an uncached hash after take_builder returns Ok(None) cleanly.
+        assert!(index.get(&expected[19].0).unwrap().is_none());
     }
 
     #[test]

@@ -4,6 +4,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::{ErasureCodeConfig, MatrixDistributionConfig};
 
+/// Maximum Argon2id memory cost (KiB) allowed across untrusted headers and configuration.
+pub const MAX_KDF_MEMORY_COST_KIB: u32 = 1024 * 1024;
+/// Maximum Argon2id time cost (iterations) allowed across untrusted headers and configuration.
+pub const MAX_KDF_TIME_COST: u32 = 64;
+/// Maximum Argon2id parallelism (lanes) allowed across untrusted headers and configuration.
+pub const MAX_KDF_PARALLELISM: u32 = 16;
+/// Minimum Argon2id memory cost per lane (KiB) required by the KDF spec (`m_cost >= 8 * p_cost`).
+pub const MIN_KDF_MEMORY_PER_LANE_KIB: u32 = 8;
+
 /// Main archive configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]

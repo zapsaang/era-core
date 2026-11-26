@@ -9,7 +9,8 @@ use era_storage::{
 };
 use era_volume::{
     AccessPolicy, EncryptedVolumeKey, KeyWrapAlgorithm, RecipientSlot, RecipientType, SuperHeader,
-    VolumeReader, VolumeWriter, DATA_REGION_START, HEADER_SIZE,
+    VolumePool, VolumePoolConfig, VolumeReader, VolumeWriter, DATA_REGION_START, HEADER_SIZE,
+    MIN_VOLUME_SIZE,
 };
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -18,14 +19,19 @@ use tempfile::TempDir;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FailureMode {
     /// Fail on sync inside staged writer before atomic commit.
-    FailSyncOnStaged,
+    SyncOnStaged,
     /// Fail on atomic rename_replace during commit.
-    FailRenameReplace,
+    RenameReplace,
+    /// Fail when reopening a `.era-tmp` staged file for finalize.
+    OpenAppendOnStaged,
+    /// Fail on the N-th (1-based) rename_replace call.
+    NthRenameReplace(usize),
 }
 
 #[derive(Default)]
 struct FaultState {
     mode: Option<FailureMode>,
+    rename_calls: usize,
     ops: Vec<String>,
 }
 
@@ -70,7 +76,7 @@ impl RecordingFaultWriter {
         }
         matches!(
             self.state.lock().unwrap().mode,
-            Some(FailureMode::FailSyncOnStaged)
+            Some(FailureMode::SyncOnStaged)
         )
     }
 }
@@ -128,7 +134,7 @@ impl StorageWriter for RecordingFaultWriter {
         if self.is_staged
             && matches!(
                 self.state.lock().unwrap().mode,
-                Some(FailureMode::FailRenameReplace)
+                Some(FailureMode::RenameReplace)
             )
         {
             return Err(EraError::Io(std::io::Error::other(
@@ -145,6 +151,10 @@ impl StorageWriter for RecordingFaultWriter {
             .ops
             .push("close_without_commit".to_string());
         self.inner.close_without_commit().await
+    }
+
+    fn staged_path(&self) -> Option<&Path> {
+        self.inner.staged_path()
     }
 }
 
@@ -172,19 +182,26 @@ impl StorageBackend for RecordingFaultBackend {
     }
 
     async fn rename_replace(&self, from: &Path, to: &Path) -> Result<()> {
-        self.state
-            .lock()
-            .unwrap()
-            .ops
-            .push("rename_replace".to_string());
-        if matches!(
-            self.state.lock().unwrap().mode,
-            Some(FailureMode::FailRenameReplace)
-        ) {
-            return Err(EraError::Io(std::io::Error::other(
-                "injected rename_replace failure",
-            )));
-        }
+        let nth = {
+            let mut state = self.state.lock().unwrap();
+            state.ops.push("rename_replace".to_string());
+            state.rename_calls += 1;
+            let n = state.rename_calls;
+            match state.mode {
+                Some(FailureMode::RenameReplace) => {
+                    return Err(EraError::Io(std::io::Error::other(
+                        "injected rename_replace failure",
+                    )));
+                }
+                Some(FailureMode::NthRenameReplace(target)) if n == target => {
+                    return Err(EraError::Io(std::io::Error::other(format!(
+                        "injected rename_replace failure on call #{n}"
+                    ))));
+                }
+                _ => n,
+            }
+        };
+        let _ = nth;
         self.inner.rename_replace(from, to).await
     }
 
@@ -203,6 +220,16 @@ impl StorageBackend for RecordingFaultBackend {
     }
 
     async fn open_append(&self, path: &Path) -> Result<Self::Writer> {
+        let should_fail = path.to_string_lossy().contains(".era-tmp")
+            && matches!(
+                self.state.lock().unwrap().mode,
+                Some(FailureMode::OpenAppendOnStaged)
+            );
+        if should_fail {
+            return Err(EraError::Io(std::io::Error::other(
+                "injected open_append failure on staged retired volume",
+            )));
+        }
         let inner = self.inner.open_append(path).await?;
         Ok(RecordingFaultWriter {
             inner,
@@ -225,6 +252,10 @@ impl StorageBackend for RecordingFaultBackend {
 
     async fn stat(&self, path: &Path) -> Result<StorageMetadata> {
         self.inner.stat(path).await
+    }
+
+    fn remove_sync_on_drop(&self, path: &Path) {
+        self.inner.remove_sync_on_drop(path);
     }
 }
 
@@ -316,7 +347,7 @@ async fn permanent_failure_after_truncate_leaves_volume_openable_at_retained_end
         .await
         .unwrap();
 
-    backend.set_mode(FailureMode::FailSyncOnStaged);
+    backend.set_mode(FailureMode::SyncOnStaged);
     let err = writer.finalize().await.unwrap_err();
     assert!(
         matches!(err, EraError::Io(_)),
@@ -363,7 +394,7 @@ async fn transient_failure_after_truncate_rolls_back_to_byte_identical_volume() 
         .await
         .unwrap();
 
-    backend.set_mode(FailureMode::FailRenameReplace);
+    backend.set_mode(FailureMode::RenameReplace);
     let err = writer.finalize().await.unwrap_err();
     assert!(
         matches!(err, EraError::Io(_)),
@@ -554,7 +585,7 @@ async fn append_session_never_mutates_or_truncates_live_volume_before_commit() {
         .await
         .unwrap();
 
-    backend.set_mode(FailureMode::FailSyncOnStaged);
+    backend.set_mode(FailureMode::SyncOnStaged);
     let finalize_res = writer.finalize().await;
     assert!(finalize_res.is_err());
     assert!(backend.ops().iter().any(|op| op == "create_staged_replace"));
@@ -576,4 +607,138 @@ async fn append_session_never_mutates_or_truncates_live_volume_before_commit() {
     let reopened_footer = reopened.footer().unwrap();
     assert_eq!(reopened_footer.catalog_offset(), footer.catalog_offset());
     assert_eq!(reopened_footer.catalog_size(), footer.catalog_size());
+}
+
+fn list_tmp_files(dir: &Path) -> Vec<std::path::PathBuf> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|e| e.ok().map(|entry| entry.path()))
+        .filter(|p| p.to_string_lossy().contains(".era-tmp"))
+        .collect()
+}
+
+#[tokio::test]
+async fn finding4_phase1_retired_reopen_failure_cleans_all_staged_files() {
+    let temp = TempDir::new().unwrap();
+    let backend = RecordingFaultBackend::new(temp.path());
+    let base_path = temp.path().join("f4_phase1.era");
+    let pool_cfg = VolumePoolConfig::new(&base_path, 1).with_max_size(MIN_VOLUME_SIZE);
+
+    let mut header = test_header();
+    header.set_volume_sequence(0);
+    header.set_total_volumes(1);
+
+    {
+        let mut pool = VolumePool::create(backend.clone(), pool_cfg.clone(), header.clone())
+            .await
+            .unwrap();
+        pool.write_canonical_block(&test_block(0, 0x11, 10_000), BlockType::Data)
+            .await
+            .unwrap();
+        pool.finalize().await.unwrap();
+    }
+    let baseline_vol0 = std::fs::read(&base_path).unwrap();
+
+    let vol0_reader = VolumeReader::open(&backend, Path::new("f4_phase1.era"))
+        .await
+        .unwrap();
+    let vol0_header = vol0_reader.header().clone();
+    let vol0_footer = vol0_reader.footer().unwrap().clone();
+    drop(vol0_reader);
+
+    let mut pool = VolumePool::open_append_single(
+        backend.clone(),
+        pool_cfg,
+        vol0_header,
+        &vol0_footer,
+        vec![vol0_footer.data_end_offset()],
+    )
+    .await
+    .unwrap();
+    // Trigger rotation so vol0 becomes a staged retired volume and vol1 becomes staged active.
+    pool.write_canonical_block(&test_block(1, 0x22, 12_000), BlockType::Data)
+        .await
+        .unwrap();
+    assert!(
+        pool.stats().volume_count >= 2,
+        "test precondition: block 1 must rotate vol0 -> vol1 (count={})",
+        pool.stats().volume_count
+    );
+
+    backend.set_mode(FailureMode::OpenAppendOnStaged);
+    let err = pool.finalize().await;
+    assert!(
+        err.is_err(),
+        "Phase 1 reopen_for_finalize failure must return Err"
+    );
+
+    let leftover_tmp = list_tmp_files(temp.path());
+    assert!(
+        leftover_tmp.is_empty(),
+        "Phase 1 failure leaked staged .era-tmp files: {leftover_tmp:?}"
+    );
+    assert_eq!(
+        std::fs::read(&base_path).unwrap(),
+        baseline_vol0,
+        "Phase 1 failure must leave original vol0 byte-identical"
+    );
+}
+
+#[tokio::test]
+async fn finding4_phase2_failure_after_existing_overwrite_preserves_published_new_volumes() {
+    let temp = TempDir::new().unwrap();
+    let backend = RecordingFaultBackend::new(temp.path());
+    let base_path = temp.path().join("f4_phase2.era");
+    let pool_cfg = VolumePoolConfig::new(&base_path, 2).with_max_size(MIN_VOLUME_SIZE);
+
+    let mut header = test_header();
+    header.set_total_volumes(2);
+
+    {
+        let mut pool = VolumePool::create(backend.clone(), pool_cfg.clone(), header.clone())
+            .await
+            .unwrap();
+        pool.write_canonical_block(&test_block(0, 0x41, 10_000), BlockType::Data)
+            .await
+            .unwrap();
+        pool.finalize().await.unwrap();
+    }
+
+    let vol0_reader = VolumeReader::open(&backend, Path::new("f4_phase2.era"))
+        .await
+        .unwrap();
+    let vol0_header = vol0_reader.header().clone();
+    drop(vol0_reader);
+
+    let mut pool = VolumePool::open_append(backend.clone(), pool_cfg, vol0_header)
+        .await
+        .unwrap();
+    // Overflow both existing volumes (0, 1) to force rotation to new active volumes (2, 3).
+    for id in 1..=3 {
+        pool.write_canonical_block(&test_block(id, 0x55, 12_000), BlockType::Data)
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        pool.stats().volume_count,
+        4,
+        "test precondition: must rotate 2-volume pool to 4 volumes"
+    );
+
+    // Rename order: #1 vol2 (new), #2 vol3 (new), #3 vol0 (existing overwritten!), #4 vol1 (existing fails!).
+    backend.set_mode(FailureMode::NthRenameReplace(4));
+    let err = pool.finalize().await;
+    assert!(err.is_err(), "Phase 2 4th rename failure must return Err");
+
+    let leftover_tmp = list_tmp_files(temp.path());
+    assert!(
+        leftover_tmp.is_empty(),
+        "Phase 2 partial failure must clean up remaining un-renamed .era-tmp files: {leftover_tmp:?}"
+    );
+    let vol2_path = era_volume::volume_path(&base_path, 2);
+    let vol3_path = era_volume::volume_path(&base_path, 3);
+    assert!(
+        vol2_path.exists() && vol3_path.exists(),
+        "Published new rotated volumes must NOT be deleted after existing vol0 was overwritten"
+    );
 }
