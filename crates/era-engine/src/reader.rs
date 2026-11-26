@@ -2250,6 +2250,7 @@ impl ArchiveReader {
         // Build maps for extraction
         let mut context = ExtractionContext::new();
         context.set_canonical_output_dir(canonical_output_dir.clone());
+        context.set_max_total_output_bytes(options.max_total_output_bytes);
         context.set_overwrite(options.overwrite);
 
         let normalize_target = |path: &Path| -> PathBuf {
@@ -2423,7 +2424,24 @@ impl ArchiveReader {
                     // far past the configured budget. The increment of stats.bytes_written
                     // captures the real write volume, including dedup/fan-out.
                     let bytes_written_before_block = stats.bytes_written;
-                    if let Err(err) = context.process_chunks(decoded.chunks, &mut stats) {
+                    let (returned_context, returned_stats, process_res) =
+                        match tokio::task::spawn_blocking(move || {
+                            let res = context.process_chunks(decoded.chunks, &mut stats);
+                            (context, stats, res)
+                        })
+                        .await
+                        {
+                            Ok(tuple) => tuple,
+                            Err(join_err) => {
+                                return Err(EraError::Other(format!(
+                                    "Failed to join extraction chunk processing task: {}",
+                                    join_err
+                                )));
+                            }
+                        };
+                    context = returned_context;
+                    stats = returned_stats;
+                    if let Err(err) = process_res {
                         return Self::fail_extraction_with_context(err, &mut context).await;
                     }
 
@@ -2526,51 +2544,65 @@ impl ArchiveReader {
             .filter_map(|p| p.parent().map(Path::to_path_buf))
             .collect();
         if let Err(e) = tokio::task::spawn_blocking(move || {
-            let mut dirs_to_sync = HashSet::new();
-            dirs_to_sync.insert(root.clone());
+            let root_fd = match crate::chunk_processor::open_root_dir_fd(&root) {
+                Ok(fd) => fd,
+                Err(e) => {
+                    warn!(
+                        "Failed to open extracted root directory {} for fsync: {}",
+                        root.display(),
+                        e
+                    );
+                    return;
+                }
+            };
+            let mut rel_dirs_to_sync: HashSet<PathBuf> = HashSet::new();
+            rel_dirs_to_sync.insert(PathBuf::new());
 
             let mut seen_parents = HashSet::new();
             for parent in parents {
                 if !seen_parents.insert(parent.clone()) {
                     continue;
                 }
-                let Ok(canonical_parent) = std::fs::canonicalize(&parent) else {
+                let synthetic_child = parent.join(".era_dir_sync");
+                let Ok((rel_parent, _)) =
+                    crate::chunk_processor::relative_target_in_root(&synthetic_child, &root)
+                else {
                     continue;
                 };
-                if !canonical_parent.starts_with(&root) {
-                    continue;
-                }
-                let mut cur = canonical_parent.as_path();
-                while cur.starts_with(&root) {
-                    dirs_to_sync.insert(cur.to_path_buf());
-                    if cur == root {
-                        break;
+                let mut cur = rel_parent.as_path();
+                loop {
+                    rel_dirs_to_sync.insert(cur.to_path_buf());
+                    match cur.parent() {
+                        Some(next) if !cur.as_os_str().is_empty() => cur = next,
+                        _ => break,
                     }
-                    let Some(next) = cur.parent() else {
-                        break;
-                    };
-                    cur = next;
                 }
             }
 
-            for dir in dirs_to_sync {
-                match std::fs::File::open(&dir) {
-                    Ok(handle) => {
+            for rel_dir in rel_dirs_to_sync {
+                let target_display = if rel_dir.as_os_str().is_empty() {
+                    root.clone()
+                } else {
+                    root.join(&rel_dir)
+                };
+                match crate::chunk_processor::open_parent_dir_no_follow(&root_fd, &rel_dir, false) {
+                    Ok(dir_fd) => {
+                        let handle = std::fs::File::from(dir_fd);
                         if let Err(e) = handle.sync_all() {
                             warn!(
                                 "Failed to fsync extracted output directory {}: {}",
-                                dir.display(),
+                                target_display.display(),
                                 e
                             );
                         } else {
                             #[cfg(test)]
-                            tests::record_synced_directory_for_test(&dir);
+                            tests::record_synced_directory_for_test(&target_display);
                         }
                     }
                     Err(e) => {
                         warn!(
                             "Failed to open extracted output directory {} for fsync: {}",
-                            dir.display(),
+                            target_display.display(),
                             e
                         );
                     }
@@ -2600,6 +2632,24 @@ impl ArchiveReader {
             extracted_paths.iter().cloned().collect();
 
         if let Err(e) = tokio::task::spawn_blocking(move || {
+            #[cfg(unix)]
+            let (canonical_output_dir, root_fd) = match fs::canonicalize(&output_dir)
+                .map_err(EraError::Io)
+                .and_then(|canon| {
+                    let fd = crate::chunk_processor::open_root_dir_fd(&canon)?;
+                    Ok((canon, fd))
+                }) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    warn!(
+                        "Failed to open output directory {} for metadata restoration: {}",
+                        output_dir.display(),
+                        e
+                    );
+                    return;
+                }
+            };
+
             for entry in &entries {
                 let expected_path = output_dir.join(&entry.path);
                 if !extracted_set.contains(&expected_path) {
@@ -2612,14 +2662,59 @@ impl ArchiveReader {
                 }
                 let output_path = expected_path;
 
-                let mut open_opts = std::fs::OpenOptions::new();
-                open_opts.write(true);
                 #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    open_opts.custom_flags(libc::O_NOFOLLOW);
-                }
-                let file = match open_opts.open(&output_path) {
+                let file = {
+                    let (rel_parent, file_name) =
+                        match crate::chunk_processor::relative_target_in_root(
+                            &output_path,
+                            &canonical_output_dir,
+                        ) {
+                            Ok(pair) => pair,
+                            Err(e) => {
+                                warn!(
+                                    "Refusing metadata restoration outside output directory {}: {}",
+                                    output_path.display(),
+                                    e
+                                );
+                                continue;
+                            }
+                        };
+                    let parent_fd = match crate::chunk_processor::open_parent_dir_no_follow(
+                        &root_fd,
+                        &rel_parent,
+                        false,
+                    ) {
+                        Ok(fd) => fd,
+                        Err(e) => {
+                            warn!(
+                                "Refusing metadata restoration across symlink parent for {}: {}",
+                                output_path.display(),
+                                e
+                            );
+                            continue;
+                        }
+                    };
+                    match rustix::fs::openat(
+                        &parent_fd,
+                        &file_name,
+                        rustix::fs::OFlags::WRONLY
+                            | rustix::fs::OFlags::NOFOLLOW
+                            | rustix::fs::OFlags::CLOEXEC,
+                        rustix::fs::Mode::empty(),
+                    ) {
+                        Ok(fd) => std::fs::File::from(fd),
+                        Err(errno) => {
+                            warn!(
+                                "Failed to open extracted file for metadata restoration {}: {}",
+                                output_path.display(),
+                                std::io::Error::from_raw_os_error(errno.raw_os_error())
+                            );
+                            continue;
+                        }
+                    }
+                };
+                #[cfg(not(unix))]
+                let file = match std::fs::OpenOptions::new().write(true).open(&output_path) {
                     Ok(f) => f,
                     Err(e) => {
                         warn!(
@@ -2714,16 +2809,73 @@ impl ArchiveReader {
         }
     }
 
-    async fn cleanup_partial_files(paths: &[PathBuf]) -> Result<()> {
+    async fn cleanup_partial_files(
+        canonical_output_dir: Option<&Path>,
+        paths: &[PathBuf],
+    ) -> Result<()> {
         let mut unique_paths: Vec<PathBuf> = Vec::new();
         for path in paths {
             if !unique_paths.iter().any(|p| p == path) {
                 unique_paths.push(path.clone());
             }
         }
+        #[cfg(unix)]
+        let canonical_output_dir = canonical_output_dir.map(Path::to_path_buf);
+        #[cfg(not(unix))]
+        let _ = canonical_output_dir;
 
         tokio::task::spawn_blocking(move || {
+            #[cfg(unix)]
+            let root_fd = canonical_output_dir
+                .as_deref()
+                .and_then(|root| crate::chunk_processor::open_root_dir_fd(root).ok());
+
             for path in unique_paths.into_iter().rev() {
+                #[cfg(unix)]
+                if let Some(canon_root) = canonical_output_dir.as_deref() {
+                    let unlink_target = root_fd
+                        .as_ref()
+                        .ok_or_else(|| {
+                            EraError::Security(
+                                "Root output directory descriptor unavailable".into(),
+                            )
+                        })
+                        .and_then(|root_fd| {
+                            let (rel_parent, file_name) =
+                                crate::chunk_processor::relative_target_in_root(&path, canon_root)?;
+                            let parent_fd = crate::chunk_processor::open_parent_dir_no_follow(
+                                root_fd,
+                                &rel_parent,
+                                false,
+                            )?;
+                            Ok((parent_fd, file_name))
+                        });
+                    match unlink_target {
+                        Ok((parent_fd, file_name)) => {
+                            if let Err(errno) = rustix::fs::unlinkat(
+                                &parent_fd,
+                                &file_name,
+                                rustix::fs::AtFlags::empty(),
+                            ) {
+                                if errno != rustix::io::Errno::NOENT {
+                                    tracing::warn!(
+                                        "Failed to clean up partial extracted file {}: {}",
+                                        path.display(),
+                                        std::io::Error::from_raw_os_error(errno.raw_os_error())
+                                    );
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                "Refusing unsafe partial cleanup for {}: {}",
+                                path.display(),
+                                err
+                            );
+                        }
+                    }
+                    continue;
+                }
                 if let Err(err) = std::fs::remove_file(&path) {
                     if err.kind() != std::io::ErrorKind::NotFound {
                         tracing::warn!(
@@ -2749,7 +2901,9 @@ impl ArchiveReader {
         let mut paths = context.take_created_output_paths();
         paths.extend(context.take_identity_links());
         if !paths.is_empty() {
-            if let Err(cleanup_err) = Self::cleanup_partial_files(&paths).await {
+            if let Err(cleanup_err) =
+                Self::cleanup_partial_files(context.canonical_output_dir.as_deref(), &paths).await
+            {
                 tracing::warn!(
                     "Partial extraction cleanup encountered an error: {}",
                     cleanup_err
@@ -3262,6 +3416,13 @@ impl ArchiveReader {
 
 fn validate_regular_file_chunks(entry: &FileEntry) -> Result<()> {
     if entry.file_type != era_ingest::FileType::File {
+        if !entry.chunks.is_empty() || entry.size != 0 {
+            return Err(EraError::InvalidFormat(format!(
+                "Non-regular entry '{}' ({:?}) must not declare chunks or non-zero size",
+                entry.path.display(),
+                entry.file_type
+            )));
+        }
         return Ok(());
     }
     if entry.size > MAX_DECLARED_FILE_SIZE {
@@ -4480,6 +4641,54 @@ mod tests {
             victim_meta.modified().unwrap(),
             original_mtime,
             "metadata restoration must not overwrite symlink target mtime"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn apply_extracted_metadata_refuses_parent_dir_symlink_swap_and_protects_victim() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp_dir = TempDir::new().unwrap();
+        let out_dir = temp_dir.path().join("out");
+        fs::create_dir_all(&out_dir).unwrap();
+
+        let victim_dir = temp_dir.path().join("victim_dir");
+        fs::create_dir_all(&victim_dir).unwrap();
+        let victim = victim_dir.join("target.bin");
+        fs::write(&victim, b"do not touch").unwrap();
+        let original_mtime =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        {
+            let f = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&victim)
+                .unwrap();
+            f.set_times(std::fs::FileTimes::new().set_modified(original_mtime))
+                .unwrap();
+        }
+        fs::set_permissions(&victim, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let swapped_sub = out_dir.join("sub");
+        std::os::unix::fs::symlink(&victim_dir, &swapped_sub).unwrap();
+        let extracted_path = swapped_sub.join("target.bin");
+
+        let mut entry = FileEntry::file(PathBuf::from("sub/target.bin"), 4);
+        entry.permissions = 0o777;
+        entry.mtime = Some(1_700_000_000);
+
+        ArchiveReader::apply_extracted_metadata(vec![entry], &out_dir, &[extracted_path]).await;
+
+        let victim_meta = fs::metadata(&victim).unwrap();
+        assert_eq!(
+            victim_meta.permissions().mode() & 0o777,
+            0o600,
+            "openat parent-dir traversal must block chmod through swapped parent symlink"
+        );
+        assert_eq!(
+            victim_meta.modified().unwrap(),
+            original_mtime,
+            "openat parent-dir traversal must block mtime update through swapped parent symlink"
         );
     }
 
