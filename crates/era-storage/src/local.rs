@@ -5,56 +5,96 @@
 use async_trait::async_trait;
 use bytes::Bytes;
 use era_common::{EraError, Result};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use tokio::fs::{File, OpenOptions};
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 
 use crate::traits::{StorageBackend, StorageMetadata, StorageReader, StorageWriter};
 
-/// O_NOFOLLOW for unix targets whose value is known here.
-///
-/// The local backend creates volume files in directories that may be writable by
-/// other users (shared directories, removable media, restored backups). A symlink
-/// planted at a volume path must not redirect the truncating open to an arbitrary
-/// file, so create() refuses to follow a symlink final component.
-#[cfg(all(unix, any(target_os = "linux", target_os = "android")))]
-const O_NOFOLLOW: i32 = 0o400000;
-#[cfg(all(
-    unix,
-    any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    )
-))]
-const O_NOFOLLOW: i32 = 0x0100;
+static STAGED_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(unix)]
+fn apply_safe_open_flags(options: &mut OpenOptions) {
+    // O_NOFOLLOW refuses symlink final components; O_NONBLOCK avoids blocking on
+    // planted FIFOs before fstat validates that the opened node is a regular file.
+    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+}
+
+#[cfg(not(unix))]
+fn apply_safe_open_flags(_options: &mut OpenOptions) {}
+
+fn map_open_error(err: std::io::Error, path: &Path) -> EraError {
+    #[cfg(unix)]
+    if err.raw_os_error() == Some(libc::ELOOP) {
+        return EraError::PermissionDenied {
+            path: path.to_path_buf(),
+        };
+    }
+    EraError::Io(err)
+}
+
+async fn ensure_parent_dir(full_path: &Path) -> Result<()> {
+    if let Some(parent) = full_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(EraError::Io)?;
+        }
+    }
+    Ok(())
+}
+
+async fn reject_existing_non_regular(full_path: &Path) -> Result<()> {
+    if let Ok(metadata) = tokio::fs::symlink_metadata(full_path).await {
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return Err(EraError::PermissionDenied {
+                path: full_path.to_path_buf(),
+            });
+        }
+    }
+    Ok(())
+}
+
+async fn verify_opened_regular_file(file: &File, full_path: &Path) -> Result<u64> {
+    let metadata = file.metadata().await.map_err(EraError::Io)?;
+    if !metadata.is_file() {
+        return Err(EraError::PermissionDenied {
+            path: full_path.to_path_buf(),
+        });
+    }
+    Ok(metadata.len())
+}
+
+fn make_staged_path(target: &Path) -> Result<PathBuf> {
+    let file_name = target.file_name().ok_or_else(|| {
+        EraError::InvalidConfig(format!(
+            "staged replacement target has no file name: {}",
+            target.display()
+        ))
+    })?;
+    let seq = STAGED_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let mut staged_name = OsString::from(".");
+    staged_name.push(file_name);
+    staged_name.push(format!(".era-tmp.{pid}.{seq}"));
+    Ok(match target.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(staged_name),
+        _ => PathBuf::from(staged_name),
+    })
+}
 
 /// Build the open options used by StorageBackend::create.
 ///
 /// create() keeps its historical truncate-and-overwrite semantics for regular
-/// files (volume rotation and crash-retry rely on it) but never follows a symlink
-/// final component on platforms where O_NOFOLLOW is known.
+/// files (volume rotation and crash-retry rely on it) while refusing symlinks
+/// and non-regular files via O_NOFOLLOW | O_NONBLOCK.
 fn create_open_options() -> OpenOptions {
     let mut options = OpenOptions::new();
     options.write(true).create(true).truncate(true);
-    #[cfg(any(
-        all(unix, any(target_os = "linux", target_os = "android")),
-        all(
-            unix,
-            any(
-                target_os = "macos",
-                target_os = "ios",
-                target_os = "freebsd",
-                target_os = "openbsd",
-                target_os = "netbsd",
-                target_os = "dragonfly"
-            )
-        )
-    ))]
-    options.custom_flags(O_NOFOLLOW);
+    apply_safe_open_flags(&mut options);
     options
 }
 
@@ -138,57 +178,143 @@ impl StorageBackend for LocalStorageBackend {
 
     async fn create(&self, path: &Path) -> Result<Self::Writer> {
         let full_path = self.resolve_path(path);
+        ensure_parent_dir(&full_path).await?;
 
-        // Create parent directories if needed
-        if let Some(parent) = full_path.parent() {
-            tokio::fs::create_dir_all(parent)
-                .await
-                .map_err(EraError::Io)?;
-        }
-
-        // Reject an explicit symlink with a typed error; O_NOFOLLOW in
-        // create_open_options() is the race-free guard for the check-then-open gap.
-        let is_symlink = tokio::fs::symlink_metadata(&full_path)
-            .await
-            .is_ok_and(|metadata| metadata.file_type().is_symlink());
-        if is_symlink {
-            return Err(EraError::PermissionDenied { path: full_path });
-        }
+        // Reject an explicit symlink or non-regular file before opening with truncate.
+        reject_existing_non_regular(&full_path).await?;
 
         let options = create_open_options();
-        let file = options.open(&full_path).await.map_err(EraError::Io)?;
+        let file = options
+            .open(&full_path)
+            .await
+            .map_err(|err| map_open_error(err, &full_path))?;
+        verify_opened_regular_file(&file, &full_path).await?;
 
         // Make the new directory entry durable before callers treat the volume as
         // created; failures are logged inside the helper (best-effort).
         sync_parent_directory(&full_path).await;
 
-        Ok(LocalStorageWriter { file, size: 0 })
+        Ok(LocalStorageWriter {
+            file: Some(file),
+            size: 0,
+            staging: None,
+        })
+    }
+
+    async fn create_exclusive(&self, path: &Path) -> Result<Self::Writer> {
+        let full_path = self.resolve_path(path);
+        ensure_parent_dir(&full_path).await?;
+        reject_existing_non_regular(&full_path).await?;
+
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        apply_safe_open_flags(&mut options);
+
+        let file = options
+            .open(&full_path)
+            .await
+            .map_err(|err| map_open_error(err, &full_path))?;
+        verify_opened_regular_file(&file, &full_path).await?;
+        sync_parent_directory(&full_path).await;
+
+        Ok(LocalStorageWriter {
+            file: Some(file),
+            size: 0,
+            staging: None,
+        })
+    }
+
+    async fn rename_replace(&self, from: &Path, to: &Path) -> Result<()> {
+        let full_from = self.resolve_path(from);
+        let full_to = self.resolve_path(to);
+        ensure_parent_dir(&full_to).await?;
+
+        let from_meta = tokio::fs::symlink_metadata(&full_from)
+            .await
+            .map_err(EraError::Io)?;
+        if from_meta.file_type().is_symlink() || !from_meta.is_file() {
+            return Err(EraError::PermissionDenied { path: full_from });
+        }
+        reject_existing_non_regular(&full_to).await?;
+
+        tokio::fs::rename(&full_from, &full_to)
+            .await
+            .map_err(EraError::Io)?;
+        sync_parent_directory(&full_to).await;
+        Ok(())
+    }
+
+    async fn create_staged_replace(&self, target: &Path) -> Result<Self::Writer> {
+        let full_target_path = self.resolve_path(target);
+        ensure_parent_dir(&full_target_path).await?;
+        reject_existing_non_regular(&full_target_path).await?;
+
+        for attempt in 0..16u8 {
+            let staged_rel = make_staged_path(target)?;
+            match self.create_exclusive(&staged_rel).await {
+                Ok(mut writer) => {
+                    let full_staged_path = self.resolve_path(&staged_rel);
+                    writer.staging = Some(LocalStagedTarget {
+                        staged_path: staged_rel,
+                        full_staged_path,
+                        full_target_path,
+                        committed: false,
+                    });
+                    return Ok(writer);
+                }
+                Err(EraError::Io(ref err))
+                    if err.kind() == std::io::ErrorKind::AlreadyExists && attempt < 15 =>
+                {
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(EraError::Io(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "exhausted attempts creating unique staged file",
+        )))
     }
 
     async fn open_append(&self, path: &Path) -> Result<Self::Writer> {
         let full_path = self.resolve_path(path);
 
         // O_APPEND would override write_at's seek; append already seeks to the tracked end.
-        let file = OpenOptions::new()
-            .write(true)
+        let mut options = OpenOptions::new();
+        options.write(true);
+        apply_safe_open_flags(&mut options);
+        let file = options
             .open(&full_path)
             .await
-            .map_err(EraError::Io)?;
+            .map_err(|err| map_open_error(err, &full_path))?;
 
-        let metadata = file.metadata().await.map_err(EraError::Io)?;
-        let size = metadata.len();
+        let size = verify_opened_regular_file(&file, &full_path).await?;
 
-        Ok(LocalStorageWriter { file, size })
+        Ok(LocalStorageWriter {
+            file: Some(file),
+            size,
+            staging: None,
+        })
     }
 
     async fn open_read(&self, path: &Path) -> Result<Self::Reader> {
         let full_path = self.resolve_path(path);
 
-        let file = File::open(&full_path).await.map_err(EraError::Io)?;
-        let metadata = file.metadata().await.map_err(EraError::Io)?;
-        let size = metadata.len();
+        let mut options = OpenOptions::new();
+        options.read(true);
+        apply_safe_open_flags(&mut options);
+        let file = options
+            .open(&full_path)
+            .await
+            .map_err(|err| map_open_error(err, &full_path))?;
 
-        Ok(LocalStorageReader { file, size })
+        let size = verify_opened_regular_file(&file, &full_path).await?;
+        let std_file = file.into_std().await;
+
+        Ok(LocalStorageReader {
+            file: Arc::new(std_file),
+            size,
+        })
     }
 
     async fn exists(&self, path: &Path) -> bool {
@@ -205,9 +331,12 @@ impl StorageBackend for LocalStorageBackend {
 
     async fn stat(&self, path: &Path) -> Result<StorageMetadata> {
         let full_path = self.resolve_path(path);
-        let metadata = tokio::fs::metadata(&full_path)
+        let metadata = tokio::fs::symlink_metadata(&full_path)
             .await
             .map_err(EraError::Io)?;
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return Err(EraError::PermissionDenied { path: full_path });
+        }
 
         Ok(StorageMetadata {
             size: metadata.len(),
@@ -230,35 +359,71 @@ impl StorageBackend for LocalStorageBackend {
     }
 }
 
+struct LocalStagedTarget {
+    staged_path: PathBuf,
+    full_staged_path: PathBuf,
+    full_target_path: PathBuf,
+    committed: bool,
+}
+
 /// Writer for local filesystem storage
 pub struct LocalStorageWriter {
-    file: File,
+    file: Option<File>,
     size: u64,
+    staging: Option<LocalStagedTarget>,
+}
+
+impl LocalStorageWriter {
+    fn file_mut(&mut self) -> Result<&mut File> {
+        self.file
+            .as_mut()
+            .ok_or_else(|| EraError::Io(std::io::Error::other("storage writer already closed")))
+    }
+}
+
+impl Drop for LocalStorageWriter {
+    fn drop(&mut self) {
+        drop(self.file.take());
+        if let Some(ref staged) = self.staging {
+            if !staged.committed {
+                let _ = std::fs::remove_file(&staged.full_staged_path);
+            }
+        }
+    }
 }
 
 #[async_trait]
 impl StorageWriter for LocalStorageWriter {
     async fn append(&mut self, data: &[u8]) -> Result<u64> {
         let offset = self.size;
+        let len_u64 = u64::try_from(data.len())
+            .map_err(|_| EraError::InvalidFormat("append length exceeds u64".into()))?;
+        let new_size = offset
+            .checked_add(len_u64)
+            .ok_or_else(|| EraError::InvalidFormat("storage size overflow".into()))?;
+        let file = self.file_mut()?;
         // Seek to end before writing to ensure correctness after write_at
-        self.file
-            .seek(std::io::SeekFrom::Start(offset))
+        file.seek(std::io::SeekFrom::Start(offset))
             .await
             .map_err(EraError::Io)?;
-        self.file.write_all(data).await.map_err(EraError::Io)?;
-        self.size += data.len() as u64;
+        file.write_all(data).await.map_err(EraError::Io)?;
+        self.size = new_size;
         Ok(offset)
     }
 
     async fn write_at(&mut self, offset: u64, data: &[u8]) -> Result<()> {
-        self.file
-            .seek(std::io::SeekFrom::Start(offset))
+        let len_u64 = u64::try_from(data.len())
+            .map_err(|_| EraError::InvalidFormat("write_at length exceeds u64".into()))?;
+        let new_pos = offset
+            .checked_add(len_u64)
+            .ok_or_else(|| EraError::InvalidFormat("write_at offset overflow".into()))?;
+        let file = self.file_mut()?;
+        file.seek(std::io::SeekFrom::Start(offset))
             .await
             .map_err(EraError::Io)?;
-        self.file.write_all(data).await.map_err(EraError::Io)?;
+        file.write_all(data).await.map_err(EraError::Io)?;
 
         // Update size if we wrote past the end
-        let new_pos = offset + data.len() as u64;
         if new_pos > self.size {
             self.size = new_pos;
         }
@@ -267,7 +432,7 @@ impl StorageWriter for LocalStorageWriter {
     }
 
     async fn sync(&mut self) -> Result<()> {
-        self.file.sync_all().await.map_err(EraError::Io)
+        self.file_mut()?.sync_all().await.map_err(EraError::Io)
     }
 
     fn current_size(&self) -> u64 {
@@ -275,38 +440,109 @@ impl StorageWriter for LocalStorageWriter {
     }
 
     async fn truncate(&mut self, size: u64) -> Result<()> {
-        self.file.set_len(size).await.map_err(EraError::Io)?;
+        self.file_mut()?.set_len(size).await.map_err(EraError::Io)?;
         self.size = size;
         Ok(())
     }
 
     async fn close(mut self) -> Result<()> {
-        self.file.sync_all().await.map_err(EraError::Io)?;
-        // File is automatically closed when dropped
+        let file = self
+            .file
+            .take()
+            .ok_or_else(|| EraError::Io(std::io::Error::other("storage writer already closed")))?;
+        let sync_res = file.sync_all().await.map_err(EraError::Io);
+        drop(file);
+        sync_res?;
+
+        if let Some(mut staged) = self.staging.take() {
+            staged.committed = true;
+            let rename_res: Result<()> = async {
+                reject_existing_non_regular(&staged.full_target_path).await?;
+                tokio::fs::rename(&staged.full_staged_path, &staged.full_target_path)
+                    .await
+                    .map_err(EraError::Io)?;
+                sync_parent_directory(&staged.full_target_path).await;
+                Ok(())
+            }
+            .await;
+            if rename_res.is_err() {
+                let _ = tokio::fs::remove_file(&staged.full_staged_path).await;
+            }
+            return rename_res;
+        }
         Ok(())
     }
+
+    async fn close_without_commit(mut self) -> Result<Option<PathBuf>> {
+        let file = self
+            .file
+            .take()
+            .ok_or_else(|| EraError::Io(std::io::Error::other("storage writer already closed")))?;
+        let sync_res = file.sync_all().await.map_err(EraError::Io);
+        drop(file);
+        sync_res?;
+
+        if let Some(mut staged) = self.staging.take() {
+            staged.committed = true;
+            return Ok(Some(staged.staged_path.clone()));
+        }
+        Ok(None)
+    }
+}
+
+#[cfg(unix)]
+fn read_exact_at_file(file: &std::fs::File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    file.read_exact_at(buf, offset)
+}
+
+#[cfg(not(unix))]
+fn read_exact_at_file(file: &std::fs::File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+    use std::io::{Read, Seek};
+    let mut cloned = file.try_clone()?;
+    cloned.seek(std::io::SeekFrom::Start(offset))?;
+    cloned.read_exact(buf)
 }
 
 /// Reader for local filesystem storage
 pub struct LocalStorageReader {
-    file: File,
+    file: Arc<std::fs::File>,
     size: u64,
 }
 
 #[async_trait]
 impl StorageReader for LocalStorageReader {
     async fn read_at(&self, offset: u64, len: usize) -> Result<Bytes> {
-        // Clone the file handle for thread-safe reading
-        let mut file = self.file.try_clone().await.map_err(EraError::Io)?;
-
-        file.seek(std::io::SeekFrom::Start(offset))
-            .await
-            .map_err(EraError::Io)?;
-
-        let mut buffer = vec![0u8; len];
-        file.read_exact(&mut buffer).await.map_err(EraError::Io)?;
-
-        Ok(Bytes::from(buffer))
+        if len == 0 {
+            return Ok(Bytes::new());
+        }
+        let len_u64 = u64::try_from(len)
+            .map_err(|_| EraError::InvalidFormat("read_at length exceeds u64".into()))?;
+        let snap_size = self.size;
+        let file = Arc::clone(&self.file);
+        tokio::task::spawn_blocking(move || {
+            if offset
+                .checked_add(len_u64)
+                .is_none_or(|end| end > snap_size)
+            {
+                let actual_size = file.metadata()?.len();
+                if offset
+                    .checked_add(len_u64)
+                    .is_none_or(|end| end > actual_size)
+                {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "read_at past EOF",
+                    ));
+                }
+            }
+            let mut buffer = vec![0u8; len];
+            read_exact_at_file(&file, &mut buffer, offset)?;
+            Ok(Bytes::from(buffer))
+        })
+        .await
+        .map_err(|err| EraError::AsyncError(format!("read_at task join error: {err}")))?
+        .map_err(EraError::Io)
     }
 
     async fn read_all_from(&self, offset: u64) -> Result<Bytes> {
@@ -316,7 +552,8 @@ impl StorageReader for LocalStorageReader {
         if offset >= self.size {
             return Ok(Bytes::new());
         }
-        let len = (self.size - offset) as usize;
+        let len = usize::try_from(self.size - offset)
+            .map_err(|_| EraError::InvalidFormat("read_all_from length exceeds usize".into()))?;
         self.read_at(offset, len).await
     }
 

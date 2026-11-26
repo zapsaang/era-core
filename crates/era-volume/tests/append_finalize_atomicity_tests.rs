@@ -159,6 +159,15 @@ impl StorageWriter for RecordingFaultWriter {
         self.state.lock().unwrap().ops.push("close".to_string());
         self.inner.close().await
     }
+
+    async fn close_without_commit(self) -> Result<Option<std::path::PathBuf>> {
+        self.state
+            .lock()
+            .unwrap()
+            .ops
+            .push("close_without_commit".to_string());
+        self.inner.close_without_commit().await
+    }
 }
 
 #[async_trait]
@@ -168,6 +177,36 @@ impl StorageBackend for RecordingFaultBackend {
 
     async fn create(&self, path: &Path) -> Result<Self::Writer> {
         let inner = self.inner.create(path).await?;
+        Ok(RecordingFaultWriter {
+            inner,
+            state: Arc::clone(&self.state),
+        })
+    }
+
+    async fn create_exclusive(&self, path: &Path) -> Result<Self::Writer> {
+        let inner = self.inner.create_exclusive(path).await?;
+        Ok(RecordingFaultWriter {
+            inner,
+            state: Arc::clone(&self.state),
+        })
+    }
+
+    async fn rename_replace(&self, from: &Path, to: &Path) -> Result<()> {
+        self.state
+            .lock()
+            .unwrap()
+            .ops
+            .push("rename_replace".to_string());
+        self.inner.rename_replace(from, to).await
+    }
+
+    async fn create_staged_replace(&self, target: &Path) -> Result<Self::Writer> {
+        self.state
+            .lock()
+            .unwrap()
+            .ops
+            .push("create_staged_replace".to_string());
+        let inner = self.inner.create_staged_replace(target).await?;
         Ok(RecordingFaultWriter {
             inner,
             state: Arc::clone(&self.state),

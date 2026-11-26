@@ -52,6 +52,48 @@ impl StorageBackend for FaultyBackend {
         self.inner.create(path).await
     }
 
+    async fn create_exclusive(&self, path: &Path) -> Result<Self::Writer> {
+        let should_fail = {
+            let guard = self.fail_on_create.lock().unwrap();
+            guard.iter().any(|p| path.ends_with(p))
+        };
+        if should_fail {
+            return Err(era_common::EraError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "Simulated failure on create_exclusive",
+            )));
+        }
+        self.inner.create_exclusive(path).await
+    }
+
+    async fn rename_replace(&self, from: &Path, to: &Path) -> Result<()> {
+        let should_fail = {
+            let guard = self.fail_on_create.lock().unwrap();
+            guard.iter().any(|p| to.ends_with(p))
+        };
+        if should_fail {
+            return Err(era_common::EraError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "Simulated failure on rename_replace",
+            )));
+        }
+        self.inner.rename_replace(from, to).await
+    }
+
+    async fn create_staged_replace(&self, target: &Path) -> Result<Self::Writer> {
+        let should_fail = {
+            let guard = self.fail_on_create.lock().unwrap();
+            guard.iter().any(|p| target.ends_with(p))
+        };
+        if should_fail {
+            return Err(era_common::EraError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "Simulated failure on create_staged_replace",
+            )));
+        }
+        self.inner.create_staged_replace(target).await
+    }
+
     async fn open_append(&self, path: &Path) -> Result<Self::Writer> {
         self.inner.open_append(path).await
     }

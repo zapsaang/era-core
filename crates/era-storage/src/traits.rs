@@ -3,7 +3,7 @@
 use async_trait::async_trait;
 use bytes::Bytes;
 use era_common::Result;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Metadata about a storage object
 #[derive(Debug, Clone)]
@@ -46,6 +46,19 @@ pub trait StorageWriter: Send {
 
     /// Close the writer
     async fn close(self) -> Result<()>;
+
+    /// Close a writer after syncing without committing a staged replacement.
+    ///
+    /// Staged writers created via [`StorageBackend::create_staged_replace`] flush
+    /// to disk, disarm drop deletion, and return `Some(staged_path)` so a caller
+    /// can finish multi-file atomic commit via [`StorageBackend::rename_replace`].
+    async fn close_without_commit(self) -> Result<Option<PathBuf>>
+    where
+        Self: Sized,
+    {
+        self.close().await?;
+        Ok(None)
+    }
 }
 
 /// Reader for storage objects (async, non-blocking I/O)
@@ -75,6 +88,15 @@ pub trait StorageBackend: Send + Sync {
 
     /// Create a new storage object
     async fn create(&self, path: &Path) -> Result<Self::Writer>;
+
+    /// Create a new storage object exclusively (fails if it already exists)
+    async fn create_exclusive(&self, path: &Path) -> Result<Self::Writer>;
+
+    /// Atomically rename `from` to replace `to`
+    async fn rename_replace(&self, from: &Path, to: &Path) -> Result<()>;
+
+    /// Create a temporary sibling writer that atomically replaces `target` on `close()`
+    async fn create_staged_replace(&self, target: &Path) -> Result<Self::Writer>;
 
     /// Open an existing storage object for appending
     async fn open_append(&self, path: &Path) -> Result<Self::Writer>;

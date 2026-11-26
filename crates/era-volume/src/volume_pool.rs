@@ -2330,6 +2330,13 @@ mod tests {
                 self.tracker.release();
                 res
             }
+
+            async fn close_without_commit(mut self) -> Result<Option<std::path::PathBuf>> {
+                let inner = self.inner.take().unwrap();
+                let res = inner.close_without_commit().await;
+                self.tracker.release();
+                res
+            }
         }
 
         #[derive(Clone)]
@@ -2345,6 +2352,28 @@ mod tests {
 
             async fn create(&self, path: &Path) -> Result<Self::Writer> {
                 let inner = self.inner.create(path).await?;
+                self.tracker.acquire();
+                Ok(TrackedWriter {
+                    inner: Some(inner),
+                    tracker: self.tracker.clone(),
+                })
+            }
+
+            async fn create_exclusive(&self, path: &Path) -> Result<Self::Writer> {
+                let inner = self.inner.create_exclusive(path).await?;
+                self.tracker.acquire();
+                Ok(TrackedWriter {
+                    inner: Some(inner),
+                    tracker: self.tracker.clone(),
+                })
+            }
+
+            async fn rename_replace(&self, from: &Path, to: &Path) -> Result<()> {
+                self.inner.rename_replace(from, to).await
+            }
+
+            async fn create_staged_replace(&self, target: &Path) -> Result<Self::Writer> {
+                let inner = self.inner.create_staged_replace(target).await?;
                 self.tracker.acquire();
                 Ok(TrackedWriter {
                     inner: Some(inner),

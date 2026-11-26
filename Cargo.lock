@@ -986,6 +986,7 @@ dependencies = [
  "async-trait",
  "bytes",
  "era-common",
+ "libc",
  "parking_lot",
  "serde",
  "tempfile",
