@@ -338,11 +338,11 @@ impl EraKeyPair {
         use sha2::Sha256;
 
         let hkdf = Hkdf::<Sha256>::new(None, shared_secret);
-        let mut okm = [0u8; 32];
-        hkdf.expand(b"ERA-KEY-WRAP-V1", &mut okm)
+        let mut okm = zeroize::Zeroizing::new([0u8; 32]);
+        hkdf.expand(b"ERA-KEY-WRAP-V1", &mut *okm)
             .map_err(|_| EraError::KeyDerivation("HKDF expand failed".into()))?;
 
-        Ok(AeadKey(okm))
+        Ok(AeadKey(*okm))
     }
 
     /// Get creation time as OffsetDateTime.
@@ -352,7 +352,10 @@ impl EraKeyPair {
     /// # Errors
     /// Returns `EraError` if the Unix timestamp is invalid.
     pub fn created_at_datetime(&self) -> Result<OffsetDateTime> {
-        OffsetDateTime::from_unix_timestamp(self.created_at as i64)
+        let ts = i64::try_from(self.created_at).map_err(|_| {
+            EraError::InvalidKey(format!("Timestamp {} out of range", self.created_at))
+        })?;
+        OffsetDateTime::from_unix_timestamp(ts)
             .map_err(|e| EraError::InvalidKey(format!("Invalid timestamp: {}", e)))
     }
 
@@ -394,20 +397,17 @@ impl EraCertificate {
         }
     }
 
-    /// Set expiration time
+    /// Set expiration time (clamps out-of-range future timestamps rather than
+    /// silently clearing expiration).
     pub fn with_expiry(mut self, expires_at: u64) -> Self {
-        if expires_at == 0 {
-            // 0 means already expired
-            if let Ok(ts) = Timestamp::from_unix_timestamp(0) {
-                self.expires_at = OptionalTimestamp(Some(ts));
-            }
-        } else if expires_at == u64::MAX {
-            // u64::MAX is way in the future, treat it as never expiring
-            // Set it to a far future date (year 2100)
-            if let Ok(ts) = Timestamp::from_unix_timestamp(4102444800) {
-                self.expires_at = OptionalTimestamp(Some(ts));
-            }
-        } else if let Ok(ts) = Timestamp::from_unix_timestamp(expires_at) {
+        const MAX_TIME_TIMESTAMP: u64 = 253_402_300_799; // 9999-12-31T23:59:59Z
+        let clamped = if expires_at == u64::MAX {
+            // Legacy sentinel: treat u64::MAX as year 2100.
+            4_102_444_800
+        } else {
+            expires_at.min(MAX_TIME_TIMESTAMP)
+        };
+        if let Ok(ts) = Timestamp::from_unix_timestamp(clamped) {
             self.expires_at = OptionalTimestamp(Some(ts));
         }
         self
@@ -518,9 +518,17 @@ impl EraCertificate {
     pub fn from_proto(proto: era_common::proto::EraCertificate) -> Result<Self> {
         use subtle::ConstantTimeEq;
 
-        let created_at = Timestamp::from_unix_timestamp(proto.created_at as u64)?;
+        let created_u64 = u64::try_from(proto.created_at).map_err(|_| {
+            EraError::Deserialization("Negative created_at timestamp in certificate".into())
+        })?;
+        let created_at = Timestamp::from_unix_timestamp(created_u64)?;
         let expires_at = match proto.expires_at {
-            Some(ts) => OptionalTimestamp(Some(Timestamp::from_unix_timestamp(ts as u64)?)),
+            Some(ts) => {
+                let expires_u64 = u64::try_from(ts).map_err(|_| {
+                    EraError::Deserialization("Negative expires_at timestamp in certificate".into())
+                })?;
+                OptionalTimestamp(Some(Timestamp::from_unix_timestamp(expires_u64)?))
+            }
             None => OptionalTimestamp(None),
         };
         let public_key: [u8; KEY_LEN] = proto

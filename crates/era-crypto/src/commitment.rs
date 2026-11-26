@@ -157,6 +157,16 @@ mod tests {
         assert_eq!(INDEX_COMMITMENT_DOMAIN.len(), 32);
     }
 
+    /// FROZEN — changing these values breaks all existing archive manifest commitments.
+    #[test]
+    fn frozen_commitment_domains() {
+        assert_eq!(
+            CATALOG_COMMITMENT_DOMAIN,
+            b"ERA-CAT-COMMIT-v1_______________"
+        );
+        assert_eq!(INDEX_COMMITMENT_DOMAIN, b"ERA-IDX-COMMIT-v1_______________");
+    }
+
     #[test]
     fn catalog_and_index_domains_differ() {
         assert_ne!(CATALOG_COMMITMENT_DOMAIN, INDEX_COMMITMENT_DOMAIN);

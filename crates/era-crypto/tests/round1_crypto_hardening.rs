@@ -288,3 +288,68 @@ fn pem_and_cert_file_loaders_reject_oversized_files() {
         EraCertificate::load(&cert_path).expect_err("oversized certificate file must be rejected");
     assert!(matches!(err, EraError::InvalidFormat(_)), "{err:?}");
 }
+
+#[test]
+fn shamir_reconstruct_rejects_duplicate_x_zero_x_and_threshold_below_two() {
+    let mk = [0x42u8; 32];
+    let shares = era_crypto::split_master_key(&mk, 2, 3).unwrap();
+
+    // Duplicate x-coordinate previously caused GF(256) cancellation -> wrong key Ok(...)
+    let dup_shares = vec![shares[0].clone(), shares[1].clone(), shares[0].clone()];
+    let err = era_crypto::reconstruct_master_key(&dup_shares, 2)
+        .expect_err("duplicate Shamir share x-coordinate must be rejected");
+    assert!(
+        matches!(err, EraError::InvalidKey(_) | EraError::Security(_)),
+        "{err:?}"
+    );
+
+    // x == 0 share previously collapsed Lagrange interpolation
+    let mut zero_x_share = shares[0].clone();
+    zero_x_share[0] = 0;
+    let bad_shares = vec![zero_x_share, shares[1].clone()];
+    let err = era_crypto::reconstruct_master_key(&bad_shares, 2)
+        .expect_err("Shamir share with x == 0 must be rejected");
+    assert!(
+        matches!(err, EraError::InvalidKey(_) | EraError::Security(_)),
+        "{err:?}"
+    );
+
+    // threshold < 2 must be rejected symmetrically with split_master_key
+    for bad_threshold in [0u8, 1u8] {
+        let err = era_crypto::reconstruct_master_key(&shares[..1], bad_threshold)
+            .expect_err("threshold < 2 must be rejected");
+        assert!(matches!(err, EraError::InvalidConfig(_)), "{err:?}");
+    }
+}
+
+#[test]
+fn timestamp_rejects_overflow_and_negative_proto_and_optional_is_valid_works() {
+    assert!(
+        era_crypto::timestamp::Timestamp::from_unix_timestamp(u64::MAX).is_err(),
+        "u64::MAX must not wrap to negative i64 timestamp"
+    );
+
+    let kp = EraKeyPair::generate().unwrap();
+    let mut proto = kp.certificate().to_proto();
+    proto.created_at = -10;
+    assert!(
+        EraCertificate::from_proto(proto).is_err(),
+        "negative protobuf created_at must be rejected"
+    );
+
+    let future_ts = era_crypto::timestamp::Timestamp::from_datetime(
+        time::OffsetDateTime::now_utc() + time::Duration::days(7),
+    );
+    let past_ts = era_crypto::timestamp::Timestamp::from_datetime(
+        time::OffsetDateTime::now_utc() - time::Duration::days(7),
+    );
+    assert!(era_crypto::timestamp::OptionalTimestamp::none().is_valid());
+    assert!(era_crypto::timestamp::OptionalTimestamp::some(future_ts).is_valid());
+    assert!(!era_crypto::timestamp::OptionalTimestamp::some(past_ts).is_valid());
+}
+
+#[test]
+fn secure_buffer_zero_length_is_safe_without_locking_dangling_pointer() {
+    let buf = era_crypto::SecureBuffer::<0>::new().unwrap();
+    assert!(!buf.is_locked());
+}

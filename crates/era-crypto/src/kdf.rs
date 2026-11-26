@@ -123,12 +123,12 @@ pub fn derive_key(password: &[u8], salt: &Salt, params: &KdfParams) -> Result<De
 
     let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, argon2_params);
 
-    let mut key_bytes = [0u8; 32];
+    let mut key_bytes = zeroize::Zeroizing::new([0u8; 32]);
     argon2
-        .hash_password_into(password, salt.as_bytes(), &mut key_bytes)
+        .hash_password_into(password, salt.as_bytes(), &mut *key_bytes)
         .map_err(|e| EraError::InvalidKey(e.to_string()))?;
 
-    DerivedKey::from_bytes(key_bytes)
+    DerivedKey::from_slice(&key_bytes)
 }
 
 /// Generate a password verification tag from the derived key

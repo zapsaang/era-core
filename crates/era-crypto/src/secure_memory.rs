@@ -18,7 +18,9 @@
 //! - Windows: Full mlock support
 //! - Other: Graceful degradation with warnings
 
+use std::collections::HashMap;
 use std::fmt;
+use std::sync::{Mutex, OnceLock};
 use zeroize::Zeroize;
 
 /// Error type for secure memory operations
@@ -94,9 +96,9 @@ impl<const N: usize> SecureBuffer<N> {
     pub fn with_config(config: SecureMemoryConfig) -> Result<Self, SecureMemoryError> {
         let data: Box<[u8; N]> = Box::new([0u8; N]);
 
-        let is_locked = if config.enable_mlock {
-            // Attempt to lock memory
-            match mlock(data.as_ptr(), N) {
+        let is_locked = if N > 0 && config.enable_mlock {
+            // Attempt to lock memory using page-level reference counting.
+            match lock_range(data.as_ptr(), N) {
                 Ok(()) => true,
                 Err(e) => {
                     if config.strict_mlock {
@@ -135,14 +137,11 @@ impl<const N: usize> AsMut<[u8; N]> for SecureBuffer<N> {
 
 impl<const N: usize> Drop for SecureBuffer<N> {
     fn drop(&mut self) {
-        unsafe {
-            let slice = std::slice::from_raw_parts_mut(self.data.as_mut_ptr(), N);
-            slice.zeroize();
-        }
+        self.data.as_mut_slice().zeroize();
 
-        // Unlock if locked
+        // Unlock if locked (decrementing page refcounts)
         if self.is_locked {
-            let _ = munlock(self.data.as_ptr(), N);
+            let _ = unlock_range(self.data.as_ptr(), N);
         }
         // Box will deallocate automatically
     }
@@ -192,7 +191,7 @@ impl SecureBytes {
         let data = vec![0u8; size];
 
         let is_locked = if config.enable_mlock {
-            match mlock(data.as_ptr(), size) {
+            match lock_range(data.as_ptr(), size) {
                 Ok(()) => true,
                 Err(e) => {
                     if config.strict_mlock {
@@ -240,9 +239,9 @@ impl Drop for SecureBytes {
         // Manually zeroize
         self.data.zeroize();
 
-        // Unlock if locked
+        // Unlock if locked (decrementing page refcounts)
         if self.is_locked {
-            let _ = munlock(self.data.as_ptr(), self.data.len());
+            let _ = unlock_range(self.data.as_ptr(), self.data.len());
         }
         // Vec will deallocate automatically
     }
@@ -264,10 +263,186 @@ pub type SecureKey32 = SecureBuffer<32>;
 /// Convenience type for 64-byte secure buffers
 pub type SecureKey64 = SecureBuffer<64>;
 
-// Platform-specific mlock/munlock implementations
+// Page-level reference counting for mlock/munlock.
+//
+// POSIX `mlock(2)` and Win32 `VirtualLock` do not stack: a single `munlock`
+// unlocks the entire OS page even when other live buffers occupy the same page.
+// Holding this mutex across the OS lock/unlock syscalls keeps the refcount and
+// kernel state synchronized.
+static PAGE_LOCKS: OnceLock<Mutex<HashMap<usize, usize>>> = OnceLock::new();
+static OS_PAGE_SIZE: OnceLock<usize> = OnceLock::new();
+
+#[cfg(test)]
+static PAGE_MUNLOCK_COUNTS: OnceLock<Mutex<HashMap<usize, usize>>> = OnceLock::new();
+
+#[cfg(test)]
+fn page_unlock_count(addr: *const u8) -> usize {
+    let page = (addr as usize) & !(page_size() - 1);
+    PAGE_MUNLOCK_COUNTS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&page)
+        .copied()
+        .unwrap_or(0)
+}
+
+fn page_locks_table() -> &'static Mutex<HashMap<usize, usize>> {
+    PAGE_LOCKS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn page_size() -> usize {
+    *OS_PAGE_SIZE.get_or_init(query_os_page_size)
+}
 
 #[cfg(unix)]
-fn mlock(addr: *const u8, len: usize) -> Result<(), String> {
+fn query_os_page_size() -> usize {
+    let raw = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if raw > 0 {
+        let size = raw as usize;
+        if size.is_power_of_two() {
+            return size;
+        }
+    }
+    4096
+}
+
+#[cfg(windows)]
+fn query_os_page_size() -> usize {
+    use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
+    let mut info: SYSTEM_INFO = unsafe { std::mem::zeroed() };
+    unsafe { GetSystemInfo(&mut info) };
+    let size = info.dwPageSize as usize;
+    if size > 0 && size.is_power_of_two() {
+        size
+    } else {
+        4096
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn query_os_page_size() -> usize {
+    4096
+}
+
+fn pages_for_range(addr: *const u8, len: usize) -> Result<Vec<usize>, String> {
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    let page_sz = page_size();
+    let start = addr as usize;
+    let last = start
+        .checked_add(len - 1)
+        .ok_or_else(|| "Address range overflow in secure memory".to_string())?;
+    let mask = !(page_sz - 1);
+    let first_page = start & mask;
+    let last_page = last & mask;
+
+    let mut pages = Vec::new();
+    let mut page = first_page;
+    loop {
+        pages.push(page);
+        if page == last_page {
+            break;
+        }
+        page = page
+            .checked_add(page_sz)
+            .ok_or_else(|| "Page address overflow in secure memory".to_string())?;
+    }
+    Ok(pages)
+}
+
+fn lock_range(addr: *const u8, len: usize) -> Result<(), String> {
+    let pages = pages_for_range(addr, len)?;
+    if pages.is_empty() {
+        return Ok(());
+    }
+    let page_sz = page_size();
+    let mut table = page_locks_table()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut acquired: Vec<usize> = Vec::with_capacity(pages.len());
+
+    for page in pages {
+        if let Some(count) = table.get_mut(&page) {
+            let next = count
+                .checked_add(1)
+                .ok_or_else(|| "Page lock reference count overflow".to_string())?;
+            *count = next;
+            acquired.push(page);
+        } else {
+            if let Err(err) = os_mlock(page as *const u8, page_sz) {
+                for rollback_page in acquired.into_iter().rev() {
+                    if let Some(count) = table.get_mut(&rollback_page) {
+                        if *count > 1 {
+                            *count -= 1;
+                        } else {
+                            table.remove(&rollback_page);
+                            let _ = os_munlock(rollback_page as *const u8, page_sz);
+                        }
+                    }
+                }
+                return Err(err);
+            }
+            table.insert(page, 1);
+            acquired.push(page);
+        }
+    }
+
+    Ok(())
+}
+
+fn unlock_range(addr: *const u8, len: usize) -> Result<(), String> {
+    let pages = pages_for_range(addr, len)?;
+    if pages.is_empty() {
+        return Ok(());
+    }
+    let page_sz = page_size();
+    let mut table = page_locks_table()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut first_err: Option<String> = None;
+
+    for page in pages {
+        let should_unlock = match table.get_mut(&page) {
+            Some(count) if *count > 1 => {
+                *count -= 1;
+                false
+            }
+            Some(_) => {
+                table.remove(&page);
+                true
+            }
+            None => false,
+        };
+        if should_unlock {
+            if let Err(err) = os_munlock(page as *const u8, page_sz) {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+    }
+
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+fn page_lock_refcount(addr: *const u8) -> usize {
+    let page = (addr as usize) & !(page_size() - 1);
+    let table = page_locks_table()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    table.get(&page).copied().unwrap_or(0)
+}
+
+// Platform-specific mlock/munlock implementations (always called page-aligned)
+
+#[cfg(unix)]
+fn os_mlock(addr: *const u8, len: usize) -> Result<(), String> {
     let result = unsafe { libc::mlock(addr as *const libc::c_void, len) };
     if result == 0 {
         Ok(())
@@ -278,9 +453,17 @@ fn mlock(addr: *const u8, len: usize) -> Result<(), String> {
 }
 
 #[cfg(unix)]
-fn munlock(addr: *const u8, len: usize) -> Result<(), String> {
+fn os_munlock(addr: *const u8, len: usize) -> Result<(), String> {
     let result = unsafe { libc::munlock(addr as *const libc::c_void, len) };
     if result == 0 {
+        #[cfg(test)]
+        {
+            let mut counts = PAGE_MUNLOCK_COUNTS
+                .get_or_init(|| Mutex::new(HashMap::new()))
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *counts.entry(addr as usize).or_insert(0) += 1;
+        }
         Ok(())
     } else {
         let errno = std::io::Error::last_os_error();
@@ -289,7 +472,7 @@ fn munlock(addr: *const u8, len: usize) -> Result<(), String> {
 }
 
 #[cfg(windows)]
-fn mlock(addr: *const u8, len: usize) -> Result<(), String> {
+fn os_mlock(addr: *const u8, len: usize) -> Result<(), String> {
     use windows_sys::Win32::System::Memory::VirtualLock;
 
     let result = unsafe { VirtualLock(addr as *mut _, len) };
@@ -302,11 +485,19 @@ fn mlock(addr: *const u8, len: usize) -> Result<(), String> {
 }
 
 #[cfg(windows)]
-fn munlock(addr: *const u8, len: usize) -> Result<(), String> {
+fn os_munlock(addr: *const u8, len: usize) -> Result<(), String> {
     use windows_sys::Win32::System::Memory::VirtualUnlock;
 
     let result = unsafe { VirtualUnlock(addr as *mut _, len) };
     if result != 0 {
+        #[cfg(test)]
+        {
+            let mut counts = PAGE_MUNLOCK_COUNTS
+                .get_or_init(|| Mutex::new(HashMap::new()))
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *counts.entry(addr as usize).or_insert(0) += 1;
+        }
         Ok(())
     } else {
         let error = std::io::Error::last_os_error();
@@ -315,12 +506,12 @@ fn munlock(addr: *const u8, len: usize) -> Result<(), String> {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn mlock(_addr: *const u8, _len: usize) -> Result<(), String> {
+fn os_mlock(_addr: *const u8, _len: usize) -> Result<(), String> {
     Err("mlock not supported on this platform".to_string())
 }
 
 #[cfg(not(any(unix, windows)))]
-fn munlock(_addr: *const u8, _len: usize) -> Result<(), String> {
+fn os_munlock(_addr: *const u8, _len: usize) -> Result<(), String> {
     Ok(()) // No-op on unsupported platforms
 }
 
@@ -329,39 +520,41 @@ fn munlock(_addr: *const u8, _len: usize) -> Result<(), String> {
 /// This prevents sensitive key material from being written to disk
 /// if the process crashes.
 pub fn disable_core_dumps() -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        let rlim = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        let rlimit_res = unsafe { libc::setrlimit(libc::RLIMIT_CORE, &rlim) };
+        if rlimit_res != 0 {
+            return Err(format!(
+                "setrlimit(RLIMIT_CORE, 0) failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+    }
+
     #[cfg(target_os = "linux")]
     {
-        let result = unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
-        if result == 0 {
-            Ok(())
-        } else {
-            Err(format!(
+        let result = unsafe {
+            libc::prctl(
+                libc::PR_SET_DUMPABLE,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+            )
+        };
+        if result != 0 {
+            return Err(format!(
                 "prctl(PR_SET_DUMPABLE) failed: {}",
                 std::io::Error::last_os_error()
-            ))
+            ));
         }
     }
 
-    #[cfg(target_os = "macos")]
-    {
-        const PT_DENY_ATTACH: libc::c_int = 31;
-        let result = unsafe { libc::ptrace(PT_DENY_ATTACH, 0, std::ptr::null_mut(), 0) };
-        if result == 0 {
-            Ok(())
-        } else {
-            let err = std::io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::ENOTSUP) {
-                Ok(())
-            } else {
-                Err(format!("ptrace(PT_DENY_ATTACH) failed: {}", err))
-            }
-        }
-    }
-
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        Ok(())
-    }
+    Ok(())
 }
 
 /// Security features availability report
@@ -390,11 +583,11 @@ static MLOCK_PROBE_UNLOCKS: std::sync::atomic::AtomicUsize = std::sync::atomic::
 fn check_mlock_available() -> bool {
     // Quick test: try to mlock a small buffer and release it immediately.
     let test_buf = [0u8; 16];
-    if mlock(test_buf.as_ptr(), 16).is_ok() {
+    if lock_range(test_buf.as_ptr(), 16).is_ok() {
         // The probe must not leak lock quota: munlock is the whole point of the
         // LL-11 fix, so make failures observable to the regression test instead
         // of ignoring the result (which made the old test vacuous).
-        let unlocked = munlock(test_buf.as_ptr(), 16).is_ok();
+        let unlocked = unlock_range(test_buf.as_ptr(), 16).is_ok();
         #[cfg(test)]
         if unlocked {
             MLOCK_PROBE_UNLOCKS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -487,5 +680,62 @@ mod tests {
                 "check_mlock_available must munlock the probe buffer when mlock succeeds"
             );
         }
+    }
+
+    #[test]
+    fn shared_page_buffers_keep_page_locked_until_last_owner_drops() {
+        if !check_mlock_available() {
+            return;
+        }
+        let strict = SecureMemoryConfig {
+            enable_mlock: true,
+            enable_guard_pages: false,
+            strict_mlock: true,
+        };
+        let mut buffers = Vec::new();
+        let mut page_mask_map: HashMap<usize, Vec<usize>> = HashMap::new();
+        let mask = !(page_size() - 1);
+        let mut shared_pair: Option<(usize, usize)> = None;
+
+        for idx in 0..256 {
+            let buf = SecureBuffer::<32>::with_config(strict).unwrap();
+            let page = (buf.data.as_ptr() as usize) & mask;
+            buffers.push(buf);
+            let entry = page_mask_map.entry(page).or_default();
+            entry.push(idx);
+            if entry.len() >= 2 {
+                shared_pair = Some((entry[0], entry[1]));
+                break;
+            }
+        }
+
+        let (idx_a, idx_b) = shared_pair.expect("allocator must co-locate small buffers on a page");
+        let addr_b = buffers[idx_b].data.as_ptr();
+        let initial_refs = page_lock_refcount(addr_b);
+        assert!(initial_refs >= 2);
+
+        // Drop all buffers except idx_b, checking idx_a specifically does not drop refcount to 0
+        let keep_b = buffers.swap_remove(idx_b);
+        let adjust_a = if idx_a < buffers.len() { idx_a } else { idx_b };
+        let drop_a = buffers.swap_remove(adjust_a);
+        let addr_keep = keep_b.data.as_ptr();
+
+        let unlocks_before_drop_a = page_unlock_count(addr_keep);
+        drop(drop_a);
+        // Only one holder dropped, and keep_b is still on the same page.
+        assert!(page_lock_refcount(addr_keep) >= 1);
+        assert!(keep_b.is_locked());
+        let unlocks_after_drop_a = page_unlock_count(addr_keep);
+        assert_eq!(
+            unlocks_after_drop_a, unlocks_before_drop_a,
+            "dropping one shared-page SecureBuffer must not call os_munlock while a sibling remains live"
+        );
+
+        drop(buffers);
+        assert_eq!(page_lock_refcount(addr_keep), 1);
+        assert_eq!(page_unlock_count(addr_keep), unlocks_before_drop_a);
+        drop(keep_b);
+        assert_eq!(page_lock_refcount(addr_keep), 0);
+        assert_eq!(page_unlock_count(addr_keep), unlocks_before_drop_a + 1);
     }
 }

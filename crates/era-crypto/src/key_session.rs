@@ -85,15 +85,15 @@ impl VolumeKey {
         Ok(Self { buffer })
     }
 
-    /// Create a volume key from raw bytes (used when unwrapping)
-    pub(crate) fn from_bytes(bytes: [u8; 32]) -> Result<Self> {
+    /// Create a volume key from a borrowed 32-byte array (used when unwrapping)
+    pub(crate) fn from_slice(bytes: &[u8; 32]) -> Result<Self> {
         let mut buffer = SecureBuffer::with_config(SecureMemoryConfig::default()).map_err(|e| {
             era_common::EraError::Encryption(format!(
                 "Failed to allocate secure memory for VolumeKey: {}",
                 e
             ))
         })?;
-        buffer.as_mut().copy_from_slice(&bytes);
+        buffer.as_mut().copy_from_slice(bytes);
         Ok(Self { buffer })
     }
 
@@ -139,14 +139,14 @@ pub struct BlockKey {
 }
 
 impl BlockKey {
-    fn from_bytes(bytes: [u8; 32]) -> Result<Self> {
+    fn from_slice(bytes: &[u8; 32]) -> Result<Self> {
         let mut buffer = SecureBuffer::with_config(SecureMemoryConfig::default()).map_err(|e| {
             era_common::EraError::Encryption(format!(
                 "Failed to allocate secure memory for BlockKey: {}",
                 e
             ))
         })?;
-        buffer.as_mut().copy_from_slice(&bytes);
+        buffer.as_mut().copy_from_slice(bytes);
         Ok(Self { buffer })
     }
 
@@ -156,7 +156,7 @@ impl BlockKey {
 
     /// Convert to DerivedKey for compatibility with existing encryption APIs
     pub fn to_derived_key(&self) -> Result<crate::DerivedKey> {
-        crate::DerivedKey::from_bytes(*self.as_bytes())
+        crate::DerivedKey::from_slice(self.as_bytes())
     }
 
     pub fn is_memory_locked(&self) -> bool {
@@ -167,7 +167,7 @@ impl BlockKey {
 impl BlockKey {
     /// Clone the block key, returning Result since secure memory allocation can fail.
     pub fn try_clone(&self) -> Result<Self> {
-        Self::from_bytes(*self.as_bytes())
+        Self::from_slice(self.as_bytes())
     }
 }
 
@@ -229,14 +229,14 @@ pub fn unwrap_volume_key(
             .map_err(|_| era_common::EraError::Security("Key Tampering Detected".into()))?,
     );
 
-    let mut vk_bytes = [0u8; 32];
+    let mut vk_bytes = zeroize::Zeroizing::new([0u8; 32]);
     if plaintext.len() != 32 {
         return Err(era_common::EraError::Security(
             "Invalid volume key length after unwrap".into(),
         ));
     }
     vk_bytes.copy_from_slice(&plaintext);
-    let vk = VolumeKey::from_bytes(vk_bytes)?;
+    let vk = VolumeKey::from_slice(&vk_bytes)?;
     vk_bytes.zeroize();
     Ok(vk)
 }
@@ -369,18 +369,16 @@ impl KeySession {
         info[domain_len..domain_len + 8].copy_from_slice(&block_index.to_be_bytes());
         info[domain_len + 8..domain_len + 8 + 16].copy_from_slice(nonce_context);
 
-        let mut okm = [0u8; 32];
+        let mut okm = zeroize::Zeroizing::new([0u8; 32]);
         derive_key_hkdf(
             volume_key.as_bytes(),
             None,
             &info[..domain_len + 8 + 16],
-            &mut okm,
+            &mut *okm,
         )
         .map_err(|e| era_common::EraError::KeyDerivation(format!("HKDF expand failed: {}", e)))?;
 
-        let key = BlockKey::from_bytes(okm);
-        okm.zeroize();
-        key
+        BlockKey::from_slice(&okm)
     }
 
     /// Verify password against a stored verification tag.
@@ -406,15 +404,15 @@ impl KeySession {
     /// Volume keys MUST be randomly generated (§1.1), but checkpoint keys need
     /// to be reproducible from the same MK for integrity verification.
     pub fn derive_checkpoint_key(&self) -> Result<zeroize::Zeroizing<[u8; 32]>> {
-        let mut okm = [0u8; 32];
+        let mut okm = zeroize::Zeroizing::new([0u8; 32]);
         derive_key_hkdf(
             self.mk.as_ref(),
             None,
             b"ERA_CHECKPOINT_HMAC_v8.1",
-            &mut okm,
+            &mut *okm,
         )
         .map_err(|e| era_common::EraError::KeyDerivation(format!("HKDF expand failed: {}", e)))?;
-        Ok(zeroize::Zeroizing::new(okm))
+        Ok(okm)
     }
 }
 
@@ -460,7 +458,8 @@ pub fn split_master_key(
         ));
     }
     let sharks = sharks::Sharks(threshold);
-    let dealer = sharks.dealer(mk);
+    let mut rng = OsRng;
+    let dealer = sharks.dealer_rng(mk, &mut rng);
     Ok(dealer
         .take(total_shares as usize)
         .map(|s| Vec::from(&s))
@@ -469,18 +468,48 @@ pub fn split_master_key(
 
 /// Reconstruct a master key from T shares using Shamir's Secret Sharing.
 pub fn reconstruct_master_key(shares: &[Vec<u8>], threshold: u8) -> era_common::Result<[u8; 32]> {
+    use std::collections::HashSet;
+
+    if threshold < 2 {
+        return Err(era_common::EraError::InvalidConfig(
+            "Threshold must be >= 2".into(),
+        ));
+    }
+
+    let mut seen_x = HashSet::with_capacity(shares.len());
+    let mut shark_shares = Vec::with_capacity(shares.len());
+    for raw in shares {
+        if raw.len() != 33 {
+            return Err(era_common::EraError::Security(
+                "Invalid share format".into(),
+            ));
+        }
+        if raw[0] == 0 {
+            return Err(era_common::EraError::InvalidKey(
+                "Shamir share x-coordinate must be non-zero".into(),
+            ));
+        }
+        if !seen_x.insert(raw[0]) {
+            return Err(era_common::EraError::InvalidKey(
+                "Duplicate Shamir share x-coordinate".into(),
+            ));
+        }
+        let share = sharks::Share::try_from(raw.as_slice())
+            .map_err(|_| era_common::EraError::Security("Invalid share format".into()))?;
+        shark_shares.push(share);
+    }
+
     let sharks = sharks::Sharks(threshold);
-    let shark_shares: Vec<sharks::Share> = shares
-        .iter()
-        .map(|s| sharks::Share::try_from(s.as_slice()))
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(|_| era_common::EraError::Security("Invalid share format".into()))?;
-    let secret = sharks
-        .recover(&shark_shares)
-        .map_err(|_| era_common::EraError::Security("Share reconstruction failed".into()))?;
-    secret
+    let secret = zeroize::Zeroizing::new(
+        sharks
+            .recover(&shark_shares)
+            .map_err(|_| era_common::EraError::Security("Share reconstruction failed".into()))?,
+    );
+    let mk: [u8; 32] = secret
+        .as_slice()
         .try_into()
-        .map_err(|_| era_common::EraError::Security("Reconstructed key is not 32 bytes".into()))
+        .map_err(|_| era_common::EraError::Security("Reconstructed key is not 32 bytes".into()))?;
+    Ok(mk)
 }
 
 #[cfg(test)]

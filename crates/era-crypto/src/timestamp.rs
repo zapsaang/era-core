@@ -44,7 +44,10 @@ impl Timestamp {
     /// Create from a Unix timestamp (seconds)
     /// Used for migration from legacy u64 timestamps
     pub fn from_unix_timestamp(secs: u64) -> Result<Self> {
-        let dt = OffsetDateTime::from_unix_timestamp(secs as i64).map_err(|e| {
+        let secs_i64 = i64::try_from(secs).map_err(|_| {
+            era_common::EraError::InvalidKey(format!("Unix timestamp {} out of i64 range", secs))
+        })?;
+        let dt = OffsetDateTime::from_unix_timestamp(secs_i64).map_err(|e| {
             era_common::EraError::InvalidKey(format!("Invalid Unix timestamp {}: {}", secs, e))
         })?;
         Ok(Self { inner: dt })
@@ -52,7 +55,7 @@ impl Timestamp {
 
     /// Convert to Unix timestamp (seconds)
     pub fn to_unix_timestamp(&self) -> u64 {
-        self.inner.unix_timestamp() as u64
+        u64::try_from(self.inner.unix_timestamp()).unwrap_or(0)
     }
 
     /// Get ISO 8601 formatted string
@@ -131,9 +134,10 @@ impl OptionalTimestamp {
         self.0.map(|ts| ts.is_future()).unwrap_or(false)
     }
 
-    /// Check if timestamp is present and valid (past + not expired)
+    /// Check if this optional expiration timestamp is currently valid
+    /// (absent / never expires, or not yet expired).
     pub fn is_valid(&self) -> bool {
-        !self.is_expired() && !self.is_not_yet_valid()
+        !self.is_expired()
     }
 }
 

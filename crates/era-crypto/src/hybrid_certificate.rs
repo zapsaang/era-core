@@ -169,12 +169,23 @@ impl HybridKeyPair {
     /// Takes the 1120-byte `params` (hybrid KEM ciphertext) and the
     /// AEAD-wrapped `encrypted_master_key`.
     pub fn decapsulate(&self, params: &[u8], encrypted_master_key: &[u8]) -> Result<Vec<u8>> {
+        self.decapsulate_zeroizing(params, encrypted_master_key)
+            .map(|mut z| std::mem::take(&mut *z))
+    }
+
+    /// Decapsulate the master key into a `Zeroizing<Vec<u8>>` buffer.
+    pub fn decapsulate_zeroizing(
+        &self,
+        params: &[u8],
+        encrypted_master_key: &[u8],
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>> {
         let aead_key = hybrid_kem::decapsulate(&self.secret_key, &self.public_key, params)?;
 
         let aead = AeadCipher::new();
         let nonce = Nonce::zero();
         let aad = HYBRID_ENCAPS_AAD;
         aead.decrypt(&aead_key, &nonce, aad, encrypted_master_key)
+            .map(zeroize::Zeroizing::new)
     }
 
     /// Serialize the secret key to bytes.

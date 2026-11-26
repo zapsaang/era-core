@@ -176,15 +176,14 @@ impl HybridSecretKey {
             )));
         }
 
-        let x25519_bytes: [u8; 32] = bytes[..32]
-            .try_into()
-            .map_err(|_| EraError::Deserialization("Failed to parse X25519 secret key".into()))?;
-        let x25519 = StaticSecret::from(x25519_bytes);
+        let x25519_bytes =
+            zeroize::Zeroizing::new(<[u8; 32]>::try_from(&bytes[..32]).map_err(|_| {
+                EraError::Deserialization("Failed to parse X25519 secret key".into())
+            })?);
+        let x25519 = StaticSecret::from(*x25519_bytes);
 
-        let kyber_bytes_slice: [u8; 2400] = bytes[32..].try_into().map_err(|_| {
-            EraError::Deserialization("Failed to parse Kyber secret key bytes".into())
-        })?;
-        let kyber_bytes = zeroize::Zeroizing::new(kyber_bytes_slice);
+        let mut kyber_bytes = zeroize::Zeroizing::new([0u8; 2400]);
+        kyber_bytes.copy_from_slice(&bytes[32..]);
 
         Ok(Self {
             x25519,
@@ -210,9 +209,8 @@ pub fn generate_keypair() -> (HybridPublicKey, HybridSecretKey) {
         kyber: kyber_public,
     };
 
-    let mut kyber_bytes_array = [0u8; 2400];
-    kyber_bytes_array.copy_from_slice(kyber_secret.as_bytes());
-    let kyber_bytes = zeroize::Zeroizing::new(kyber_bytes_array);
+    let mut kyber_bytes = zeroize::Zeroizing::new([0u8; 2400]);
+    kyber_bytes.copy_from_slice(kyber_secret.as_bytes());
 
     let secret_key = HybridSecretKey {
         x25519: x25519_secret,
@@ -330,25 +328,20 @@ pub fn decapsulate(
 /// - Info: "ERA-v2.2-Hybrid-KEM"
 /// - Output: 32 bytes (AES-256-GCM key)
 fn combine_shared_secrets(x25519_shared: &[u8], kyber_shared: &[u8]) -> Result<AeadKey> {
-    // Concatenate shared secrets
-    let mut ikm = Vec::with_capacity(x25519_shared.len() + kyber_shared.len());
+    // Concatenate shared secrets inside Zeroizing so error paths also wipe IKM.
+    let mut ikm =
+        zeroize::Zeroizing::new(Vec::with_capacity(x25519_shared.len() + kyber_shared.len()));
     ikm.extend_from_slice(x25519_shared);
     ikm.extend_from_slice(kyber_shared);
 
     // HKDF-SHA256 derivation
     let hkdf = Hkdf::<Sha256>::new(None, &ikm);
-    let mut key_material = [0u8; 32];
-    hkdf.expand(b"ERA-v2.2-Hybrid-KEM", &mut key_material)
+    let mut key_material = zeroize::Zeroizing::new([0u8; 32]);
+    hkdf.expand(b"ERA-v2.2-Hybrid-KEM", &mut *key_material)
         .map_err(|e| EraError::KeyDerivation(format!("HKDF failed: {}", e)))?;
 
     // Create AeadKey from derived material
-    let aead_key = AeadKey::from_bytes(&key_material)?;
-
-    // Zeroize intermediate key material
-    ikm.zeroize();
-    key_material.zeroize();
-
-    Ok(aead_key)
+    AeadKey::from_bytes(&*key_material)
 }
 
 #[cfg(test)]

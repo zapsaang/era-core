@@ -27,7 +27,13 @@ impl DerivedKey {
     ///
     /// Uses default secure memory configuration (mlock enabled, non-strict).
     pub fn from_bytes(bytes: [u8; 32]) -> era_common::Result<Self> {
-        Self::from_bytes_with_config(bytes, SecureMemoryConfig::default()).map_err(|e| {
+        let z = zeroize::Zeroizing::new(bytes);
+        Self::from_slice(&z)
+    }
+
+    /// Create a new derived key by copying from a borrowed 32-byte slice.
+    pub fn from_slice(bytes: &[u8; 32]) -> era_common::Result<Self> {
+        Self::from_slice_with_config(bytes, SecureMemoryConfig::default()).map_err(|e| {
             EraError::Encryption(format!(
                 "Failed to allocate secure memory for DerivedKey: {}",
                 e
@@ -40,8 +46,17 @@ impl DerivedKey {
         bytes: [u8; 32],
         config: SecureMemoryConfig,
     ) -> Result<Self, SecureMemoryError> {
+        let z = zeroize::Zeroizing::new(bytes);
+        Self::from_slice_with_config(&z, config)
+    }
+
+    /// Create a new derived key from a borrowed 32-byte slice with custom memory configuration.
+    pub(crate) fn from_slice_with_config(
+        bytes: &[u8; 32],
+        config: SecureMemoryConfig,
+    ) -> Result<Self, SecureMemoryError> {
         let mut buffer = SecureBuffer::with_config(config)?;
-        buffer.as_mut().copy_from_slice(&bytes);
+        buffer.as_mut().copy_from_slice(bytes);
         Ok(Self { buffer })
     }
 
@@ -59,7 +74,7 @@ impl DerivedKey {
 impl DerivedKey {
     /// Clone the key, returning Result since secure memory allocation can fail.
     pub fn try_clone(&self) -> era_common::Result<Self> {
-        Self::from_bytes(*self.as_bytes())
+        Self::from_slice(self.as_bytes())
     }
 }
 

@@ -126,23 +126,29 @@ pub fn load_private_key_from_pem_string(
     password: Option<&str>,
 ) -> Result<EraKeyPair> {
     let pem_blocks = extract_pem_blocks(pem_content)?;
+    load_private_key_from_blocks(&pem_blocks, password)
+}
 
+fn load_private_key_from_blocks(
+    pem_blocks: &[(String, zeroize::Zeroizing<Vec<u8>>)],
+    password: Option<&str>,
+) -> Result<EraKeyPair> {
     if pem_blocks.is_empty() {
         return Err(EraError::InvalidFormat("No PEM blocks found".into()));
     }
 
     // Try the first supported private-key block
     for (tag, contents) in pem_blocks {
-        let format = PemFormat::from_label(&tag);
+        let format = PemFormat::from_label(tag);
         match format {
             Some(PemFormat::Pkcs8PrivateKey) => {
-                return decode_pkcs8_private_key(&contents);
+                return decode_pkcs8_private_key(contents);
             }
             Some(PemFormat::EncryptedPkcs8PrivateKey) => {
-                return decode_encrypted_pkcs8_private_key(&contents, password);
+                return decode_encrypted_pkcs8_private_key(contents, password);
             }
             Some(PemFormat::OpenSshPrivateKey) => {
-                return decode_openssh_private_key(&contents, password);
+                return decode_openssh_private_key(contents, password);
             }
             _ => continue,
         }
@@ -288,12 +294,12 @@ pub fn export_hybrid_private_key_as_pem(keypair: &HybridKeyPair) -> Result<Strin
     );
     let public_pem = pem::Pem::new("ERA HYBRID PUBLIC KEY", keypair.public_key_bytes());
 
-    let private_encoded = pem::encode(&private_pem);
+    let private_encoded = zeroize::Zeroizing::new(pem::encode(&private_pem));
     let public_encoded = pem::encode(&public_pem);
 
     private_pem.into_contents().zeroize();
 
-    Ok(format!("{}\n{}", private_encoded, public_encoded))
+    Ok(format!("{}\n{}", *private_encoded, public_encoded))
 }
 
 /// Export hybrid private key as a passphrase-protected custom PEM.
@@ -381,7 +387,7 @@ pub fn load_hybrid_public_key_from_pem_string(pem_content: &str) -> Result<Hybri
     let mut public_bytes: Option<Vec<u8>> = None;
     for (tag, contents) in pem_blocks {
         if tag == "ERA HYBRID PUBLIC KEY" {
-            set_public_block(&mut public_bytes, contents)?;
+            set_public_block(&mut public_bytes, contents.as_slice().to_vec())?;
         }
     }
     let bytes = public_bytes.ok_or_else(|| {
@@ -400,7 +406,14 @@ pub fn load_hybrid_private_key_from_pem_string_encrypted(
     password: &str,
 ) -> Result<HybridKeyPair> {
     let pem_blocks = extract_pem_blocks(pem_content)?;
-    let mut payload: Option<Vec<u8>> = None;
+    load_hybrid_encrypted_from_blocks(&pem_blocks, password)
+}
+
+fn load_hybrid_encrypted_from_blocks(
+    pem_blocks: &[(String, zeroize::Zeroizing<Vec<u8>>)],
+    password: &str,
+) -> Result<HybridKeyPair> {
+    let mut payload: Option<&[u8]> = None;
     let mut public_bytes: Option<Vec<u8>> = None;
     for (tag, contents) in pem_blocks {
         if tag == ENCRYPTED_HYBRID_PRIVATE_KEY_LABEL {
@@ -410,9 +423,9 @@ pub fn load_hybrid_private_key_from_pem_string_encrypted(
                     ENCRYPTED_HYBRID_PRIVATE_KEY_LABEL
                 )));
             }
-            payload = Some(contents);
+            payload = Some(contents.as_slice());
         } else if tag == "ERA HYBRID PUBLIC KEY" {
-            set_public_block(&mut public_bytes, contents)?;
+            set_public_block(&mut public_bytes, contents.as_slice().to_vec())?;
         }
     }
     let payload = payload.ok_or_else(|| {
@@ -428,7 +441,7 @@ pub fn load_hybrid_private_key_from_pem_string_encrypted(
         )
     })?;
 
-    let secret = decrypt_hybrid_key_file(&payload, password)?;
+    let secret = decrypt_hybrid_key_file(payload, password)?;
     HybridKeyPair::from_secret_and_public_bytes(&secret, &public_bytes)
 }
 
@@ -504,7 +517,13 @@ pub fn load_hybrid_private_key_from_pem<P: AsRef<Path>>(path: P) -> Result<Hybri
 /// Load a hybrid private key from PEM content
 pub fn load_hybrid_private_key_from_pem_string(pem_content: &str) -> Result<HybridKeyPair> {
     let pem_blocks = extract_pem_blocks(pem_content)?;
-    let mut secret_bytes: Option<zeroize::Zeroizing<Vec<u8>>> = None;
+    load_hybrid_from_blocks(&pem_blocks)
+}
+
+fn load_hybrid_from_blocks(
+    pem_blocks: &[(String, zeroize::Zeroizing<Vec<u8>>)],
+) -> Result<HybridKeyPair> {
+    let mut secret_bytes: Option<&[u8]> = None;
     let mut public_bytes: Option<Vec<u8>> = None;
     for (tag, contents) in pem_blocks {
         if tag == "ERA HYBRID PRIVATE KEY" {
@@ -513,13 +532,13 @@ pub fn load_hybrid_private_key_from_pem_string(pem_content: &str) -> Result<Hybr
                     "Duplicate ERA HYBRID PRIVATE KEY block in PEM file".into(),
                 ));
             }
-            secret_bytes = Some(zeroize::Zeroizing::new(contents));
+            secret_bytes = Some(contents.as_slice());
         } else if tag == "ERA HYBRID PUBLIC KEY" {
-            set_public_block(&mut public_bytes, contents)?;
+            set_public_block(&mut public_bytes, contents.as_slice().to_vec())?;
         }
     }
     match (secret_bytes, public_bytes) {
-        (Some(sec), Some(pub_)) => HybridKeyPair::from_secret_and_public_bytes(&sec, &pub_),
+        (Some(sec), Some(pub_)) => HybridKeyPair::from_secret_and_public_bytes(sec, &pub_),
         (Some(_sec), None) => Err(EraError::InvalidFormat(
             "Hybrid private key PEM requires an accompanying ERA HYBRID PUBLIC KEY block".into(),
         )),
@@ -559,7 +578,7 @@ pub fn load_any_private_key_from_pem_string(
                 "passphrase required for encrypted hybrid private key".into(),
             )
         })?;
-        let keypair = load_hybrid_private_key_from_pem_string_encrypted(pem_content, password)?;
+        let keypair = load_hybrid_encrypted_from_blocks(&pem_blocks, password)?;
         return Ok(EitherKeyPair::Hybrid(Box::new(keypair)));
     }
 
@@ -567,12 +586,12 @@ pub fn load_any_private_key_from_pem_string(
         .iter()
         .any(|(tag, _)| tag == "ERA HYBRID PRIVATE KEY")
     {
-        let hybrid = load_hybrid_private_key_from_pem_string(pem_content)?;
+        let hybrid = load_hybrid_from_blocks(&pem_blocks)?;
         return Ok(EitherKeyPair::Hybrid(Box::new(hybrid)));
     }
 
     // Fall back to legacy X25519 PKCS#8 (plaintext or encrypted)
-    let legacy = load_private_key_from_pem_string(pem_content, password)?;
+    let legacy = load_private_key_from_blocks(&pem_blocks, password)?;
     Ok(EitherKeyPair::Legacy(legacy))
 }
 
@@ -583,17 +602,20 @@ pub enum EitherKeyPair {
     Hybrid(Box<HybridKeyPair>),
 }
 
-/// Extract all PEM blocks from content
-fn extract_pem_blocks(content: &str) -> Result<Vec<(String, Vec<u8>)>> {
-    // Use the pem crate to parse all blocks
+/// Extract all PEM blocks from content, wrapping decoded payloads in `Zeroizing`.
+fn extract_pem_blocks(content: &str) -> Result<Vec<(String, zeroize::Zeroizing<Vec<u8>>)>> {
     use pem::parse_many;
 
     let pem_blocks = parse_many(content)
         .map_err(|e| EraError::InvalidFormat(format!("Failed to parse PEM: {}", e)))?;
 
-    let blocks: Vec<(String, Vec<u8>)> = pem_blocks
+    let blocks = pem_blocks
         .into_iter()
-        .map(|block| (block.tag().to_string(), block.contents().to_vec()))
+        .map(|block| {
+            let tag = block.tag().to_string();
+            let contents = zeroize::Zeroizing::new(block.into_contents());
+            (tag, contents)
+        })
         .collect();
 
     Ok(blocks)
