@@ -87,14 +87,21 @@ impl Default for PipelineConfig {
 /// - Non-blocking I/O for all storage operations
 /// - Graceful degradation under load
 pub struct ChunkPipeline {
-    /// Semaphore for backpressure control
+    sender: PipelineSender,
+    receiver: PipelineReceiver,
+}
+
+/// Producer handle returned by [`ChunkPipeline::split`].
+#[derive(Clone)]
+pub struct PipelineSender {
     semaphore: Arc<Semaphore>,
-    /// Sender for processed chunks
     sender: mpsc::Sender<ProcessedChunk>,
-    /// Receiver for processed chunks
-    receiver: mpsc::Receiver<ProcessedChunk>,
-    /// Pipeline configuration
     config: PipelineConfig,
+}
+
+/// Consumer handle returned by [`ChunkPipeline::split`].
+pub struct PipelineReceiver {
+    receiver: mpsc::Receiver<ProcessedChunk>,
 }
 
 /// A chunk that has been processed (hashed and optionally compressed)
@@ -110,38 +117,9 @@ pub struct ProcessedChunk {
     pub compressed_size: usize,
 }
 
-impl ChunkPipeline {
-    /// Create a new async chunk pipeline with the given configuration
-    pub fn new(config: PipelineConfig) -> Self {
-        let semaphore = Arc::new(Semaphore::new(config.max_concurrent_chunks));
-        let (sender, receiver) = mpsc::channel(config.channel_buffer);
-
-        Self {
-            semaphore,
-            sender,
-            receiver,
-            config,
-        }
-    }
-
-    /// Submit a chunk for processing
-    ///
-    /// This method:
-    /// 1. Acquires a semaphore permit (blocks if at concurrency limit)
-    /// 2. Offloads CPU-bound work (hashing) to blocking threadpool
-    /// 3. Sends result to output channel
-    /// 4. Returns immediately with chunk hash
-    ///
-    /// **Backpressure:** If `max_concurrent_chunks` permits are in use, this will
-    /// wait until a permit becomes available. This prevents memory exhaustion.
-    ///
-    /// ## Example
-    ///
-    /// ```rust,ignore
-    /// let hash = pipeline.process_chunk(chunk_data).await?;
-    /// ```
+impl PipelineSender {
+    /// Submit a chunk for processing.
     pub async fn process_chunk(&self, data: Bytes) -> Result<ChunkHash> {
-        // Acquire permit (blocks if at concurrency limit)
         let permit =
             self.semaphore.clone().acquire_owned().await.map_err(|e| {
                 EraError::AsyncError(format!("Semaphore acquisition failed: {}", e))
@@ -150,16 +128,9 @@ impl ChunkPipeline {
         let sender = self.sender.clone();
         let original_size = data.len();
 
-        // Offload CPU-bound work to blocking threadpool
-        let hash = task::spawn_blocking(move || {
-            // Compute Blake3 hash
+        let hash = task::spawn_blocking(move || -> Result<ChunkHash> {
             let hash_result = era_crypto::hash(&data);
             let hash = ChunkHash::from_bytes(*hash_result.as_bytes());
-
-            // NOTE: Compression is intentionally not applied here. The async pipeline
-            // handles raw chunk hashing and forwarding; compression is applied later
-            // in the block-packing stage (SessionBlockBuilder) where it can be batched
-            // with encryption for better throughput.
             let compressed_data = data;
             let compressed_size = compressed_data.len();
 
@@ -170,31 +141,21 @@ impl ChunkPipeline {
                 compressed_size,
             };
 
-            // Send to output channel
-            // Note: This is a blocking send, which is fine in spawn_blocking
-            if sender.blocking_send(processed).is_err() {
-                // Receiver dropped, pipeline is shutting down
-                tracing::warn!("Pipeline receiver dropped, discarding chunk");
-            }
-
-            // Release permit when done
+            let send_res = sender.blocking_send(processed);
             drop(permit);
+            send_res.map_err(|_| {
+                EraError::ChannelClosed("Pipeline receiver dropped while sending chunk".into())
+            })?;
 
-            hash
+            Ok(hash)
         })
         .await
-        .map_err(|e| EraError::AsyncError(format!("Task join failed: {}", e)))?;
+        .map_err(|e| EraError::AsyncError(format!("Task join failed: {}", e)))??;
 
         Ok(hash)
     }
 
-    /// Submit a chunk for processing with compression
-    ///
-    /// This variant compresses the chunk data before hashing (for testing
-    /// compressed vs uncompressed hashing strategies).
-    ///
-    /// **Note:** In production, you typically hash the original data, not the
-    /// compressed data, for deduplication purposes.
+    /// Submit a chunk for processing with compression.
     pub async fn process_chunk_with_compression(
         &self,
         data: Bytes,
@@ -209,11 +170,9 @@ impl ChunkPipeline {
         let original_size = data.len();
 
         let hash = task::spawn_blocking(move || -> Result<ChunkHash> {
-            // Compute hash on original data (for dedup)
             let hash_result = era_crypto::hash(&data);
             let hash = ChunkHash::from_bytes(*hash_result.as_bytes());
 
-            // Compress data
             let compressed_data = compress_zstd(&data, compression_level)?;
             let compressed_size = compressed_data.len();
 
@@ -224,11 +183,12 @@ impl ChunkPipeline {
                 compressed_size,
             };
 
-            if sender.blocking_send(processed).is_err() {
-                tracing::warn!("Pipeline receiver dropped, discarding chunk");
-            }
-
+            let send_res = sender.blocking_send(processed);
             drop(permit);
+            send_res.map_err(|_| {
+                EraError::ChannelClosed("Pipeline receiver dropped while sending chunk".into())
+            })?;
+
             Ok(hash)
         })
         .await
@@ -237,22 +197,88 @@ impl ChunkPipeline {
         Ok(hash)
     }
 
+    /// Get the current number of available permits.
+    pub fn available_permits(&self) -> usize {
+        self.semaphore.available_permits()
+    }
+
+    /// Get the pipeline configuration.
+    pub fn config(&self) -> &PipelineConfig {
+        &self.config
+    }
+}
+
+impl PipelineReceiver {
+    /// Receive a processed chunk from the pipeline.
+    pub async fn recv(&mut self) -> Option<ProcessedChunk> {
+        self.receiver.recv().await
+    }
+
+    /// Try to receive a processed chunk without blocking.
+    pub fn try_recv(&mut self) -> Result<Option<ProcessedChunk>> {
+        match self.receiver.try_recv() {
+            Ok(chunk) => Ok(Some(chunk)),
+            Err(mpsc::error::TryRecvError::Empty) => Ok(None),
+            Err(mpsc::error::TryRecvError::Disconnected) => {
+                Err(EraError::ChannelClosed("Pipeline senders dropped".into()))
+            }
+        }
+    }
+}
+
+impl ChunkPipeline {
+    /// Create a new async chunk pipeline with the given configuration
+    pub fn new(config: PipelineConfig) -> Self {
+        let semaphore = Arc::new(Semaphore::new(config.max_concurrent_chunks));
+        let (sender, receiver) = mpsc::channel(config.channel_buffer);
+
+        Self {
+            sender: PipelineSender {
+                semaphore,
+                sender,
+                config,
+            },
+            receiver: PipelineReceiver { receiver },
+        }
+    }
+
+    /// Split this pipeline into independent producer and consumer handles so
+    /// streams exceeding `channel_buffer` can run concurrently without `&mut` lock contention.
+    pub fn split(self) -> (PipelineSender, PipelineReceiver) {
+        (self.sender, self.receiver)
+    }
+
+    /// Submit a chunk for processing
+    ///
+    /// This method:
+    /// 1. Acquires a semaphore permit (blocks if at concurrency limit)
+    /// 2. Offloads CPU-bound work (hashing) to blocking threadpool
+    /// 3. Sends result to output channel
+    /// 4. Returns immediately with chunk hash
+    ///
+    /// **Backpressure:** If `max_concurrent_chunks` permits are in use, this will
+    /// wait until a permit becomes available. This prevents memory exhaustion.
+    pub async fn process_chunk(&self, data: Bytes) -> Result<ChunkHash> {
+        self.sender.process_chunk(data).await
+    }
+
+    /// Submit a chunk for processing with compression
+    ///
+    /// This variant compresses the chunk data before hashing (for testing
+    /// compressed vs uncompressed hashing strategies).
+    pub async fn process_chunk_with_compression(
+        &self,
+        data: Bytes,
+        compression_level: i32,
+    ) -> Result<ChunkHash> {
+        self.sender
+            .process_chunk_with_compression(data, compression_level)
+            .await
+    }
+
     /// Receive a processed chunk from the pipeline
     ///
-    /// This is the consumer side of the pipeline. Call this in a loop to
-    /// process chunks as they become available.
-    ///
     /// Returns `None` when all senders have been dropped.
-    ///
-    /// ## Example
-    ///
-    /// ```rust,ignore
-    /// while let Some(processed) = pipeline.recv().await {
-    ///     // Encrypt and write to storage
-    ///     let location = write_chunk(&processed).await?;
-    ///     index.insert(processed.hash, location)?;
-    /// }
-    /// ```
     pub async fn recv(&mut self) -> Option<ProcessedChunk> {
         self.receiver.recv().await
     }
@@ -264,32 +290,26 @@ impl ChunkPipeline {
     /// - `Ok(None)` if no chunks are currently available
     /// - `Err(EraError::ChannelClosed)` if all senders have been dropped
     pub fn try_recv(&mut self) -> Result<Option<ProcessedChunk>> {
-        match self.receiver.try_recv() {
-            Ok(chunk) => Ok(Some(chunk)),
-            Err(mpsc::error::TryRecvError::Empty) => Ok(None),
-            Err(mpsc::error::TryRecvError::Disconnected) => {
-                Err(EraError::ChannelClosed("Pipeline senders dropped".into()))
-            }
-        }
+        self.receiver.try_recv()
     }
 
     /// Get the current number of available permits
     ///
     /// This indicates how many more chunks can be submitted without blocking.
     pub fn available_permits(&self) -> usize {
-        self.semaphore.available_permits()
+        self.sender.available_permits()
     }
 
     /// Get a clone of the sender for use in other tasks
     ///
     /// This allows multiple tasks to submit chunks to the same pipeline.
     pub fn sender(&self) -> mpsc::Sender<ProcessedChunk> {
-        self.sender.clone()
+        self.sender.sender.clone()
     }
 
     /// Get the pipeline configuration
     pub fn config(&self) -> &PipelineConfig {
-        &self.config
+        self.sender.config()
     }
 }
 
@@ -423,5 +443,46 @@ mod tests {
 
         // Should now have a chunk available
         assert!(pipeline.try_recv().unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn test_pipeline_dropped_receiver_propagates_channel_closed() {
+        let config = PipelineConfig {
+            max_concurrent_chunks: 2,
+            channel_buffer: 4,
+        };
+        let pipeline = ChunkPipeline::new(config);
+        let (sender, receiver) = pipeline.split();
+        drop(receiver);
+        let err = sender
+            .process_chunk(Bytes::from_static(b"orphan chunk"))
+            .await
+            .expect_err("dropped receiver must return ChannelClosed instead of silent discard");
+        assert!(matches!(err, EraError::ChannelClosed(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn test_pipeline_split_handles_over_channel_buffer_concurrently() {
+        const TOTAL_CHUNKS: usize = 200;
+        let config = PipelineConfig {
+            max_concurrent_chunks: 16,
+            channel_buffer: 32,
+        };
+        let pipeline = ChunkPipeline::new(config);
+        let (sender, mut receiver) = pipeline.split();
+
+        let producer = tokio::spawn(async move {
+            for i in 0..TOTAL_CHUNKS {
+                let payload = Bytes::from(vec![(i % 251) as u8; 128]);
+                sender.process_chunk(payload).await.unwrap();
+            }
+        });
+
+        let mut received = 0usize;
+        while receiver.recv().await.is_some() {
+            received += 1;
+        }
+        producer.await.unwrap();
+        assert_eq!(received, TOTAL_CHUNKS);
     }
 }

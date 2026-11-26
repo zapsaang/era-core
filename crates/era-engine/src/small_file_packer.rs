@@ -63,6 +63,11 @@ impl SmallFilePacker {
         Self::new(0, 0, 0)
     }
 
+    /// Get the small-file buffering threshold in bytes (0 when disabled).
+    pub fn threshold(&self) -> u64 {
+        self.threshold
+    }
+
     /// Check if a file should be buffered based on its size.
     ///
     /// Returns true if the file is small enough to buffer and packing is enabled.

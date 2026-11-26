@@ -729,6 +729,27 @@ impl<B: StorageBackend> VolumePool<B> {
         Ok(true)
     }
 
+    /// Ensure a volume slot has enough capacity for a sequence of bounded typed blocks
+    /// totaling `total_on_disk_size` bytes (e.g., a multi-chunk checkpoint envelope),
+    /// rotating volumes if needed without applying the single-block `MAX_SHARD_SIZE` cap.
+    pub async fn ensure_slot_multi_block_space(
+        &mut self,
+        slot: usize,
+        total_on_disk_size: u64,
+    ) -> Result<bool> {
+        if slot >= self.writers.len() {
+            return Err(era_common::EraError::InvalidConfig(format!(
+                "volume slot {slot} is out of bounds for multi-block space check"
+            )));
+        }
+        if self.volume_can_fit(slot, total_on_disk_size) {
+            return Ok(false);
+        }
+        self.check_fresh_volume_space(slot, total_on_disk_size)?;
+        self.rotate_volumes().await?;
+        Ok(true)
+    }
+
     /// Precheck available space for catalog + index + manifest blocks and rotate if needed.
     ///
     /// Checks whether all volumes have sufficient space for the combined on-disk

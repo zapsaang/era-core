@@ -60,6 +60,9 @@ pub struct IndexBuilder {
     batch_size: usize,
     archive_id: [u8; 16],
     epoch_id: u32,
+    /// Cached serialized Bloom filter for the committed Redb entry count so
+    /// size estimation and multi-volume fanout write byte-identical MetaIndex filters.
+    cached_right_sized_bloom: Option<(usize, Vec<u8>)>,
 }
 
 impl IndexBuilder {
@@ -86,6 +89,7 @@ impl IndexBuilder {
             batch_size: DEFAULT_BATCH_SIZE,
             archive_id,
             epoch_id,
+            cached_right_sized_bloom: None,
         })
     }
 
@@ -108,6 +112,7 @@ impl IndexBuilder {
             batch_size: DEFAULT_BATCH_SIZE,
             archive_id,
             epoch_id,
+            cached_right_sized_bloom: None,
         })
     }
 
@@ -145,6 +150,7 @@ impl IndexBuilder {
     /// Entries are buffered in memory and flushed to the Redb staging database
     /// in batches of 1000 for optimal write performance.
     pub fn insert(&mut self, entry: IndexEntry) -> Result<()> {
+        self.cached_right_sized_bloom = None;
         let hash = entry.hash;
         self.buffer.push(entry);
         self.pending_hashes.insert(hash);
@@ -160,8 +166,21 @@ impl IndexBuilder {
             self.store.insert_batch(&self.buffer)?;
             self.buffer.clear();
             self.pending_hashes.clear();
+            self.cached_right_sized_bloom = None;
         }
         Ok(())
+    }
+
+    fn right_sized_bloom_bytes(&mut self) -> Result<Vec<u8>> {
+        let entry_count = self.store.entry_count();
+        if let Some((cached_count, bytes)) = &self.cached_right_sized_bloom {
+            if *cached_count == entry_count {
+                return Ok(bytes.clone());
+            }
+        }
+        let bloom_bytes = super::serialize_bloom(&self.store.build_right_sized_bloom()?)?;
+        self.cached_right_sized_bloom = Some((entry_count, bloom_bytes.clone()));
+        Ok(bloom_bytes)
     }
 
     /// Get total number of unique entries in the index.
@@ -250,7 +269,7 @@ impl IndexBuilder {
         })?;
 
         // Serialize the exact Bloom filter that finalization will write.
-        let bloom_bytes = super::serialize_bloom(&self.store.build_right_sized_bloom()?)?;
+        let bloom_bytes = self.right_sized_bloom_bytes()?;
         meta.set_bloom_filter(bloom_bytes)?;
         let meta_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&meta)
             .map_err(|e| EraError::Serialization(e.to_string()))?;
@@ -448,7 +467,7 @@ impl IndexBuilder {
         }
 
         // Use the same right-sized Bloom filter as the disk-space estimate.
-        let bloom_bytes = super::serialize_bloom(&self.store.build_right_sized_bloom()?)?;
+        let bloom_bytes = self.right_sized_bloom_bytes()?;
         meta.set_bloom_filter(bloom_bytes)?;
 
         // Encrypt and write MetaIndex as IndexManifest block

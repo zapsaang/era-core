@@ -222,18 +222,30 @@ where
     }
 }
 
-impl ChunkIndex for RedbChunkIndex {
-    fn contains(&self, hash: &ChunkHash) -> EraResult<bool> {
-        Ok(self.lookup.read().contains_key(hash))
-    }
+struct BusyBuilderGuard<'a> {
+    state: &'a Mutex<BuilderState>,
+    cv: &'a Condvar,
+    builder: Option<IndexBuilder>,
+}
 
-    fn get(&self, hash: &ChunkHash) -> EraResult<Option<BlockLocation>> {
-        Ok(self.lookup.read().get(hash).cloned())
+impl Drop for BusyBuilderGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.state.lock();
+        if let Some(builder) = self.builder.take() {
+            *state = BuilderState::Ready(builder);
+        } else if matches!(*state, BuilderState::Busy) {
+            *state = BuilderState::Taken;
+        }
+        self.cv.notify_all();
     }
+}
 
-    fn put(&self, hash: ChunkHash, location: BlockLocation) -> EraResult<()> {
-        // Insert into IndexBuilder for volume finalization FIRST.
-        let mut builder = {
+impl RedbChunkIndex {
+    fn put_with<F>(&self, op: F) -> EraResult<()>
+    where
+        F: FnOnce(&mut IndexBuilder) -> EraResult<()>,
+    {
+        let builder = {
             let mut state = self.builder_state.lock();
             loop {
                 match std::mem::replace(&mut *state, BuilderState::Taken) {
@@ -256,22 +268,46 @@ impl ChunkIndex for RedbChunkIndex {
             }
         };
 
-        let insert_result = run_blocking_io(|| {
-            let entry = IndexEntry::new(
-                hash,
-                location.volume_id,
-                BlockId::new(location.slot_index as u64),
-                0, // offset within block (not tracked at this level)
-                location.encrypted_size,
-            );
-            builder.insert(entry?)
-        });
+        let mut guard = BusyBuilderGuard {
+            state: &self.builder_state,
+            cv: &self.builder_cv,
+            builder: Some(builder),
+        };
+        let insert_result = if let Some(ref mut builder) = guard.builder {
+            op(builder)
+        } else {
+            return Err(era_common::EraError::InvalidConfig(
+                "Missing builder during index insert".into(),
+            ));
+        };
+        drop(guard);
+        insert_result
+    }
+}
 
-        {
-            let mut state = self.builder_state.lock();
-            *state = BuilderState::Ready(builder);
-            self.builder_cv.notify_all();
-        }
+impl ChunkIndex for RedbChunkIndex {
+    fn contains(&self, hash: &ChunkHash) -> EraResult<bool> {
+        Ok(self.lookup.read().contains_key(hash))
+    }
+
+    fn get(&self, hash: &ChunkHash) -> EraResult<Option<BlockLocation>> {
+        Ok(self.lookup.read().get(hash).cloned())
+    }
+
+    fn put(&self, hash: ChunkHash, location: BlockLocation) -> EraResult<()> {
+        // Insert into IndexBuilder for volume finalization FIRST.
+        let insert_result = self.put_with(|builder| {
+            run_blocking_io(|| {
+                let entry = IndexEntry::new(
+                    hash,
+                    location.volume_id,
+                    BlockId::new(location.slot_index as u64),
+                    0, // offset within block (not tracked at this level)
+                    location.encrypted_size,
+                );
+                builder.insert(entry?)
+            })
+        });
 
         insert_result?;
 
@@ -378,5 +414,23 @@ mod tests {
                 .contains("Cannot insert after builder taken"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn put_panic_recovers_builder_state_without_deadlock() {
+        let index = RedbChunkIndex::new().unwrap();
+        let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            index.put_with(|_| -> EraResult<()> {
+                panic!("simulated panic while holding Busy builder state");
+            })
+        }));
+        assert!(panic_res.is_err());
+
+        // Subsequent put and take_builder must NOT deadlock on Busy state.
+        let hash = ChunkHash::from_bytes([9u8; 32]);
+        let location = create_test_location(4);
+        index.put(hash, location).unwrap();
+        assert!(index.contains(&hash).unwrap());
+        assert!(index.take_builder().is_some());
     }
 }

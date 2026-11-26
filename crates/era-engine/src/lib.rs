@@ -48,7 +48,9 @@ mod volume_stage;
 mod write_pipeline;
 mod writer;
 
-pub use async_pipeline::{ChunkPipeline, PipelineConfig, ProcessedChunk};
+pub use async_pipeline::{
+    ChunkPipeline, PipelineConfig, PipelineReceiver, PipelineSender, ProcessedChunk,
+};
 pub use block_iter::{
     BlockIterStats, BlockIterator, DecodedBlock, ErasureBlockIterator,
     MultiVolumeSessionBlockIterator, SessionBlockIterator, SessionErasureBlockIterator,

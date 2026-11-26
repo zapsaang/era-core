@@ -60,6 +60,8 @@ pub struct WritePipeline<B: StorageBackend> {
     cached_erasure_coder: Option<(usize, usize, ErasureCoder)>,
     /// Logical block locations written by this pipeline.
     written_blocks: Vec<BlockLocation>,
+    /// Chunk hashes recorded in `self.index` awaiting pending-set cleanup in `ArchiveWriter`.
+    indexed_hashes: Vec<ChunkHash>,
 }
 
 impl<B: StorageBackend> WritePipeline<B> {
@@ -86,6 +88,7 @@ impl<B: StorageBackend> WritePipeline<B> {
             compression_config,
             cached_erasure_coder: None,
             written_blocks: Vec::new(),
+            indexed_hashes: Vec::new(),
         }
     }
 
@@ -134,6 +137,7 @@ impl<B: StorageBackend> WritePipeline<B> {
             // Update index for all hashes
             for hash in hashes {
                 self.index.record_location(hash, location.clone())?;
+                self.indexed_hashes.push(hash);
             }
         }
 
@@ -303,6 +307,7 @@ impl<B: StorageBackend> WritePipeline<B> {
             // Update index for all chunk hashes in this block
             for hash in &meta.chunk_hashes {
                 self.index.record_location(*hash, loc.clone())?;
+                self.indexed_hashes.push(*hash);
             }
         }
 
@@ -355,7 +360,7 @@ impl<B: StorageBackend> WritePipeline<B> {
             return Ok(false);
         };
         let required = mgr.serialized_disk_size()?;
-        self.volume.ensure_slot_typed_block_space(0, required).await
+        self.volume.ensure_slot_multi_block_space(0, required).await
     }
 
     pub async fn commit_durable_checkpoint(&mut self) -> Result<()> {
@@ -409,6 +414,11 @@ impl<B: StorageBackend> WritePipeline<B> {
         &self.written_blocks
     }
 
+    /// Take all chunk hashes committed to the index since the last drain.
+    pub fn take_indexed_hashes(&mut self) -> Vec<ChunkHash> {
+        std::mem::take(&mut self.indexed_hashes)
+    }
+
     /// Take the block locations written by this pipeline.
     pub fn take_written_block_locations(&mut self) -> Vec<BlockLocation> {
         std::mem::take(&mut self.written_blocks)
@@ -435,7 +445,6 @@ impl<B: StorageBackend> WritePipeline<B> {
     }
 
     /// Get a mutable reference to the index stage.
-    #[cfg(test)]
     pub fn index_mut(&mut self) -> &mut IndexStage {
         &mut self.index
     }

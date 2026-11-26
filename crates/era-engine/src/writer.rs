@@ -55,6 +55,64 @@ use zeroize::Zeroizing;
 
 const INTERNAL_META_PREFIX: &str = ".era/meta/";
 
+fn validate_builder_password(password: &str, role: &str) -> Result<()> {
+    if password.is_empty() {
+        warn!(
+            "Building archive with empty password ({role}); this is allowed for tests but unsafe for production use"
+        );
+    } else if password.trim().is_empty() {
+        return Err(EraError::InvalidConfig(
+            "Password must not contain only whitespace".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_stored_path(stored_path: &Path) -> Result<()> {
+    if stored_path.as_os_str().is_empty() {
+        return Err(EraError::InvalidConfig(
+            "stored_path must not be empty".into(),
+        ));
+    }
+    if stored_path.is_absolute() {
+        return Err(EraError::InvalidConfig(
+            "stored_path must not be absolute".into(),
+        ));
+    }
+    let mut has_normal = false;
+    for component in stored_path.components() {
+        match component {
+            std::path::Component::ParentDir => {
+                return Err(EraError::InvalidConfig(
+                    "stored_path must not contain '..' components".into(),
+                ));
+            }
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => {
+                return Err(EraError::InvalidConfig(
+                    "stored_path must not contain root or prefix components".into(),
+                ));
+            }
+            std::path::Component::Normal(_) => has_normal = true,
+            std::path::Component::CurDir => {}
+        }
+    }
+    if !has_normal {
+        return Err(EraError::InvalidConfig(
+            "stored_path must identify a file".into(),
+        ));
+    }
+    let normalized: PathBuf = stored_path
+        .components()
+        .filter(|c| !matches!(c, std::path::Component::CurDir))
+        .collect();
+    if is_internal_path(stored_path) || is_internal_path(&normalized) {
+        return Err(EraError::InvalidConfig(
+            "stored_path must not target reserved internal metadata prefix '.era/meta/'".into(),
+        ));
+    }
+    Ok(())
+}
+
 type CatalogBlockSets = Vec<Vec<EncryptedMacroBlock>>;
 
 use crate::checkpoint::CheckpointManager;
@@ -464,10 +522,9 @@ impl ArchiveWriterBuilder {
     /// Build the archive writer
     pub async fn build(self) -> Result<ArchiveWriter> {
         use rand::RngCore as _;
-        // SECURITY/ROBUSTNESS: bound packing parameters before any pipeline stage
-        // allocates per-k bin state (CLI/config and append-header values are both
-        // checked here).
-        self.config.packing.validate()?;
+        // SECURITY/ROBUSTNESS: bound all archive config parameters (packing,
+        // chunking, compression, block, erasure) before allocating pipeline state.
+        self.config.validate()?;
         let output_preexisted = tokio::fs::try_exists(&self.output_path).await?;
         let append_to_existing = self.append_existing && output_preexisted;
         if !append_to_existing {
@@ -488,21 +545,16 @@ impl ArchiveWriterBuilder {
             AuthMode::Certificate(_) | AuthMode::HybridKemCertificate(_) => None,
         };
         if let Some(password) = password_to_validate {
-            if password.is_empty() {
-                warn!(
-                    "Building archive with empty password; this is allowed for tests but unsafe for production use"
-                );
-            } else if password.trim().is_empty() {
-                return Err(EraError::InvalidConfig(
-                    "Password must not contain only whitespace".into(),
-                ));
-            }
+            validate_builder_password(password, "primary")?;
+        }
+        for (idx, extra_pw) in self.additional_passwords.iter().enumerate() {
+            validate_builder_password(extra_pw, &format!("additional #{idx}"))?;
         }
 
         let mut archive_id = ArchiveId::new();
         // let mut salt = Salt::generate(); // Salt is per-recipient now
 
-        // Refactor placeholders - Append mode logic restored
+        // Refactor placeholders - Append mode / create-resume logic restored
         let mut append_header: Option<SuperHeader> = None;
         let mut append_footer: Option<Footer> = None;
         let mut append_catalog: Option<Catalog> = None;
@@ -540,6 +592,10 @@ impl ArchiveWriterBuilder {
         let mut append_data_block_count = 0u32;
         let mut append_checkpoint_exists = false;
         let mut recovered_index_entries: Vec<(ChunkHash, BlockLocation)> = Vec::new();
+        let mut create_resume_manager: Option<CheckpointManager> = None;
+        let mut create_resume_block_locations: Vec<BlockLocation> = Vec::new();
+        let mut create_resume_checkpoint_exists = false;
+        let mut create_resume_strategy = RecoveryStrategy::StartFresh;
 
         if append_to_existing {
             // 1. Validate volume 0 DNA before unlocking credentials
@@ -723,6 +779,168 @@ impl ArchiveWriterBuilder {
             append_catalog = Some(catalog);
             append_footer = Some(footer);
             append_header = Some(loaded_header);
+        } else if self.enable_checkpoint {
+            let checkpoint_hit = if output_preexisted {
+                CheckpointManager::find_checkpoint_volume(&self.output_path).await?
+            } else {
+                None
+            };
+            create_resume_checkpoint_exists = checkpoint_hit.is_some();
+            create_resume_strategy = if self.recovery_options_explicit {
+                self.recovery_options.strategy
+            } else if create_resume_checkpoint_exists {
+                RecoveryStrategy::Resume
+            } else {
+                RecoveryStrategy::StartFresh
+            };
+            match create_resume_strategy {
+                RecoveryStrategy::Abort => {
+                    if create_resume_checkpoint_exists {
+                        return Err(era_common::EraError::CheckpointError(
+                            "Checkpoint exists. Use Resume strategy to continue or StartFresh to discard."
+                                .into(),
+                        ));
+                    }
+                    OsRng.fill_bytes(master_key.as_mut());
+                }
+                RecoveryStrategy::StartFresh => {
+                    if output_preexisted {
+                        if let Some(base_filename) = self.output_path.file_name() {
+                            if let Ok(vol0_reader) =
+                                VolumeReader::<era_storage::LocalStorageReader>::open(
+                                    &backend,
+                                    Path::new(base_filename),
+                                )
+                                .await
+                            {
+                                let old_hdr = vol0_reader.header().clone();
+                                let old_id = old_hdr.archive_id();
+                                let old_total = usize::from(old_hdr.total_volumes());
+                                drop(vol0_reader);
+                                let scan_cap = old_total.max(1).saturating_add(2);
+                                for seq_idx in 1..scan_cap {
+                                    let Ok(seq) = u16::try_from(seq_idx) else {
+                                        break;
+                                    };
+                                    let sib_path = era_volume::volume_path(&self.output_path, seq);
+                                    let Some(sib_name) = sib_path.file_name() else {
+                                        continue;
+                                    };
+                                    let matches_old = match VolumeReader::<
+                                        era_storage::LocalStorageReader,
+                                    >::open(
+                                        &backend, Path::new(sib_name)
+                                    )
+                                    .await
+                                    {
+                                        Ok(sib_reader) => {
+                                            sib_reader.header().archive_id() == old_id
+                                                && sib_reader.header().volume_sequence() == seq
+                                        }
+                                        Err(_) => false,
+                                    };
+                                    if matches_old {
+                                        let _ = tokio::fs::remove_file(&sib_path).await;
+                                    } else if seq_idx >= old_total {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    OsRng.fill_bytes(master_key.as_mut());
+                }
+                RecoveryStrategy::Resume => {
+                    if let Some((ckpt_vol_path, ckpt_footer)) = checkpoint_hit {
+                        let base_filename = self.output_path.file_name().ok_or_else(|| {
+                            era_common::EraError::Io(std::io::Error::new(
+                                std::io::ErrorKind::InvalidInput,
+                                "Invalid output path",
+                            ))
+                        })?;
+                        let vol0_reader = VolumeReader::<era_storage::LocalStorageReader>::open(
+                            &backend,
+                            Path::new(base_filename),
+                        )
+                        .await?;
+                        let loaded_header = vol0_reader.header().clone();
+                        let vol0_footer = vol0_reader.footer().cloned();
+                        if ckpt_footer.has_manifest()
+                            || ckpt_footer.has_catalog_location()
+                            || vol0_footer
+                                .as_ref()
+                                .is_some_and(|f| f.has_manifest() || f.has_catalog_location())
+                        {
+                            return Err(era_common::EraError::CheckpointError(
+                                "Archive is already finalized; pass .append_existing(true) to append or use RecoveryStrategy::StartFresh to overwrite"
+                                    .into(),
+                            ));
+                        }
+                        if loaded_header.config().erasure.is_some()
+                            || loaded_header.total_volumes() > 1
+                            || ckpt_vol_path != self.output_path
+                        {
+                            return Err(era_common::EraError::InvalidFormat(
+                                "Create-mode resume is only supported for single-volume non-erasure archives; use StartFresh to restart"
+                                    .into(),
+                            ));
+                        }
+                        config = loaded_header.config().clone();
+                        enable_erasure = false;
+                        archive_id = loaded_header.archive_id();
+                        archive_salt = Salt::from_bytes(*loaded_header.salt());
+                        recipients = loaded_header.recipients().to_vec();
+
+                        let providers = build_unlock_auth_providers(
+                            &self.auth_mode,
+                            &self.additional_passwords,
+                            self.append_keypair.as_ref(),
+                            self.append_hybrid_keypair.as_ref(),
+                        )?;
+                        let (session, volume_key) =
+                            crate::auth::unlock_header_session(&loaded_header, &providers)?;
+                        let mgr = CheckpointManager::load_from_durable_checkpoint(
+                            &self.output_path,
+                            &session,
+                            &volume_key,
+                            *loaded_header.salt(),
+                            *loaded_header.archive_id().0.as_bytes(),
+                            loaded_header.epoch_id(),
+                        )
+                        .await?;
+                        let retained = scan_retained_data_region(RetainedVolume {
+                            reader: &vol0_reader,
+                            footer: &ckpt_footer,
+                            manifest_committed_end: None,
+                        })
+                        .await?;
+                        drop(vol0_reader);
+
+                        let vol_id = loaded_header.volume_id();
+                        create_resume_block_locations = retained
+                            .block_spans
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, &(offset, len))| {
+                                BlockLocation::single(vol_id, idx as u32, offset, len)
+                            })
+                            .collect();
+                        append_retained_end = retained.end;
+                        append_data_block_count = retained.block_count;
+                        append_footer = Some(ckpt_footer);
+                        append_header = Some(loaded_header);
+                        recovered_session = Some((session, volume_key));
+                        create_resume_manager = Some(mgr);
+                    } else if output_preexisted {
+                        return Err(era_common::EraError::CheckpointError(
+                            "Resume requested but no prior checkpoint exists. Use StartFresh to begin a new archive."
+                                .into(),
+                        ));
+                    } else {
+                        OsRng.fill_bytes(master_key.as_mut());
+                    }
+                }
+            }
         } else {
             // Generate Master Key (DEK) for new archive
             OsRng.fill_bytes(master_key.as_mut());
@@ -736,6 +954,22 @@ impl ArchiveWriterBuilder {
             })?;
             (session, volume_key, append.encrypted_volume_key().clone())
         } else {
+            if matches!(self.access_policy, era_volume::AccessPolicy::Threshold(_)) {
+                match &self.auth_mode {
+                    AuthMode::Password(_) | AuthMode::HybridKemCertificate(_) => {}
+                    AuthMode::Certificate(_) => {
+                        return Err(era_common::EraError::InvalidConfig(
+                            "Threshold access policy is not supported with legacy X25519 Certificate authentication"
+                                .into(),
+                        ));
+                    }
+                    AuthMode::Hybrid { .. } | AuthMode::HybridKemWithPassword { .. } => {
+                        return Err(era_common::EraError::InvalidConfig(
+                            "Mixed threshold (password + certificate) is not supported".into(),
+                        ));
+                    }
+                }
+            }
             let session = KeySession::from_master_key(&master_key)?;
             // 1. Password Mode (adds password recipient(s))
             let has_password = matches!(
@@ -791,8 +1025,21 @@ impl ArchiveWriterBuilder {
                             ));
                         }
 
+                        let t_u8 = u8::try_from(t).map_err(|_| {
+                            era_common::EraError::InvalidConfig(format!(
+                                "Threshold {} exceeds maximum 255",
+                                t
+                            ))
+                        })?;
+                        let n_u8 = u8::try_from(n).map_err(|_| {
+                            era_common::EraError::InvalidConfig(format!(
+                                "Share count {} exceeds maximum 255",
+                                n
+                            ))
+                        })?;
+
                         // Split MK into N shares with threshold T
-                        let shares = era_crypto::split_master_key(&master_key, t as u8, n as u8)?;
+                        let shares = era_crypto::split_master_key(&master_key, t_u8, n_u8)?;
 
                         // Create a recipient slot for each (password, share) pair
                         for (password, share) in all_passwords.iter().zip(shares.iter()) {
@@ -923,8 +1170,21 @@ impl ArchiveWriterBuilder {
                             ));
                         }
 
+                        let t_u8 = u8::try_from(t).map_err(|_| {
+                            era_common::EraError::InvalidConfig(format!(
+                                "Threshold {} exceeds maximum 255",
+                                t
+                            ))
+                        })?;
+                        let n_u8 = u8::try_from(n).map_err(|_| {
+                            era_common::EraError::InvalidConfig(format!(
+                                "Share count {} exceeds maximum 255",
+                                n
+                            ))
+                        })?;
+
                         // Split MK into N shares with threshold T
-                        let shares = era_crypto::split_master_key(&master_key, t as u8, n as u8)?;
+                        let shares = era_crypto::split_master_key(&master_key, t_u8, n_u8)?;
 
                         for (cert, share) in all_certs.iter().zip(shares.iter()) {
                             let (params, encrypted_share) =
@@ -984,7 +1244,7 @@ impl ArchiveWriterBuilder {
 
         // Determine volume count based on erasure config
         let resolved_volume_count = if enable_erasure {
-            let total_shards = (erasure_config.data_shards + erasure_config.parity_shards) as usize;
+            let total_shards = erasure_config.total_shards();
             let requested_volume_count = volume_count.unwrap_or(total_shards);
 
             validate_erasure_volume_count(erasure_config, requested_volume_count)?;
@@ -1108,84 +1368,86 @@ impl ArchiveWriterBuilder {
         pool_config = pool_config.with_max_size(max_volume_size);
 
         // Initialize catalog - MUST be done before VolumePool creation (truncation)
-        let catalog = append_catalog.unwrap_or_default();
+        let mut catalog = append_catalog.unwrap_or_default();
+        if !create_resume_block_locations.is_empty() {
+            catalog.block_locations = create_resume_block_locations;
+        }
 
-        let active_header = if append_to_existing {
+        let active_header = if append_to_existing || create_resume_manager.is_some() {
             append_header.clone().unwrap_or_else(|| header.clone())
         } else {
             header.clone()
         };
 
+        let is_create_resume = !append_to_existing && create_resume_manager.is_some();
         let mut restore_checkpoint_state = false;
         let mut clear_checkpoint_after_open = false;
         let checkpoint_manager = if self.enable_checkpoint {
-            let checkpoint_exists = if append_to_existing {
-                append_checkpoint_exists
-            } else {
-                CheckpointManager::exists(&self.output_path).await?
-            };
-            let effective_strategy = if self.recovery_options_explicit {
-                self.recovery_options.strategy
-            } else if checkpoint_exists {
-                RecoveryStrategy::Resume
-            } else {
-                RecoveryStrategy::StartFresh
-            };
-            restore_checkpoint_state =
-                effective_strategy == RecoveryStrategy::Resume && checkpoint_exists;
-
-            let manager = match effective_strategy {
-                RecoveryStrategy::StartFresh => {
-                    if checkpoint_exists {
-                        warn!("Starting fresh, discarding existing checkpoint after volume initialization");
-                        clear_checkpoint_after_open = true;
-                    }
-                    CheckpointManager::new(&self.output_path)
+            if let Some(resumed_mgr) = create_resume_manager {
+                restore_checkpoint_state = true;
+                Some(resumed_mgr)
+            } else if !append_to_existing {
+                if matches!(create_resume_strategy, RecoveryStrategy::StartFresh)
+                    && create_resume_checkpoint_exists
+                {
+                    warn!("Starting fresh, discarding existing checkpoint via new volume initialization");
                 }
-                RecoveryStrategy::Resume => {
-                    if !checkpoint_exists {
-                        if !output_preexisted {
-                            CheckpointManager::new(&self.output_path)
+                Some(CheckpointManager::new(&self.output_path))
+            } else {
+                let checkpoint_exists = append_checkpoint_exists;
+                let effective_strategy = if self.recovery_options_explicit {
+                    self.recovery_options.strategy
+                } else if checkpoint_exists {
+                    RecoveryStrategy::Resume
+                } else {
+                    RecoveryStrategy::StartFresh
+                };
+                restore_checkpoint_state =
+                    effective_strategy == RecoveryStrategy::Resume && checkpoint_exists;
+
+                let manager = match effective_strategy {
+                    RecoveryStrategy::StartFresh => {
+                        if checkpoint_exists {
+                            warn!("Starting fresh, discarding existing checkpoint after volume initialization");
+                            clear_checkpoint_after_open = true;
+                        }
+                        CheckpointManager::new(&self.output_path)
+                    }
+                    RecoveryStrategy::Resume => {
+                        if !checkpoint_exists {
+                            if !output_preexisted {
+                                CheckpointManager::new(&self.output_path)
+                            } else {
+                                return Err(era_common::EraError::CheckpointError(
+                                    "Resume requested but no prior checkpoint exists. Use StartFresh to begin a new archive."
+                                        .into(),
+                                ));
+                            }
                         } else {
+                            let mut manager = CheckpointManager::new(&self.output_path);
+                            for (hash, location) in &recovered_index_entries {
+                                manager.record_chunk(*hash, location.clone())?;
+                            }
+                            manager
+                        }
+                    }
+                    RecoveryStrategy::Abort => {
+                        if checkpoint_exists {
                             return Err(era_common::EraError::CheckpointError(
-                                "Resume requested but no prior checkpoint exists. Use StartFresh to begin a new archive."
+                                "Checkpoint exists. Use Resume strategy to continue or StartFresh to discard."
                                     .into(),
                             ));
                         }
-                    } else if append_to_existing {
-                        let mut manager = CheckpointManager::new(&self.output_path);
-                        for (hash, location) in &recovered_index_entries {
-                            manager.record_chunk(*hash, location.clone())?;
-                        }
-                        manager
-                    } else {
-                        CheckpointManager::load_from_durable_checkpoint(
-                            &self.output_path,
-                            &session,
-                            &volume_key,
-                            *header.salt(),
-                            *header.archive_id().0.as_bytes(),
-                            header.epoch_id(),
-                        )
-                        .await?
+                        CheckpointManager::new(&self.output_path)
                     }
-                }
-                RecoveryStrategy::Abort => {
-                    if checkpoint_exists {
-                        return Err(era_common::EraError::CheckpointError(
-                             "Checkpoint exists. Use Resume strategy to continue or StartFresh to discard."
-                                 .into(),
-                         ));
-                    }
-                    CheckpointManager::new(&self.output_path)
-                }
-            };
-            Some(manager)
+                };
+                Some(manager)
+            }
         } else {
             None
         };
 
-        let volume_pool = if append_to_existing {
+        let volume_pool = if append_to_existing || is_create_resume {
             if enable_erasure {
                 return Err(era_common::EraError::InvalidFormat(
                     "Append mode is not supported for erasure-coded archives".into(),
@@ -1194,6 +1456,11 @@ impl ArchiveWriterBuilder {
             let footer = append_footer
                 .as_ref()
                 .ok_or_else(|| era_common::EraError::CorruptedHeader("Missing footer".into()))?;
+            let initial_ends = if is_create_resume {
+                Vec::new()
+            } else {
+                vec![append_retained_end]
+            };
             let mut pool = VolumePool::open_append_single_at(
                 backend.clone(),
                 pool_config,
@@ -1201,7 +1468,7 @@ impl ArchiveWriterBuilder {
                 footer,
                 append_retained_end,
                 append_data_block_count,
-                vec![append_retained_end],
+                initial_ends,
             )
             .await?;
             if clear_checkpoint_after_open {
@@ -1246,7 +1513,7 @@ impl ArchiveWriterBuilder {
             }
         }
 
-        let next_block_id = if append_to_existing {
+        let next_block_id = if append_to_existing || is_create_resume {
             u64::from(append_data_block_count)
         } else {
             0
@@ -1399,6 +1666,27 @@ impl ArchiveWriter {
 
     fn contains_or_pending(&self, hash: &ChunkHash) -> Result<bool> {
         Ok(self.pipeline.contains(hash)? || self.pending_hashes.contains(hash))
+    }
+
+    fn drain_indexed_pending_hashes(&mut self) {
+        for hash in self.pipeline.take_indexed_hashes() {
+            self.pending_hashes.remove(&hash);
+        }
+    }
+
+    fn record_completed_file(&mut self, stored_path: &Path, byte_len: u64) -> Result<()> {
+        if let Some(mgr) = self.pipeline.index_mut().checkpoint_manager_mut() {
+            if !mgr.is_file_completed(stored_path) {
+                mgr.mark_file_completed(stored_path)?;
+                let total_bytes = mgr
+                    .checkpoint_mut()
+                    .total_bytes_written
+                    .saturating_add(byte_len);
+                let files_processed = mgr.checkpoint_mut().total_files_processed;
+                mgr.update_stats(total_bytes, files_processed);
+            }
+        }
+        Ok(())
     }
 
     fn build_manifest(
@@ -1647,19 +1935,7 @@ impl ArchiveWriter {
 
     /// Add a file with a specific stored path
     pub async fn add_file_with_path(&mut self, disk_path: &Path, stored_path: &Path) -> Result<()> {
-        // Validate stored_path against path traversal attacks
-        if stored_path.is_absolute() {
-            return Err(EraError::InvalidConfig(
-                "stored_path must not be absolute".into(),
-            ));
-        }
-        for component in stored_path.components() {
-            if matches!(component, std::path::Component::ParentDir) {
-                return Err(EraError::InvalidConfig(
-                    "stored_path must not contain '..' components".into(),
-                ));
-            }
-        }
+        validate_stored_path(stored_path)?;
 
         info!(
             "Adding file: {} as {}",
@@ -1707,34 +1983,56 @@ impl ArchiveWriter {
 
         let relative_path = stored_path.to_path_buf();
 
-        // Small file path: buffer for packing (but not empty files)
+        // Small file path: bounded async read capped at small-file threshold to prevent
+        // unbounded allocation if the file grows after metadata() observation.
         if self.small_file_packer.should_buffer(file_size) {
+            use tokio::io::AsyncReadExt as _;
+            let max_small = self.small_file_packer.threshold();
+            let read_limit = usize::try_from(max_small).map_err(|_| {
+                EraError::InvalidConfig("Small-file threshold exceeds usize".into())
+            })?;
             debug!(
                 "Buffering small file: {} ({} bytes)",
                 disk_path.display(),
                 file_size
             );
-            let data = tokio::fs::read(disk_path)
+            let file = tokio::fs::File::open(disk_path)
                 .await
                 .map_err(era_common::EraError::Io)?;
-            let data_clone = data.clone();
-            let hash = tokio::task::spawn_blocking(move || blake3::hash(&data_clone))
+            let mut data = Vec::with_capacity((file_size as usize).min(read_limit));
+            file.take(max_small)
+                .read_to_end(&mut data)
                 .await
-                .map_err(|e| EraError::AsyncError(format!("Task join failed: {}", e)))?;
-            let chunk_hash = ChunkHash(*hash.as_bytes());
+                .map_err(era_common::EraError::Io)?;
 
-            if let Some(entries_to_flush) = self.small_file_packer.push(SmallFileEntry {
-                path: relative_path,
-                data,
-                hash: chunk_hash,
-                permissions,
-                mtime,
-                xattrs: xattrs.clone(),
-            }) {
-                self.flush_packed_files_batch(entries_to_flush).await?;
+            if (data.len() as u64) < max_small {
+                let byte_len = data.len() as u64;
+                let data_clone = data.clone();
+                let hash = tokio::task::spawn_blocking(move || blake3::hash(&data_clone))
+                    .await
+                    .map_err(|e| EraError::AsyncError(format!("Task join failed: {}", e)))?;
+                let chunk_hash = ChunkHash(*hash.as_bytes());
+
+                if let Some(entries_to_flush) = self.small_file_packer.push(SmallFileEntry {
+                    path: relative_path,
+                    data,
+                    hash: chunk_hash,
+                    permissions,
+                    mtime,
+                    xattrs: xattrs.clone(),
+                }) {
+                    self.flush_packed_files_batch(entries_to_flush).await?;
+                }
+                self.record_completed_file(stored_path, byte_len)?;
+
+                return Ok(());
             }
 
-            return Ok(());
+            debug!(
+                "Small file {} grew to at least {} bytes before read; using large-file path",
+                disk_path.display(),
+                max_small
+            );
         }
 
         // Large file path: process immediately
@@ -1857,7 +2155,9 @@ impl ArchiveWriter {
             entry.permissions = permissions;
             entry.mtime = mtime;
             entry.xattrs = xattrs;
+            let completed_path = entry.path.clone();
             self.catalog.add(entry);
+            self.record_completed_file(&completed_path, size)?;
             return Ok(());
         }
 
@@ -1875,7 +2175,9 @@ impl ArchiveWriter {
         entry.permissions = permissions;
         entry.mtime = mtime;
         entry.xattrs = xattrs;
+        let completed_path = entry.path.clone();
         self.catalog.add(entry);
+        self.record_completed_file(&completed_path, size)?;
 
         Ok(())
     }
@@ -1925,7 +2227,9 @@ impl ArchiveWriter {
         entry.permissions = permissions;
         entry.mtime = mtime;
         entry.xattrs = xattrs;
+        let completed_path = entry.path.clone();
         self.catalog.add(entry);
+        self.record_completed_file(&completed_path, total_size)?;
 
         Ok(())
     }
@@ -1987,6 +2291,7 @@ impl ArchiveWriter {
         // Use the pipeline to process chunks (handles encryption, erasure, volume, index)
         for chunks in self.capacity.chunk_groups(packed.chunks)? {
             self.pipeline.process_chunks(chunks).await?;
+            self.drain_indexed_pending_hashes();
         }
 
         Ok(())
@@ -2099,6 +2404,9 @@ impl ArchiveWriter {
 
             self.catalog.add(catalog_entry);
         }
+        for entry in &buffered {
+            self.record_completed_file(&entry.path, entry.data.len() as u64)?;
+        }
 
         info!("Packed {} files successfully", file_count);
         Ok(())
@@ -2106,6 +2414,8 @@ impl ArchiveWriter {
 
     /// Add a file from memory
     pub async fn add_bytes(&mut self, name: &str, data: &[u8]) -> Result<()> {
+        let stored_path = Path::new(name);
+        validate_stored_path(stored_path)?;
         debug!("Adding in-memory file: {} ({} bytes)", name, data.len());
 
         let target_block_size = self.packing.target_block_size();
@@ -2131,6 +2441,7 @@ impl ArchiveWriter {
             let entry =
                 FileEntry::file(PathBuf::from(name), data.len() as u64).with_chunks(chunk_refs);
             self.catalog.add(entry);
+            self.record_completed_file(stored_path, data.len() as u64)?;
             return Ok(());
         }
 
@@ -2149,7 +2460,22 @@ impl ArchiveWriter {
         let entry =
             FileEntry::file(PathBuf::from(name), data.len() as u64).with_chunks(vec![chunk_ref]);
         self.catalog.add(entry);
+        self.record_completed_file(stored_path, data.len() as u64)?;
 
+        Ok(())
+    }
+
+    /// Persist a durable mid-session checkpoint after flushing staged blocks.
+    pub async fn commit_checkpoint(&mut self) -> Result<()> {
+        self.flush_packed_files().await?;
+        self.flush_pending().await?;
+        self.pipeline.flush_stripe().await?;
+        self.drain_indexed_pending_hashes();
+        self.catalog
+            .block_locations
+            .extend(self.pipeline.take_written_block_locations());
+        self.pipeline.precheck_durable_checkpoint_space().await?;
+        self.pipeline.commit_durable_checkpoint().await?;
         Ok(())
     }
 
@@ -2166,6 +2492,7 @@ impl ArchiveWriter {
         // Flush erasure stripe buffer if not empty
         // This ensures the last partial stripe is written (with padding)
         self.pipeline.flush_stripe().await?;
+        self.drain_indexed_pending_hashes();
 
         // Embed critical metadata in-archive (self-contained recovery)
         self.write_internal_metadata().await?;
@@ -2423,9 +2750,7 @@ impl ArchiveWriter {
                 )
                 .await?;
 
-            let index_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&meta_index)
-                .map_err(|e| EraError::Serialization(e.to_string()))?;
-            let index_plaintext = index_bytes.to_vec();
+            let index_plaintext = meta_index.commitment_bytes()?;
             let (manifest_offset, manifest_size, index_block_id) =
                 locations.first().copied().ok_or_else(|| {
                     EraError::IntegrityError("Index fanout returned no manifest locations".into())
@@ -2671,8 +2996,9 @@ fn encrypt_manifest_block_with_ctx(
     })
 }
 
-fn build_append_auth_providers(
+fn build_unlock_auth_providers(
     auth_mode: &AuthMode,
+    additional_passwords: &[String],
     append_keypair: Option<&EraKeyPair>,
     append_hybrid_keypair: Option<&HybridKeyPair>,
 ) -> Result<Vec<Box<dyn AuthProvider>>> {
@@ -2685,6 +3011,9 @@ fn build_append_auth_providers(
         }
         AuthMode::Certificate(_) | AuthMode::HybridKemCertificate(_) => {}
     }
+    for extra in additional_passwords {
+        providers.push(Box::new(PasswordProvider::new(extra.clone())));
+    }
     if let Some(kp) = append_keypair {
         providers.push(Box::new(CertificateProvider::new(kp.clone())));
     }
@@ -2693,11 +3022,19 @@ fn build_append_auth_providers(
     }
     if providers.is_empty() {
         return Err(EraError::InvalidKey(
-            "Appending to a certificate-encrypted archive requires a private keypair (.keypair() or .hybrid_keypair())"
+            "Unlocking a certificate-encrypted archive requires a private keypair (.keypair() or .hybrid_keypair())"
                 .into(),
         ));
     }
     Ok(providers)
+}
+
+fn build_append_auth_providers(
+    auth_mode: &AuthMode,
+    append_keypair: Option<&EraKeyPair>,
+    append_hybrid_keypair: Option<&HybridKeyPair>,
+) -> Result<Vec<Box<dyn AuthProvider>>> {
+    build_unlock_auth_providers(auth_mode, &[], append_keypair, append_hybrid_keypair)
 }
 
 async fn recover_append_index_entries(
@@ -4103,6 +4440,37 @@ mod tests {
             other => panic!("expected VolumeSpaceExhausted, got: {other:?}"),
         }
     }
+
+    #[tokio::test]
+    async fn pending_hashes_cleared_after_flush_pending() {
+        let temp = TempDir::new().unwrap();
+        let archive_path = temp.path().join("pending_drain.era");
+        let mut cfg = ArchiveConfig {
+            erasure: None,
+            ..Default::default()
+        };
+        cfg.encryption.kdf_memory_cost = 1024;
+        cfg.encryption.kdf_time_cost = 1;
+        cfg.compression.algorithm = era_common::CompressionAlgorithm::None;
+
+        let mut writer = ArchiveWriter::builder(&archive_path)
+            .password("pw")
+            .config(cfg)
+            .enable_erasure(false)
+            .build()
+            .await
+            .unwrap();
+        writer
+            .add_bytes("big.bin", &vec![0x77u8; 32 * 1024])
+            .await
+            .unwrap();
+        writer.flush_pending().await.unwrap();
+        assert!(
+            writer.pending_hashes.is_empty(),
+            "pending_hashes leaked {} hashes after flush_pending",
+            writer.pending_hashes.len()
+        );
+    }
 }
 
 /// Generic archive writer that supports any storage backend
@@ -4358,6 +4726,7 @@ pub mod generic {
 
         /// Add a file from memory
         pub async fn add_bytes(&mut self, name: &str, data: &[u8]) -> Result<()> {
+            validate_stored_path(Path::new(name))?;
             debug!("Adding in-memory file: {} ({} bytes)", name, data.len());
 
             let target_block_size = self.packing.target_block_size();

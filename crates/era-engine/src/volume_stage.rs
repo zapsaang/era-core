@@ -80,6 +80,18 @@ impl<B: StorageBackend> VolumeStage<B> {
             .await
     }
 
+    /// Ensure a volume slot has enough capacity for a sequence of bounded typed blocks
+    /// totaling `total_on_disk_size` bytes, rotating volumes if needed.
+    pub async fn ensure_slot_multi_block_space(
+        &mut self,
+        slot: usize,
+        total_on_disk_size: u64,
+    ) -> Result<bool> {
+        self.pool
+            .ensure_slot_multi_block_space(slot, total_on_disk_size)
+            .await
+    }
+
     /// Precheck typed-block fanout space and rotate volumes if needed.
     pub async fn precheck_and_rotate_if_needed(
         &mut self,
@@ -433,6 +445,7 @@ impl<B: StorageBackend> VolumeStage<B> {
         }
 
         let mut canonical_meta = None;
+        let mut canonical_commitment: Option<Vec<u8>> = None;
         let mut expected_manifest_block_id = None;
         let mut locations = Vec::with_capacity(volume_count);
 
@@ -461,6 +474,16 @@ impl<B: StorageBackend> VolumeStage<B> {
                 }
             } else {
                 expected_manifest_block_id = Some(location.slot_index);
+            }
+            let replica_commitment = meta.commitment_bytes()?;
+            if let Some(ref expected) = canonical_commitment {
+                if replica_commitment != *expected {
+                    return Err(EraError::IntegrityError(format!(
+                        "Index replica commitment diverged on volume slot {slot}"
+                    )));
+                }
+            } else {
+                canonical_commitment = Some(replica_commitment);
             }
             if slot == 0 {
                 canonical_meta = Some(meta);
