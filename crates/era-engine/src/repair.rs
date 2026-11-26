@@ -16,9 +16,11 @@
 //! - Matrix: Shards distributed using `(shard_idx + block_sequence) % volume_count`
 
 use crate::erasure_scan::{read_matrix_shard_header, MatrixScanGeometry};
-use crate::reader::{ArchiveHealthStatus, ArchiveReader, CatalogRepair, DiscoveredVolumes};
+use crate::reader::{
+    ArchiveHealthStatus, ArchiveReader, CatalogRepair, DiscoveredVolumes, ManifestRepair,
+};
 use bytes::Bytes;
-use era_codec::{ErasureCoder, ErasureConfig, ZstdCompressor};
+use era_codec::{ErasureCoder, ErasureConfig};
 use era_common::{
     compute_shard_crc, ArchiveManifest, BlockId, BlockLocation, BlockType, EraError,
     ErasureCodeConfig, Result, ShardHeader,
@@ -35,9 +37,8 @@ use std::sync::{
     Arc,
 };
 use tracing::{debug, info, warn};
-use zeroize::Zeroize;
 
-const MAX_SHARD_SIZE: u64 = 256 * 1024 * 1024;
+const MAX_SHARD_SIZE: u64 = 16 * 1024 * 1024;
 
 fn cancellation_error(context: &str) -> EraError {
     EraError::Other(format!("Operation cancelled during {context}"))
@@ -50,55 +51,100 @@ fn check_cancelled(cancel_flag: &Arc<AtomicBool>, context: &str) -> Result<()> {
     Ok(())
 }
 
-fn try_unlock_with_providers(
-    header: &era_volume::SuperHeader,
-    providers: &[Box<dyn crate::auth::AuthProvider>],
-) -> Result<[u8; 32]> {
-    match header.access_policy() {
-        era_volume::AccessPolicy::AnyOfN => {
-            let mut master_key = None;
-            'outer: for slot in header.recipients() {
-                for provider in providers {
-                    if let Ok(Some(mk)) = provider.try_unlock(slot) {
-                        master_key = Some(mk);
-                        break 'outer;
-                    }
-                }
-            }
-            let mut mk =
-                master_key.ok_or(EraError::InvalidKey("No valid credentials found".into()))?;
-            let result: [u8; 32] = mk
-                .as_slice()
-                .try_into()
-                .map_err(|_| EraError::InvalidKey("Invalid master key length".into()))?;
-            mk.zeroize();
-            Ok(result)
-        }
-        era_volume::AccessPolicy::Threshold(t) => {
-            if t < 2 {
-                return Err(EraError::InvalidConfig("Threshold must be >= 2".into()));
-            }
-            let mut shares = Vec::new();
-            for slot in header.recipients() {
-                for provider in providers {
-                    if let Ok(Some(share)) = provider.try_unlock(slot) {
-                        shares.push(share);
-                        break;
-                    }
-                }
-            }
-            if (shares.len() as u32) < t {
-                return Err(EraError::ThresholdNotMet {
-                    required: t,
-                    provided: shares.len() as u32,
-                });
-            }
-            let result = era_crypto::reconstruct_master_key(&shares, t as u8);
-            shares.iter_mut().for_each(|s| s.zeroize());
-            result
-        }
-        _ => Err(EraError::InvalidConfig("Unsupported access policy".into())),
+fn open_regular_file_no_follow(
+    path: &Path,
+    configure: impl FnOnce(&mut OpenOptions),
+) -> Result<std::fs::File> {
+    let mut opts = OpenOptions::new();
+    configure(&mut opts);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
     }
+    #[cfg(not(unix))]
+    {
+        let meta = std::fs::symlink_metadata(path).map_err(EraError::Io)?;
+        if meta.file_type().is_symlink() {
+            return Err(EraError::Security(format!(
+                "Refusing to follow symlink during repair: {}",
+                path.display()
+            )));
+        }
+    }
+    let file = opts.open(path).map_err(|err| {
+        #[cfg(unix)]
+        if err.raw_os_error() == Some(libc::ELOOP) {
+            return EraError::Security(format!(
+                "Refusing to follow symlink during repair: {}",
+                path.display()
+            ));
+        }
+        EraError::Io(err)
+    })?;
+    let meta = file.metadata().map_err(EraError::Io)?;
+    if !meta.file_type().is_file() {
+        return Err(EraError::Security(format!(
+            "Refusing repair I/O on non-regular file: {}",
+            path.display()
+        )));
+    }
+    Ok(file)
+}
+
+fn open_regular_rw_no_follow(path: &Path) -> Result<std::fs::File> {
+    open_regular_file_no_follow(path, |opts| {
+        opts.read(true).write(true);
+    })
+}
+
+fn create_repair_backup(source: &Path, backup: &Path) -> Result<bool> {
+    match std::fs::symlink_metadata(backup) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(EraError::Security(format!(
+                    "Refusing to write repair backup to symlink: {}",
+                    backup.display()
+                )));
+            }
+            if !meta.file_type().is_file() {
+                return Err(EraError::Security(format!(
+                    "Refusing to use non-regular file as repair backup: {}",
+                    backup.display()
+                )));
+            }
+            return Ok(false);
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(EraError::Io(err)),
+    }
+
+    let mut src = open_regular_file_no_follow(source, |opts| {
+        opts.read(true);
+    })?;
+    let mut dst_opts = OpenOptions::new();
+    dst_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        dst_opts.custom_flags(libc::O_NOFOLLOW).mode(0o600);
+    }
+    let mut dst = dst_opts.open(backup).map_err(|err| {
+        #[cfg(unix)]
+        if err.raw_os_error() == Some(libc::ELOOP) {
+            return EraError::Security(format!(
+                "Refusing to write repair backup to symlink: {}",
+                backup.display()
+            ));
+        }
+        EraError::Io(err)
+    })?;
+    if let Err(err) = std::io::copy(&mut src, &mut dst).and_then(|_| dst.sync_all()) {
+        drop(dst);
+        let _ = std::fs::remove_file(backup);
+        return Err(EraError::Io(err));
+    }
+    Ok(true)
 }
 
 #[derive(Clone, Copy)]
@@ -752,7 +798,7 @@ async fn apply_footer_repairs(
 async fn truncate_volume(path: &Path, len: u64) -> Result<()> {
     let path = path.to_path_buf();
     tokio::task::spawn_blocking(move || -> Result<()> {
-        let file = OpenOptions::new().read(true).write(true).open(path)?;
+        let file = open_regular_rw_no_follow(&path)?;
         file.set_len(len)?;
         file.sync_all()?;
         Ok(())
@@ -937,30 +983,27 @@ pub async fn repair_archive_with_providers(
             };
             (repairs, catalogs, verify_stats)
         } else {
-            let _mk_array = try_unlock_with_providers(header, &providers)?;
+            let _ = crate::auth::unlock_header_session(header, &providers)?;
             (Vec::new(), Vec::new(), None)
         };
-
-    // Create compressor (kept for future decode-based validation if needed)
-    let _compressor: Box<dyn era_codec::Compressor> =
-        Box::new(ZstdCompressor::new(header.config().compression.level));
 
     // Create backup if requested
     if options.create_backup && !options.dry_run {
         let backup_path = path.with_extension("era.bak");
-        if !backup_path.exists() {
-            info!("Creating backup: {}", backup_path.display());
-            check_cancelled(&cancel_flag, "repair backup copy")?;
-            // Wrap fs::copy in spawn_blocking since it's I/O-heavy (V2-QUAL-07)
-            let path_clone = path.to_path_buf();
-            let backup_path_clone = backup_path.clone();
-            tokio::task::spawn_blocking(move || std::fs::copy(&path_clone, &backup_path_clone))
-                .await
-                .map_err(|e| EraError::Other(format!("Backup task failed: {e}")))??;
-            check_cancelled(&cancel_flag, "repair backup copy")?;
+        check_cancelled(&cancel_flag, "repair backup copy")?;
+        let path_clone = path.to_path_buf();
+        let backup_path_clone = backup_path.clone();
+        let created = tokio::task::spawn_blocking(move || {
+            create_repair_backup(&path_clone, &backup_path_clone)
+        })
+        .await
+        .map_err(|e| EraError::Other(format!("Backup task failed: {e}")))??;
+        if created {
+            info!("Created backup: {}", backup_path.display());
         } else {
             info!("Backup already exists: {}", backup_path.display());
         }
+        check_cancelled(&cancel_flag, "repair backup copy")?;
     }
 
     apply_header_repairs(&header_repairs, &options, &cancel_flag).await?;
@@ -1019,9 +1062,19 @@ pub async fn repair_archive_with_providers(
                 _ => break,
             };
             let shard_header = ShardHeader::from_bytes(&header_bytes);
+            if shard_header
+                .as_ref()
+                .is_some_and(|h| u64::from(h.length) > MAX_SHARD_SIZE)
+            {
+                break;
+            }
             let shard_len = shard_header.map_or(0, |h| h.length as usize);
             prefix_copies.push(prefix_bytes);
-            temp_offset += header_prefix_len as u64 + ShardHeader::SIZE as u64 + shard_len as u64;
+            temp_offset = temp_offset.saturating_add(
+                (header_prefix_len as u64)
+                    .saturating_add(ShardHeader::SIZE as u64)
+                    .saturating_add(shard_len as u64),
+            );
         }
         let stripe_lengths = crate::erasure_scan::reconcile_stripe_prefixes(
             &prefix_copies,
@@ -1386,10 +1439,27 @@ async fn apply_catalog_repair(
     apply_metadata_repair(path, repair.offset, Bytes::from(repair.bytes)).await
 }
 
+async fn apply_manifest_repair(
+    path: &Path,
+    repair: ManifestRepair,
+    options: &RepairOptions,
+    cancel_flag: &Arc<AtomicBool>,
+) -> Result<()> {
+    if options.dry_run {
+        info!(
+            "Dry run: would restore the Manifest replica in {}",
+            path.display()
+        );
+        return Ok(());
+    }
+    check_cancelled(cancel_flag, "Manifest replica repair")?;
+    apply_metadata_repair(path, repair.offset, Bytes::from(repair.bytes)).await
+}
+
 async fn apply_metadata_repair(path: &Path, offset: u64, bytes: Bytes) -> Result<()> {
     let path = path.to_path_buf();
     tokio::task::spawn_blocking(move || -> Result<()> {
-        let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+        let mut file = open_regular_rw_no_follow(&path)?;
         file.seek(SeekFrom::Start(offset))?;
         file.write_all(&bytes)?;
         file.sync_all()?;
@@ -1403,7 +1473,7 @@ async fn apply_metadata_repair(path: &Path, offset: u64, bytes: Bytes) -> Result
 async fn apply_repairs(path: &Path, repairs: Vec<ShardRepair>) -> Result<()> {
     let path = path.to_path_buf();
     tokio::task::spawn_blocking(move || -> Result<()> {
-        let mut file = OpenOptions::new().read(true).write(true).open(&path)?;
+        let mut file = open_regular_rw_no_follow(&path)?;
 
         for repair in &repairs {
             // Write new shard header with CRC
@@ -1526,7 +1596,15 @@ async fn repair_archive_matrix_with_providers(
             .footer()
             .is_some_and(|footer| footer.has_catalog_location())
     });
-    if erasure_config.is_none() && !header_repair_needed && !footer_repair_needed && !has_catalog {
+    let has_manifest = volume_readers
+        .iter()
+        .any(|reader| reader.footer().is_some_and(Footer::has_manifest));
+    if erasure_config.is_none()
+        && !header_repair_needed
+        && !footer_repair_needed
+        && !has_catalog
+        && !has_manifest
+    {
         return Err(EraError::ErasureError(
             "Archive does not use erasure coding".into(),
         ));
@@ -1536,45 +1614,60 @@ async fn repair_archive_matrix_with_providers(
     let mut header_repairs = Vec::new();
     let mut footer_repairs = Vec::new();
     let mut catalog_repairs = Vec::new();
+    let mut manifest_repairs = Vec::new();
     let mut authenticated_committed_ends = None;
     let mut verify_stats = None;
-    let session = if header_repair_needed || footer_repair_needed || has_catalog {
-        let mut archive = ArchiveReader::open_with_providers(path, _providers).await?;
-        authenticated_committed_ends = archive
-            .manifest()
-            .filter(|manifest| manifest.volume_committed_ends.len() == expected_volumes)
-            .map(|manifest| manifest.volume_committed_ends.clone());
-        for (reader, volume_path) in volume_readers.iter().zip(&volume_paths) {
-            header_repairs.extend(plan_volume_header_repairs(reader, volume_path, &archive).await?);
-        }
-        for res in planned_footer_repairs {
-            footer_repairs.extend(res?);
-        }
-        for repair in archive.plan_catalog_repairs().await? {
-            let index = volume_indices
-                .iter()
-                .position(|&index| index == usize::from(repair.sequence))
-                .ok_or_else(|| {
-                    EraError::IntegrityError("Catalog repair volume not found".into())
-                })?;
-            catalog_repairs.push((index, repair));
-        }
-        if erasure_config.is_none() {
-            if header_repairs.is_empty() && footer_repairs.is_empty() && catalog_repairs.is_empty()
-            {
-                return Err(EraError::ErasureError(
-                    "Archive does not use erasure coding".into(),
-                ));
+    let (session, volume_key) =
+        if header_repair_needed || footer_repair_needed || has_catalog || has_manifest {
+            let mut archive = ArchiveReader::open_with_providers(path, _providers).await?;
+            authenticated_committed_ends = archive
+                .manifest()
+                .filter(|manifest| manifest.volume_committed_ends.len() == expected_volumes)
+                .map(|manifest| manifest.volume_committed_ends.clone());
+            for (reader, volume_path) in volume_readers.iter().zip(&volume_paths) {
+                header_repairs
+                    .extend(plan_volume_header_repairs(reader, volume_path, &archive).await?);
             }
-            verify_stats = Some(archive.verify().await?);
-        }
-        archive.session().try_clone()?
-    } else {
-        let mk = zeroize::Zeroizing::new(try_unlock_with_providers(header, &_providers)?);
-        era_crypto::KeySession::from_master_key(&mk)?
-    };
-    let wrapped = header.encrypted_volume_key();
-    let volume_key = session.unwrap_volume_key(wrapped.nonce(), wrapped.ciphertext())?;
+            for res in planned_footer_repairs {
+                footer_repairs.extend(res?);
+            }
+            for repair in archive.plan_catalog_repairs().await? {
+                let index = volume_indices
+                    .iter()
+                    .position(|&index| index == usize::from(repair.sequence))
+                    .ok_or_else(|| {
+                        EraError::IntegrityError("Catalog repair volume not found".into())
+                    })?;
+                catalog_repairs.push((index, repair));
+            }
+            for repair in archive.plan_manifest_repairs()? {
+                let index = volume_indices
+                    .iter()
+                    .position(|&index| index == usize::from(repair.sequence))
+                    .ok_or_else(|| {
+                        EraError::IntegrityError("Manifest repair volume not found".into())
+                    })?;
+                manifest_repairs.push((index, repair));
+            }
+            if erasure_config.is_none() {
+                if header_repairs.is_empty()
+                    && footer_repairs.is_empty()
+                    && catalog_repairs.is_empty()
+                    && manifest_repairs.is_empty()
+                {
+                    return Err(EraError::ErasureError(
+                        "Archive does not use erasure coding".into(),
+                    ));
+                }
+                verify_stats = Some(archive.verify().await?);
+            }
+            let wrapped = header.encrypted_volume_key();
+            let session = archive.session().try_clone()?;
+            let volume_key = session.unwrap_volume_key(wrapped.nonce(), wrapped.ciphertext())?;
+            (session, volume_key)
+        } else {
+            crate::auth::unlock_header_session(header, &_providers)?
+        };
     let keys = Arc::new((session, volume_key));
     let archive_id = *header.archive_id().0.as_bytes();
     let salt = *header.salt();
@@ -1589,19 +1682,20 @@ async fn repair_archive_matrix_with_providers(
                     .map(|e| format!("{}.bak", e.to_string_lossy()))
                     .unwrap_or_else(|| "bak".to_string()),
             );
-            if !backup_path.exists() {
-                info!("Creating backup: {}", backup_path.display());
-                check_cancelled(&cancel_flag, "matrix repair backup copy")?;
-                // Wrap fs::copy in spawn_blocking since it's I/O-heavy (V2-QUAL-07)
-                let vol_path_clone = vol_path.to_path_buf();
-                let backup_path_clone = backup_path.clone();
-                tokio::task::spawn_blocking(move || {
-                    std::fs::copy(&vol_path_clone, &backup_path_clone)
-                })
-                .await
-                .map_err(|e| EraError::Other(format!("Backup task failed: {e}")))??;
-                check_cancelled(&cancel_flag, "matrix repair backup copy")?;
+            check_cancelled(&cancel_flag, "matrix repair backup copy")?;
+            let vol_path_clone = vol_path.to_path_buf();
+            let backup_path_clone = backup_path.clone();
+            let created = tokio::task::spawn_blocking(move || {
+                create_repair_backup(&vol_path_clone, &backup_path_clone)
+            })
+            .await
+            .map_err(|e| EraError::Other(format!("Backup task failed: {e}")))??;
+            if created {
+                info!("Created backup: {}", backup_path.display());
+            } else {
+                info!("Backup already exists: {}", backup_path.display());
             }
+            check_cancelled(&cancel_flag, "matrix repair backup copy")?;
         }
     }
 
@@ -1609,6 +1703,9 @@ async fn repair_archive_matrix_with_providers(
     apply_footer_repairs(&footer_repairs, &options, &cancel_flag).await?;
     for (index, repair) in catalog_repairs {
         apply_catalog_repair(&volume_paths[index], repair, &options, &cancel_flag).await?;
+    }
+    for (index, repair) in manifest_repairs {
+        apply_manifest_repair(&volume_paths[index], repair, &options, &cancel_flag).await?;
     }
 
     let Some(erasure_config) = erasure_config else {
@@ -1721,9 +1818,9 @@ async fn repair_archive_matrix_with_providers(
                 }
                 prefix_copies.push(prefix_bytes);
                 temp_offsets[reader_idx] = shard_offset
-                    + header_prefix_len as u64
-                    + ShardHeader::SIZE as u64
-                    + u64::from(shard_header.length);
+                    .saturating_add(header_prefix_len as u64)
+                    .saturating_add(ShardHeader::SIZE as u64)
+                    .saturating_add(u64::from(shard_header.length));
             }
         }
         let stripe_lengths = crate::erasure_scan::reconcile_stripe_prefixes(

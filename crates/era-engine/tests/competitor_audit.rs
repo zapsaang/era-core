@@ -207,12 +207,24 @@ fn vuln_04_threshold_1_degrades_to_any_of_n() {
     // The reader source has NO check: `if t < 2 { return Err(...) }`
 
     let reader_source = include_str!("../src/reader.rs");
-    let threshold_section = reader_source
+    let open_fn_start = reader_source
+        .find("pub async fn open_with_providers")
+        .expect("Reader should expose open_with_providers");
+    assert!(
+        reader_source[open_fn_start..open_fn_start + 800].contains("unlock_header_session"),
+        "Reader::open_with_providers must delegate unlock to auth::unlock_header_session"
+    );
+
+    let auth_source = include_str!("../src/auth.rs");
+    let unlock_start = auth_source
+        .find("fn unlock_header_session")
+        .expect("auth.rs must define unlock_header_session");
+    let threshold_section = auth_source[unlock_start..]
         .find("AccessPolicy::Threshold(t)")
-        .expect("Reader should handle Threshold variant");
+        .expect("unlock_header_session should handle Threshold variant");
 
     // Extract the code after the Threshold match
-    let after_match = &reader_source[threshold_section..];
+    let after_match = &auth_source[unlock_start + threshold_section..];
     let has_t_validation = after_match[..500].contains("t < 2")
         || after_match[..500].contains("t <= 1")
         || after_match[..500].contains("threshold must");

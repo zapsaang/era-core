@@ -215,15 +215,18 @@ pub(crate) fn erasure_data_end<R: era_storage::StorageReader>(
     reader: &era_volume::VolumeReader<R>,
 ) -> u64 {
     let (_, end) = reader.data_region();
+    let mut limit = end.min(reader.size());
     let Some(footer) = reader.footer() else {
-        return end;
+        return limit;
     };
 
-    let mut limit = if footer.has_catalog_location() {
-        end.min(footer.catalog_offset())
-    } else {
-        end
-    };
+    if footer.has_catalog_location() {
+        limit = limit.min(footer.catalog_offset());
+    }
+
+    if footer.backup_header_offset() >= era_volume::DATA_REGION_START {
+        limit = limit.min(footer.backup_header_offset());
+    }
 
     if footer.has_index() && footer.index_offset() < limit {
         limit = footer.index_offset();
@@ -382,5 +385,82 @@ mod tests {
         normalize_data_lengths(&mut data_lengths, None, &mut max_len);
         assert_eq!(max_len, 0);
         assert_eq!(data_lengths, vec![None, None]);
+    }
+
+    #[tokio::test]
+    async fn erasure_data_end_clamps_to_reader_size_and_backup_header_offset() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let backend = era_storage::LocalStorageBackend::new(temp.path());
+        let name = std::path::Path::new("scan_clamp.era");
+        let recipient = era_volume::RecipientSlot::new(
+            era_volume::RecipientType::Argon2idPassword,
+            None,
+            vec![1u8; 16],
+            vec![2u8; 40],
+        );
+        let hdr = era_volume::SuperHeader::new(
+            era_common::ArchiveId::new(),
+            vec![recipient],
+            ArchiveConfig::default(),
+            [0x11u8; 16],
+            era_volume::EncryptedVolumeKey::new(
+                era_volume::KeyWrapAlgorithm::XChaCha20Poly1305,
+                [0u8; 24],
+                vec![0u8; 48],
+            ),
+            era_volume::AccessPolicy::AnyOfN,
+        )
+        .unwrap();
+        let hdr_bytes = hdr.to_bytes().unwrap();
+        let mut vw = era_volume::VolumeWriter::create(&backend, name, hdr)
+            .await
+            .unwrap();
+        vw.write_raw(&[0xAAu8; 64]).await.unwrap();
+        let actual_data_end = era_volume::DATA_REGION_START + 64;
+        vw.write_raw(&hdr_bytes).await.unwrap();
+        vw.finalize().await.unwrap();
+
+        // Forge a footer whose data_end_offset is slightly past backup_header_offset
+        // (but still < reader.size() so VolumeReader::open accepts it) while
+        // backup_header_offset sits at actual_data_end.
+        let forged_footer = era_volume::Footer::with_catalog(
+            actual_data_end + 64,
+            1,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            actual_data_end,
+            0,
+        );
+        let footer_bytes = forged_footer.to_bytes().unwrap();
+        let full_path = temp.path().join(name);
+        let mut raw = std::fs::read(&full_path).unwrap();
+        let fsize = era_volume::FOOTER_SIZE;
+        let len = raw.len();
+        raw[len - fsize..].copy_from_slice(&footer_bytes);
+        if len >= era_volume::HEADER_SIZE + fsize {
+            raw[era_volume::HEADER_SIZE..era_volume::HEADER_SIZE + fsize]
+                .copy_from_slice(&footer_bytes);
+        }
+        std::fs::write(&full_path, raw).unwrap();
+
+        let reader = VolumeReader::open(&backend, name).await.unwrap();
+        let clamped = erasure_data_end(&reader);
+        assert!(
+            clamped <= reader.size(),
+            "erasure_data_end ({clamped}) must never exceed reader.size() ({})",
+            reader.size()
+        );
+        assert_eq!(
+            clamped, actual_data_end,
+            "erasure_data_end must clamp against backup_header_offset"
+        );
     }
 }

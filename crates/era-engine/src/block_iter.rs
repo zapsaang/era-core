@@ -68,7 +68,7 @@ pub trait BlockIterator {
 
 /// Maximum allowed block size (64 MB) — read-path sanity check (~16x typical block sizes)
 const MAX_BLOCK_SIZE: u32 = 64 * 1024 * 1024;
-const MAX_SHARD_SIZE: u32 = 256 * 1024 * 1024;
+const MAX_SHARD_SIZE: u32 = 16 * 1024 * 1024;
 const MAX_PROBE_ATTEMPTS: usize = 256;
 
 fn check_commit_horizon_for_sequence(
@@ -545,7 +545,8 @@ impl<'a, R: era_storage::StorageReader> BlockIterator for ErasureBlockIterator<'
             };
 
             // Advance past header
-            self.current_offsets[reader_idx] += ShardHeader::SIZE as u64;
+            self.current_offsets[reader_idx] =
+                self.current_offsets[reader_idx].saturating_add(ShardHeader::SIZE as u64);
 
             let is_parity_shard = shard_idx >= self.data_shards as usize;
             let bounded_len = if is_parity_shard {
@@ -597,7 +598,8 @@ impl<'a, R: era_storage::StorageReader> BlockIterator for ErasureBlockIterator<'
             }
 
             // Advance past data
-            self.current_offsets[reader_idx] += shard_len as u64;
+            self.current_offsets[reader_idx] =
+                self.current_offsets[reader_idx].saturating_add(shard_len as u64);
         }
 
         self.stats.corrupted_shards += corrupted_count as u32;
@@ -1325,9 +1327,11 @@ impl<'a, R: era_storage::StorageReader> BlockIterator for SessionErasureBlockIte
                     continue;
                 }
                 prefix_copies.push(prefix_bytes);
-                temp_offsets[idx] += header_prefix_len_u64
-                    + ShardHeader::SIZE as u64
-                    + u64::from(shard_header.length);
+                temp_offsets[idx] = temp_offsets[idx].saturating_add(
+                    header_prefix_len_u64
+                        .saturating_add(ShardHeader::SIZE as u64)
+                        .saturating_add(u64::from(shard_header.length)),
+                );
             }
         }
         let stripe_lengths =
@@ -1362,7 +1366,9 @@ impl<'a, R: era_storage::StorageReader> BlockIterator for SessionErasureBlockIte
                     self.current_offsets[idx] = self.data_ends[idx];
                     continue;
                 };
-                let payload_offset = shard_start + header_prefix_len_u64 + ShardHeader::SIZE as u64;
+                let payload_offset = shard_start
+                    .saturating_add(header_prefix_len_u64)
+                    .saturating_add(ShardHeader::SIZE as u64);
 
                 let is_data_shard = shard_idx < data_shards;
                 let authoritative_len: Option<u32> = if is_data_shard {
@@ -1400,7 +1406,7 @@ impl<'a, R: era_storage::StorageReader> BlockIterator for SessionErasureBlockIte
                     shard_header.length as usize
                 };
 
-                if shard_len as u32 > MAX_SHARD_SIZE {
+                if shard_len > MAX_SHARD_SIZE as usize {
                     self.geometry.finish();
                     return Some(Err(EraError::ShardTooLarge {
                         size: shard_len,
@@ -1414,12 +1420,12 @@ impl<'a, R: era_storage::StorageReader> BlockIterator for SessionErasureBlockIte
                     max_len = shard_len;
                 }
 
-                if shard_len as u64 > self.data_ends[idx] - payload_offset {
+                if shard_len as u64 > self.data_ends[idx].saturating_sub(payload_offset) {
                     self.current_offsets[idx] = self.data_ends[idx];
                     self.stats.corrupted_shards += 1;
                     continue;
                 }
-                self.current_offsets[idx] = payload_offset + shard_len as u64;
+                self.current_offsets[idx] = payload_offset.saturating_add(shard_len as u64);
                 let shard_data = match reader.read_raw(payload_offset, shard_len).await {
                     Ok(data) if data.len() == shard_len => data,
                     Ok(_) | Err(_) => {

@@ -37,7 +37,6 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use tracing::{debug, info, warn};
-use zeroize::Zeroize;
 
 const INTERNAL_META_PREFIX: &str = ".era/meta/";
 
@@ -45,9 +44,9 @@ const INTERNAL_META_PREFIX: &str = ".era/meta/";
 const MAX_DECLARED_FILE_SIZE: u64 = 100 * 1024 * 1024 * 1024;
 
 mod catalog_repair;
-pub(crate) use catalog_repair::CatalogRepair;
+pub(crate) use catalog_repair::{CatalogRepair, ManifestRepair};
 
-const MAX_SHARD_SIZE: u64 = 256 * 1024 * 1024;
+const MAX_SHARD_SIZE: u64 = 16 * 1024 * 1024;
 pub(crate) const MAX_CATALOG_PLAINTEXT_SIZE: u64 = 1024 * 1024 * 1024;
 pub(crate) const MAX_CATALOG_CHUNKS: u32 = 128;
 pub(crate) const MAX_CATALOG_CHUNK_SIZE: usize = era_volume::MAX_SHARD_SIZE / 2;
@@ -149,6 +148,7 @@ pub struct ArchiveReader {
     manifest: Option<ArchiveManifest>,
     manifest_header_digests: Vec<[u8; 32]>,
     manifest_local_header_digests: HashMap<u16, [u8; 32]>,
+    damaged_manifest_sequences: Vec<u16>,
     /// V2.1 index reader recovered from volume
     index_reader: Option<IndexReader>,
     embedded_index_recovery_failed: bool,
@@ -188,6 +188,7 @@ impl ArchiveReader {
             manifest: None,
             manifest_header_digests: Vec::new(),
             manifest_local_header_digests: HashMap::new(),
+            damaged_manifest_sequences: Vec::new(),
             index_reader: None,
             embedded_index_recovery_failed: false,
         }
@@ -441,64 +442,7 @@ impl ArchiveReader {
         let volume_reader = &discovered.volume_readers[0];
         let header = volume_reader.header().clone();
 
-        let mk_array: [u8; 32] = match header.access_policy() {
-            era_volume::AccessPolicy::AnyOfN => {
-                let mut master_key = None;
-                'outer: for slot in header.recipients() {
-                    for provider in &providers {
-                        if let Ok(Some(mk)) = provider.try_unlock(slot) {
-                            master_key = Some(mk);
-                            break 'outer;
-                        }
-                    }
-                }
-                let mut master_key_bytes =
-                    master_key.ok_or(EraError::InvalidKey("No valid credentials found".into()))?;
-                let mk_array: [u8; 32] = master_key_bytes
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| EraError::InvalidKey("Invalid master key length".into()))?;
-                master_key_bytes.zeroize();
-                mk_array
-            }
-            era_volume::AccessPolicy::Threshold(t) => {
-                if t < 2 {
-                    return Err(EraError::InvalidConfig("Threshold must be >= 2".into()));
-                }
-                let mut shares = Vec::new();
-                for slot in header.recipients() {
-                    for provider in &providers {
-                        if let Ok(Some(share)) = provider.try_unlock(slot) {
-                            shares.push(share);
-                            break;
-                        }
-                    }
-                }
-                if (shares.len() as u32) < t {
-                    return Err(EraError::ThresholdNotMet {
-                        required: t,
-                        provided: shares.len() as u32,
-                    });
-                }
-                let result = era_crypto::reconstruct_master_key(&shares, t as u8);
-                shares.iter_mut().for_each(|s| s.zeroize());
-                result?
-            }
-            _ => {
-                return Err(EraError::InvalidConfig("Unsupported access policy".into()));
-            }
-        };
-
-        // Create KeySession
-        let session = KeySession::from_master_key(&mk_array)?;
-        let mut mk_array = mk_array;
-        mk_array.zeroize();
-
-        // Unwrap volume key from header's encrypted envelope
-        let volume_key = session.unwrap_volume_key(
-            header.encrypted_volume_key().nonce(),
-            header.encrypted_volume_key().ciphertext(),
-        )?;
+        let (session, volume_key) = crate::auth::unlock_header_session(&header, &providers)?;
 
         let mut reader = Self::from_discovered(discovered, session, volume_key, &header);
         reader.load_manifest().await?;
@@ -658,6 +602,13 @@ impl ArchiveReader {
         Ok(())
     }
 
+    fn expected_index_commitment(&self) -> Option<[u8; 32]> {
+        self.manifest
+            .as_ref()
+            .map(|manifest| manifest.index_commitment)
+            .filter(|commitment| *commitment != [0u8; 32])
+    }
+
     async fn restore_embedded_index(&mut self) -> Result<bool> {
         if self.index_reader.is_some() {
             self.embedded_index_recovery_failed = false;
@@ -665,18 +616,20 @@ impl ArchiveReader {
         }
 
         self.embedded_index_recovery_failed = false;
+        let expected_commitment = self.expected_index_commitment();
 
         // Fast path: try every V2.1 index copy recorded in a volume footer.
         let mut last_error = None;
         for reader in &self.volume_readers {
             if let Some(footer) = reader.footer() {
                 if footer.has_index() {
-                    match IndexReader::recover_from_volume(
+                    match IndexReader::recover_from_volume_with_commitment(
                         reader,
                         &self.session,
                         &self.volume_key,
                         self.nonce_context,
                         None,
+                        expected_commitment.as_ref(),
                     )
                     .await
                     {
@@ -721,14 +674,16 @@ impl ArchiveReader {
             return Ok(());
         }
 
+        let expected_commitment = self.expected_index_commitment();
         let mut last_err: Option<EraError> = None;
         for reader in &self.volume_readers {
-            match IndexReader::recover_from_volume(
+            match IndexReader::recover_from_volume_with_commitment(
                 reader,
                 &self.session,
                 &self.volume_key,
                 self.nonce_context,
                 None,
+                expected_commitment.as_ref(),
             )
             .await
             {
@@ -1389,6 +1344,7 @@ impl ArchiveReader {
         let mut best_manifest: Option<ArchiveManifest> = None;
         let mut best_header_digests = Vec::new();
         let mut best_local_header_digests: HashMap<u16, [u8; 32]> = HashMap::new();
+        let mut damaged_manifest_sequences: Vec<u16> = Vec::new();
         let mut any_volume_has_manifest = false;
 
         for i in 0..self.volume_readers.len() {
@@ -1413,6 +1369,7 @@ impl ArchiveReader {
                 Ok(block) => block,
                 Err(e) => {
                     warn!("Failed to read manifest from volume {}: {}", i, e);
+                    damaged_manifest_sequences.push(volume_sequence);
                     continue;
                 }
             };
@@ -1425,6 +1382,7 @@ impl ArchiveReader {
                 Ok(bk) => bk,
                 Err(e) => {
                     warn!("Failed to derive block key: {}", e);
+                    damaged_manifest_sequences.push(volume_sequence);
                     continue;
                 }
             };
@@ -1432,6 +1390,7 @@ impl ArchiveReader {
                 Ok(dk) => dk,
                 Err(e) => {
                     warn!("Failed to derive key: {}", e);
+                    damaged_manifest_sequences.push(volume_sequence);
                     continue;
                 }
             };
@@ -1439,6 +1398,7 @@ impl ArchiveReader {
                 Ok(ctx) => ctx,
                 Err(e) => {
                     warn!("Failed to create AEAD context: {}", e);
+                    damaged_manifest_sequences.push(volume_sequence);
                     continue;
                 }
             };
@@ -1447,6 +1407,7 @@ impl ArchiveReader {
                 Some(n) => n,
                 None => {
                     warn!("Manifest nonce too short");
+                    damaged_manifest_sequences.push(volume_sequence);
                     continue;
                 }
             };
@@ -1454,6 +1415,7 @@ impl ArchiveReader {
                 Ok(n) => n,
                 Err(_) => {
                     warn!("Manifest nonce too short");
+                    damaged_manifest_sequences.push(volume_sequence);
                     continue;
                 }
             };
@@ -1461,6 +1423,7 @@ impl ArchiveReader {
                 Some(c) => c,
                 None => {
                     warn!("Manifest ciphertext missing");
+                    damaged_manifest_sequences.push(volume_sequence);
                     continue;
                 }
             };
@@ -1479,6 +1442,7 @@ impl ArchiveReader {
                     Ok(value) => value,
                     Err(e) => {
                         warn!("Failed to decrypt manifest: {}", e);
+                        damaged_manifest_sequences.push(volume_sequence);
                         continue;
                     }
                 };
@@ -1506,6 +1470,7 @@ impl ArchiveReader {
                     Ok(m) => m,
                     Err(e) => {
                         warn!("Failed to deserialize manifest from volume {}: {}", i, e);
+                        damaged_manifest_sequences.push(volume_sequence);
                         continue;
                     }
                 };
@@ -1560,7 +1525,7 @@ impl ArchiveReader {
             }
             self.verify_recovered_backup_headers(&best_header_digests, &best_local_header_digests)
                 .await?;
-            if !best_header_digests.is_empty() {
+            if !best_header_digests.is_empty() || !best_local_header_digests.is_empty() {
                 self.verify_active_primary_headers(
                     &best_header_digests,
                     &best_local_header_digests,
@@ -1573,6 +1538,7 @@ impl ArchiveReader {
             self.manifest = Some(manifest);
             self.manifest_header_digests = best_header_digests;
             self.manifest_local_header_digests = best_local_header_digests;
+            self.damaged_manifest_sequences = damaged_manifest_sequences;
             debug!(
                 "Loaded manifest: finalize_sequence={}, volume_committed_ends={:?}",
                 finalize_sequence, volume_committed_ends
@@ -3150,6 +3116,12 @@ impl ArchiveReader {
         }
         self.verify_redundant_footers(&mut stats).await;
         self.verify_backup_headers(&mut stats).await;
+        for &seq in &self.damaged_manifest_sequences {
+            stats.warnings.push(format!(
+                "Volume {seq}: manifest replica damaged or unreadable; manifest replica still requires repair"
+            ));
+        }
+        self.verify_embedded_indices(&mut stats).await;
         let mut damaged_primary_catalogs = Vec::new();
         for (reader_idx, reader) in self.volume_readers.iter().enumerate() {
             if self.catalog_loaded_from_primary == Some(reader_idx) {
@@ -3222,12 +3194,19 @@ impl ArchiveReader {
             let seq = self.volume_readers[idx].header().volume_sequence();
             let expected_digest = header_digests
                 .get(usize::from(seq))
-                .or_else(|| local_header_digests.get(&seq))
-                .ok_or_else(|| {
-                    EraError::IntegrityError(format!(
+                .or_else(|| local_header_digests.get(&seq));
+            let Some(expected_digest) = expected_digest else {
+                if !header_digests.is_empty()
+                    || self.volume_readers[idx]
+                        .footer()
+                        .is_some_and(Footer::has_manifest)
+                {
+                    return Err(EraError::IntegrityError(format!(
                         "Volume {seq} primary header is missing from the authenticated manifest header digest table"
-                    ))
-                })?;
+                    )));
+                }
+                continue;
+            };
             let primary_bytes = self.volume_readers[idx]
                 .read_raw(0, era_volume::HEADER_SIZE)
                 .await?;
@@ -3329,6 +3308,41 @@ impl ArchiveReader {
                 }
                 _ => {}
             }
+        }
+    }
+
+    async fn verify_embedded_indices(&self, stats: &mut VerifyStats) {
+        let expected_commitment = self.expected_index_commitment();
+        let mut checked_any = false;
+        for reader in &self.volume_readers {
+            let Some(footer) = reader.footer() else {
+                continue;
+            };
+            if !footer.has_index() {
+                continue;
+            }
+            checked_any = true;
+            if let Err(err) = IndexReader::recover_from_volume_with_commitment(
+                reader,
+                &self.session,
+                &self.volume_key,
+                self.nonce_context,
+                None,
+                expected_commitment.as_ref(),
+            )
+            .await
+            {
+                let seq = reader.header().volume_sequence();
+                stats.warnings.push(format!(
+                    "Volume {seq}: embedded index damaged or commitment mismatch ({err}); embedded index still requires repair"
+                ));
+            }
+        }
+        if !checked_any && (self.embedded_index_recovery_failed || expected_commitment.is_some()) {
+            stats.warnings.push(
+                "Embedded index recovery failed or index footer missing; embedded index still requires repair"
+                    .into(),
+            );
         }
     }
 
@@ -4200,7 +4214,7 @@ mod tests {
         let first = Bytes::from_static(b"partial ");
         let second = Bytes::from_static(b"recovery");
         let catalog = two_chunk_catalog(&first, &second);
-        let max_size = 256 * 1024 * 1024;
+        let max_size = super::MAX_SHARD_SIZE as usize;
         let size = max_size + 1;
         let mut iter = injected_iterator(vec![
             Ok(decoded_block(0, &first)),

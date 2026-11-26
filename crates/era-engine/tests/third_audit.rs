@@ -250,16 +250,29 @@ fn rv2b_superheader_tryfrom_calls_recipientslot_into() {
 /// 🚨 RV3: AnyOfN master_key_bytes Vec not zeroized
 #[test]
 fn rv3_anyofn_master_key_vec_not_zeroized() {
-    let source = include_str!("../src/reader.rs");
+    let reader_source = include_str!("../src/reader.rs");
+    let open_fn = reader_source
+        .find("async fn open_with_providers")
+        .expect("open_with_providers must exist");
+    assert!(
+        reader_source[open_fn..open_fn + 800].contains("unlock_header_session"),
+        "reader.rs open_with_providers must delegate to auth::unlock_header_session"
+    );
 
-    // Find the AnyOfN branch
-    let anyofn_start = source
+    let source = include_str!("../src/auth.rs");
+
+    // Find the AnyOfN branch inside unlock_header_session
+    let unlock_start = source
+        .find("fn unlock_header_session")
+        .expect("unlock_header_session must exist");
+    let anyofn_start = source[unlock_start..]
         .find("AccessPolicy::AnyOfN")
         .expect("AnyOfN branch must exist");
-    let anyofn_body = &source[anyofn_start..anyofn_start + 1200];
+    let anyofn_body = &source[unlock_start + anyofn_start..unlock_start + anyofn_start + 1200];
 
-    // Check if master_key_bytes is zeroized before conversion or after
-    let has_mk_bytes_zeroize = anyofn_body.contains("master_key_bytes.zeroize()")
+    // Check if master_key_bytes is zeroized / wrapped in Zeroizing before conversion or after
+    let has_mk_bytes_zeroize = anyofn_body.contains("Zeroizing::new(mk)")
+        || anyofn_body.contains("master_key_bytes.zeroize()")
         || anyofn_body.contains("master_key_bytes.as_mut_slice().zeroize()")
         || anyofn_body.contains("master_key.zeroize()");
 
@@ -308,13 +321,26 @@ fn rv3_anyofn_master_key_vec_not_zeroized() {
 /// 🚨 RV4: Shares not zeroized when reconstruct_master_key fails
 #[test]
 fn rv4_shares_not_zeroized_on_error_path() {
-    let source = include_str!("../src/reader.rs");
+    let reader_source = include_str!("../src/reader.rs");
+    let open_fn = reader_source
+        .find("async fn open_with_providers")
+        .expect("open_with_providers must exist");
+    assert!(
+        reader_source[open_fn..open_fn + 800].contains("unlock_header_session"),
+        "reader.rs open_with_providers must delegate to auth::unlock_header_session"
+    );
 
-    // Find the threshold branch
-    let threshold_start = source
+    let source = include_str!("../src/auth.rs");
+
+    // Find the threshold branch inside unlock_header_session
+    let unlock_start = source
+        .find("fn unlock_header_session")
+        .expect("unlock_header_session must exist");
+    let threshold_start = source[unlock_start..]
         .find("AccessPolicy::Threshold(t)")
         .expect("Threshold branch must exist");
-    let threshold_body = &source[threshold_start..threshold_start + 1200];
+    let threshold_body =
+        &source[unlock_start + threshold_start..unlock_start + threshold_start + 1200];
 
     // Check if shares are zeroized BEFORE the ? operator on reconstruct
     // OR if a Drop guard / scopeguard is used
@@ -1289,8 +1315,14 @@ fn consistency_no_unwrap_or_on_crypto_arrays() {
 /// Verify zeroize is imported and used in ALL files that handle key material
 #[test]
 fn consistency_zeroize_in_key_handling_files() {
+    let reader_source = include_str!("../src/reader.rs");
+    assert!(
+        reader_source.contains("crate::auth::unlock_header_session"),
+        "reader.rs must delegate key unlocking to auth::unlock_header_session"
+    );
+
     let files = [
-        ("reader.rs", include_str!("../src/reader.rs")),
+        ("auth.rs", include_str!("../src/auth.rs")),
         ("writer.rs", include_str!("../src/writer.rs")),
     ];
 

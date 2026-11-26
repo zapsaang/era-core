@@ -126,15 +126,27 @@ fn verify_v3_reader_temp_dir_uses_osrng() {
 /// ✅ Verify V4 fix: reader rejects Threshold(1)
 #[test]
 fn verify_v4_reader_rejects_threshold_1() {
-    let source = include_str!("../src/reader.rs");
-    let threshold_section = source
+    let reader_source = include_str!("../src/reader.rs");
+    let open_start = reader_source
+        .find("pub async fn open_with_providers")
+        .expect("Reader must expose open_with_providers");
+    assert!(
+        reader_source[open_start..open_start + 800].contains("unlock_header_session"),
+        "Reader::open_with_providers must delegate to auth::unlock_header_session"
+    );
+
+    let auth_source = include_str!("../src/auth.rs");
+    let unlock_start = auth_source
+        .find("fn unlock_header_session")
+        .expect("auth.rs must expose unlock_header_session");
+    let threshold_section = auth_source[unlock_start..]
         .find("AccessPolicy::Threshold(t)")
-        .expect("Reader must handle Threshold variant");
-    let after_match = &source[threshold_section..];
+        .expect("unlock_header_session must handle Threshold variant");
+    let after_match = &auth_source[unlock_start + threshold_section..];
     // Must contain t < 2 check within the first 500 chars of the match
     assert!(
         after_match[..500].contains("t < 2"),
-        "REGRESSION V4: Reader still lacks t < 2 validation"
+        "REGRESSION V4: auth::unlock_header_session still lacks t < 2 validation"
     );
 }
 
@@ -407,23 +419,32 @@ fn nv2e_behavioral_truncated_salt_accepted() {
 /// 🚨 NV3: PROVE reader does not zeroize mk_array after use
 #[test]
 fn nv3_reader_mk_not_zeroized() {
-    let source = include_str!("../src/reader.rs");
-
-    // Find the open_with_providers function
-    let open_fn = source
+    let reader_source = include_str!("../src/reader.rs");
+    let open_fn = reader_source
         .find("async fn open_with_providers")
         .expect("open_with_providers function must exist");
-    let open_body = &source[open_fn..open_fn + 3000.min(source.len() - open_fn)];
+    assert!(
+        reader_source[open_fn..open_fn + 800].contains("unlock_header_session"),
+        "reader.rs open_with_providers() must delegate to auth::unlock_header_session"
+    );
+
+    let source = include_str!("../src/auth.rs");
+
+    // Find the unlock_header_session function
+    let unlock_fn = source
+        .find("fn unlock_header_session")
+        .expect("unlock_header_session function must exist");
+    let unlock_body = &source[unlock_fn..unlock_fn + 3000.min(source.len() - unlock_fn)];
 
     // Check if mk_array is zeroized after KeySession::from_master_key
-    let has_mk_zeroize = open_body.contains("mk_array.zeroize()")
-        || open_body.contains("mk_array.fill(0)")
-        || open_body.contains("mk_array.iter_mut().for_each")
-        || open_body.contains("mk_array = [0u8; 32]");
+    let has_mk_zeroize = unlock_body.contains("mk_array.zeroize()")
+        || unlock_body.contains("mk_array.fill(0)")
+        || unlock_body.contains("mk_array.iter_mut().for_each")
+        || unlock_body.contains("mk_array = [0u8; 32]");
 
     assert!(
         has_mk_zeroize,
-        "🚨 NV3: reader.rs open_with_providers() does NOT zeroize mk_array!\n\
+        "🚨 NV3: auth.rs unlock_header_session() does NOT zeroize mk_array!\n\
          After `let session = KeySession::from_master_key(&mk_array)?;`\n\
          the raw 32-byte master key remains on the stack frame.\n\
          \n\
@@ -436,16 +457,29 @@ fn nv3_reader_mk_not_zeroized() {
     );
 }
 
-/// 🚨 NV3b: PROVE reader doesn't zeroize Shamir shares after reconstruction
+/// 🚨 NV3b: PROVE reader/unlock_header_session doesn't zeroize Shamir shares after reconstruction
 #[test]
 fn nv3b_reader_shares_not_zeroized() {
-    let source = include_str!("../src/reader.rs");
+    let reader_source = include_str!("../src/reader.rs");
+    let open_fn = reader_source
+        .find("async fn open_with_providers")
+        .expect("open_with_providers function must exist");
+    assert!(
+        reader_source[open_fn..open_fn + 800].contains("unlock_header_session"),
+        "reader.rs open_with_providers() must delegate to auth::unlock_header_session"
+    );
+
+    let source = include_str!("../src/auth.rs");
 
     // Find the threshold handling section
-    let threshold_section = source
+    let unlock_fn = source
+        .find("fn unlock_header_session")
+        .expect("unlock_header_session must exist");
+    let threshold_section = source[unlock_fn..]
         .find("AccessPolicy::Threshold(t)")
         .expect("Threshold handling must exist");
-    let threshold_body = &source[threshold_section..threshold_section + 1000];
+    let threshold_body =
+        &source[unlock_fn + threshold_section..unlock_fn + threshold_section + 1000];
 
     // Check if shares are zeroized
     let has_shares_zeroize = threshold_body.contains("shares.zeroize()")

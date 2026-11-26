@@ -2,9 +2,16 @@ use super::{ArchiveReader, CatalogBlockLocator};
 use era_common::{
     compute_shard_crc, BlockHeader, BlockId, BlockLocation, BlockType, EraError, Result,
 };
-use era_crypto::{AeadContext, XChaCha20Poly1305Context};
+use era_crypto::{AeadContext, Nonce, XChaCha20Poly1305Context, NONCE_SIZE};
+use std::collections::HashSet;
 
 pub(crate) struct CatalogRepair {
+    pub(crate) sequence: u16,
+    pub(crate) offset: u64,
+    pub(crate) bytes: Vec<u8>,
+}
+
+pub(crate) struct ManifestRepair {
     pub(crate) sequence: u16,
     pub(crate) offset: u64,
     pub(crate) bytes: Vec<u8>,
@@ -195,5 +202,123 @@ impl ArchiveReader {
             offset: primary.offset,
             bytes,
         })
+    }
+
+    pub(crate) fn plan_manifest_repairs(&self) -> Result<Vec<ManifestRepair>> {
+        if self.damaged_manifest_sequences.is_empty() {
+            return Ok(Vec::new());
+        }
+        let manifest = self.manifest.as_ref().ok_or_else(|| {
+            EraError::IntegrityError(
+                "Manifest replica repair requires an authenticated sibling manifest".into(),
+            )
+        })?;
+        if self.manifest_header_digests.is_empty() {
+            return Err(EraError::IntegrityError(
+                "Manifest replica repair requires an authenticated header digest table".into(),
+            ));
+        }
+
+        let mut seen = HashSet::new();
+        let mut repairs = Vec::new();
+        for &seq in &self.damaged_manifest_sequences {
+            if !seen.insert(seq) {
+                continue;
+            }
+            let reader = self
+                .volume_readers
+                .iter()
+                .find(|r| r.header().volume_sequence() == seq)
+                .ok_or_else(|| {
+                    EraError::IntegrityError(format!(
+                        "Manifest repair target volume {seq} not found"
+                    ))
+                })?;
+            let footer = reader
+                .footer()
+                .filter(|f| f.has_manifest())
+                .ok_or_else(|| {
+                    EraError::IntegrityError(format!(
+                        "Manifest repair target volume {seq} has no manifest footer entry"
+                    ))
+                })?;
+            let manifest_offset = footer.manifest_offset();
+            let manifest_block_id = footer.manifest_block_id();
+            if manifest_offset < era_volume::DATA_REGION_START {
+                return Err(EraError::IntegrityError(format!(
+                    "Volume {seq} manifest offset {manifest_offset} precedes data region"
+                )));
+            }
+            if let Some(&committed_end) = manifest.volume_committed_ends.get(usize::from(seq)) {
+                if committed_end < era_volume::DATA_REGION_START || manifest_offset < committed_end
+                {
+                    return Err(EraError::IntegrityError(format!(
+                        "Volume {seq} manifest offset {manifest_offset} overlaps committed data end {committed_end}"
+                    )));
+                }
+            }
+            let metadata_end = if footer.backup_header_offset() >= era_volume::DATA_REGION_START {
+                footer.backup_header_offset()
+            } else {
+                footer.data_end_offset()
+            };
+
+            let manifest_bytes =
+                manifest.to_bytes_with_header_digests(seq, &self.manifest_header_digests)?;
+            let block_key = self.session.derive_block_key(
+                &self.volume_key,
+                u64::from(manifest_block_id),
+                &self.nonce_context,
+            )?;
+            let aead = XChaCha20Poly1305Context::from_derived_key(&block_key.to_derived_key()?)?;
+            let nonce = Nonce::generate();
+            let aad = era_crypto::build_aad(
+                &self.archive_id,
+                self.epoch_id,
+                BlockType::Manifest,
+                u32::from(seq),
+                BlockId::new(u64::from(manifest_block_id)),
+            );
+            let ciphertext = aead.encrypt(nonce.as_bytes(), &aad, &manifest_bytes)?;
+            let mut payload = Vec::with_capacity(NONCE_SIZE + ciphertext.len());
+            payload.extend_from_slice(nonce.as_bytes());
+            payload.extend_from_slice(&ciphertext);
+
+            let payload_len = u32::try_from(payload.len()).map_err(|_| {
+                EraError::IntegrityError("Rebuilt Manifest payload exceeds u32".into())
+            })?;
+            let total_block_bytes = u64::from(payload_len)
+                .checked_add(BlockHeader::SIZE as u64)
+                .ok_or_else(|| EraError::IntegrityError("Manifest block size overflow".into()))?;
+            let block_end = manifest_offset.checked_add(total_block_bytes);
+            let fits_slot = block_end.is_some_and(|end| {
+                if footer.backup_header_offset() >= era_volume::DATA_REGION_START {
+                    end == metadata_end
+                } else {
+                    end <= metadata_end
+                }
+            });
+            if !fits_slot {
+                return Err(EraError::IntegrityError(format!(
+                    "Rebuilt Manifest block on volume {seq} does not fit finalized slot [{}..={}]",
+                    manifest_offset, metadata_end
+                )));
+            }
+
+            let block_header = BlockHeader::new(
+                BlockType::Manifest,
+                payload_len,
+                compute_shard_crc(&payload),
+            );
+            let mut bytes = Vec::with_capacity(BlockHeader::SIZE + payload.len());
+            bytes.extend_from_slice(&block_header.to_bytes());
+            bytes.extend_from_slice(&payload);
+            repairs.push(ManifestRepair {
+                sequence: seq,
+                offset: manifest_offset,
+                bytes,
+            });
+        }
+        Ok(repairs)
     }
 }

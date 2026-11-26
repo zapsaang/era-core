@@ -4,8 +4,8 @@ mod high_severity {
         let source = include_str!("../src/repair.rs");
 
         assert!(
-            source.contains("const MAX_SHARD_SIZE: u64 = 256 * 1024 * 1024;"),
-            "repair.rs must define/reuse MAX_SHARD_SIZE"
+            source.contains("const MAX_SHARD_SIZE: u64 = 16 * 1024 * 1024;"),
+            "repair.rs must define/reuse 16 MiB MAX_SHARD_SIZE matching era_volume"
         );
 
         let guard_count = source.matches("as u64 > MAX_SHARD_SIZE").count();
@@ -325,16 +325,17 @@ mod low_severity {
 
     #[test]
     fn test_v3_qual_02_repair_preserves_map_err_context() {
-        let source = include_str!("../src/repair.rs");
+        let repair_source = include_str!("../src/repair.rs");
+        let auth_source = include_str!("../src/auth.rs");
 
         assert!(
-            source.contains("fn try_unlock_with_providers")
-                && source.contains("Result<[u8; 32]>")
-                && source.contains("Invalid master key length"),
-            "repair must centralize master key conversion with preserved error context"
+            repair_source.contains("crate::auth::unlock_header_session")
+                && auth_source.contains("fn unlock_header_session")
+                && auth_source.contains("Invalid master key length"),
+            "repair must delegate to auth::unlock_header_session which preserves error context"
         );
         assert!(
-            !source.contains("map_err(|e: Vec<u8>|"),
+            !repair_source.contains("map_err(|e: Vec<u8>|"),
             "repair should no longer duplicate Vec<u8> conversion at call sites"
         );
     }

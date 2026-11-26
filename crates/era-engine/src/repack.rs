@@ -1,9 +1,10 @@
 use crate::reader::{ArchiveReader, ExtractOptions};
-use crate::writer::{ArchiveWriter, ArchiveWriterBuilder};
+use crate::writer::{collect_archive_volume_paths, ArchiveWriter, ArchiveWriterBuilder};
 use era_common::{ArchiveConfig, EraError, Result};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
-use tracing::info;
+use tracing::{info, warn};
 
 #[derive(Debug)]
 pub struct RepackStats {
@@ -13,25 +14,155 @@ pub struct RepackStats {
     pub blocks_written: u64,
 }
 
-async fn prepare_repack(source: PathBuf, output: PathBuf) -> Result<(PathBuf, TempDir)> {
+fn output_parent_dir(output: &Path) -> &Path {
+    output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+fn collect_existing_output_paths(output: &Path) -> HashSet<PathBuf> {
+    collect_archive_volume_paths(output, Some(16))
+        .into_iter()
+        .filter(|p| std::fs::symlink_metadata(p).is_ok())
+        .collect()
+}
+
+async fn cleanup_partial_repack_outputs(output: &Path, preexisting: &HashSet<PathBuf>) {
+    let output = output.to_path_buf();
+    let preexisting = preexisting.clone();
+    if let Err(err) = tokio::task::spawn_blocking(move || {
+        for candidate in collect_archive_volume_paths(&output, Some(16)) {
+            if preexisting.contains(&candidate) {
+                continue;
+            }
+            if let Ok(meta) = std::fs::symlink_metadata(&candidate) {
+                if !meta.file_type().is_symlink() && meta.file_type().is_file() {
+                    if let Err(remove_err) = std::fs::remove_file(&candidate) {
+                        if remove_err.kind() != std::io::ErrorKind::NotFound {
+                            warn!(
+                                "Failed to clean up partial repack output {}: {}",
+                                candidate.display(),
+                                remove_err
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    })
+    .await
+    {
+        warn!("Partial repack cleanup task failed: {}", err);
+    }
+}
+
+async fn build_and_write_repacked(
+    builder: ArchiveWriterBuilder,
+    extract_dir: &Path,
+    output: &Path,
+    preexisting: &HashSet<PathBuf>,
+) -> Result<crate::writer::ArchiveStats> {
+    let write_res: Result<crate::writer::ArchiveStats> = async {
+        let mut writer = builder.build().await?;
+        writer.add_path(extract_dir, true).await?;
+        writer.finalize().await
+    }
+    .await;
+
+    match write_res {
+        Ok(stats) => Ok(stats),
+        Err(err) => {
+            cleanup_partial_repack_outputs(output, preexisting).await;
+            Err(err)
+        }
+    }
+}
+
+async fn prepare_repack_with_snapshot(
+    source: PathBuf,
+    output: PathBuf,
+) -> Result<(PathBuf, HashSet<PathBuf>, TempDir)> {
     tokio::task::spawn_blocking(move || {
-        let source_canonical = std::fs::canonicalize(source).map_err(EraError::Io)?;
-        let output_parent = output.parent().unwrap_or(Path::new("."));
+        let source_canonical = std::fs::canonicalize(&source).map_err(EraError::Io)?;
+        let source_volumes = collect_archive_volume_paths(&source_canonical, None);
+
+        if let Ok(meta) = std::fs::symlink_metadata(&output) {
+            if meta.file_type().is_symlink() {
+                if let Ok(canon) = std::fs::canonicalize(&output) {
+                    if canon == source_canonical || source_volumes.contains(&canon) {
+                        return Err(EraError::InvalidConfig(
+                            "source and output paths must differ".into(),
+                        ));
+                    }
+                }
+                return Err(EraError::Security(format!(
+                    "Refusing symlink output path for repack: {}",
+                    output.display()
+                )));
+            }
+        }
+
+        let output_parent = output_parent_dir(&output);
         std::fs::create_dir_all(output_parent).map_err(EraError::Io)?;
-        if output.exists() {
-            let output_canonical = std::fs::canonicalize(output).map_err(EraError::Io)?;
-            if source_canonical == output_canonical {
+
+        let output_volumes = collect_archive_volume_paths(&output, Some(16));
+        for vol in &output_volumes {
+            if let Ok(meta) = std::fs::symlink_metadata(vol) {
+                if meta.file_type().is_symlink() {
+                    if let Ok(canon) = std::fs::canonicalize(vol) {
+                        if canon == source_canonical || source_volumes.contains(&canon) {
+                            return Err(EraError::InvalidConfig(
+                                "source and output paths must differ".into(),
+                            ));
+                        }
+                    }
+                    return Err(EraError::Security(format!(
+                        "Refusing symlink output volume path for repack: {}",
+                        vol.display()
+                    )));
+                }
+            }
+        }
+
+        if let Some(file_name) = output.file_name() {
+            let canon_parent = std::fs::canonicalize(output_parent).map_err(EraError::Io)?;
+            let output_candidate = canon_parent.join(file_name);
+            if output_candidate == source_canonical || source_volumes.contains(&output_candidate) {
                 return Err(EraError::InvalidConfig(
                     "source and output paths must differ".into(),
                 ));
             }
         }
 
+        if std::fs::symlink_metadata(&output).is_ok() {
+            let output_canonical = std::fs::canonicalize(&output).map_err(EraError::Io)?;
+            if output_canonical == source_canonical || source_volumes.contains(&output_canonical) {
+                return Err(EraError::InvalidConfig(
+                    "source and output paths must differ".into(),
+                ));
+            }
+        }
+
+        if !source_volumes.is_disjoint(&output_volumes) {
+            return Err(EraError::InvalidConfig(
+                "source and output paths must differ".into(),
+            ));
+        }
+
+        let preexisting = collect_existing_output_paths(&output);
         let temp_dir = tempfile::tempdir().map_err(EraError::Io)?;
-        Ok((source_canonical, temp_dir))
+        Ok((source_canonical, preexisting, temp_dir))
     })
     .await
     .map_err(|error| EraError::AsyncError(format!("repack preparation task failed: {error}")))?
+}
+
+#[cfg(test)]
+async fn prepare_repack(source: PathBuf, output: PathBuf) -> Result<(PathBuf, TempDir)> {
+    let (source_canonical, _preexisting, temp_dir) =
+        prepare_repack_with_snapshot(source, output).await?;
+    Ok((source_canonical, temp_dir))
 }
 
 /// Generic repack with externally-provided source auth and writer builder.
@@ -44,7 +175,8 @@ pub async fn repack_archive_with_builder(
     source_providers: Vec<Box<dyn crate::auth::AuthProvider>>,
     writer_builder: ArchiveWriterBuilder,
 ) -> Result<RepackStats> {
-    let (_, temp_dir) = prepare_repack(source.to_path_buf(), output.to_path_buf()).await?;
+    let (_, preexisting, temp_dir) =
+        prepare_repack_with_snapshot(source.to_path_buf(), output.to_path_buf()).await?;
     let extract_dir = temp_dir.path();
 
     info!("extracting source archive to temp dir");
@@ -57,10 +189,8 @@ pub async fn repack_archive_with_builder(
         extract_stats.extracted, extract_stats.bytes_written
     );
 
-    let mut writer = writer_builder.build().await?;
-
-    writer.add_path(extract_dir, true).await?;
-    let archive_stats = writer.finalize().await?;
+    let archive_stats =
+        build_and_write_repacked(writer_builder, extract_dir, output, &preexisting).await?;
 
     Ok(RepackStats {
         files_repacked: extract_stats.extracted as u64,
@@ -76,7 +206,8 @@ pub async fn repack_archive(
     password: &str,
     new_config: ArchiveConfig,
 ) -> Result<RepackStats> {
-    let (_, temp_dir) = prepare_repack(source.to_path_buf(), output.to_path_buf()).await?;
+    let (_, preexisting, temp_dir) =
+        prepare_repack_with_snapshot(source.to_path_buf(), output.to_path_buf()).await?;
     let extract_dir = temp_dir.path();
 
     info!("extracting source archive to temp dir");
@@ -89,14 +220,11 @@ pub async fn repack_archive(
         extract_stats.extracted, extract_stats.bytes_written
     );
 
-    let mut writer = ArchiveWriter::builder(output)
+    let builder = ArchiveWriter::builder(output)
         .password(password)
-        .config(new_config)
-        .build()
-        .await?;
-
-    writer.add_path(extract_dir, true).await?;
-    let archive_stats = writer.finalize().await?;
+        .config(new_config);
+    let archive_stats =
+        build_and_write_repacked(builder, extract_dir, output, &preexisting).await?;
 
     Ok(RepackStats {
         files_repacked: extract_stats.extracted as u64,
@@ -112,7 +240,8 @@ pub async fn repack_archive_with_passwords(
     passwords: &[&str],
     new_config: ArchiveConfig,
 ) -> Result<RepackStats> {
-    let (_, temp_dir) = prepare_repack(source.to_path_buf(), output.to_path_buf()).await?;
+    let (_, preexisting, temp_dir) =
+        prepare_repack_with_snapshot(source.to_path_buf(), output.to_path_buf()).await?;
     let extract_dir = temp_dir.path();
 
     let providers: Vec<Box<dyn crate::auth::AuthProvider>> = passwords
@@ -176,10 +305,8 @@ pub async fn repack_archive_with_passwords(
         }
     }
 
-    let mut writer = builder.build().await?;
-
-    writer.add_path(extract_dir, true).await?;
-    let archive_stats = writer.finalize().await?;
+    let archive_stats =
+        build_and_write_repacked(builder, extract_dir, output, &preexisting).await?;
 
     Ok(RepackStats {
         files_repacked: extract_stats.extracted as u64,
@@ -195,7 +322,8 @@ pub async fn repack_archive_with_private_keys(
     keypairs: &[era_crypto::EitherKeyPair],
     new_config: ArchiveConfig,
 ) -> Result<RepackStats> {
-    let (_, temp_dir) = prepare_repack(source.to_path_buf(), output.to_path_buf()).await?;
+    let (_, preexisting, temp_dir) =
+        prepare_repack_with_snapshot(source.to_path_buf(), output.to_path_buf()).await?;
     let extract_dir = temp_dir.path();
 
     let mut providers: Vec<Box<dyn crate::auth::AuthProvider>> = Vec::new();
@@ -311,10 +439,8 @@ pub async fn repack_archive_with_private_keys(
         }
     }
 
-    let mut writer = builder.build().await?;
-
-    writer.add_path(extract_dir, true).await?;
-    let archive_stats = writer.finalize().await?;
+    let archive_stats =
+        build_and_write_repacked(builder, extract_dir, output, &preexisting).await?;
 
     Ok(RepackStats {
         files_repacked: extract_stats.extracted as u64,
@@ -330,21 +456,19 @@ pub async fn repack_archive_with_keypair(
     keypair: &era_crypto::certificate::EraKeyPair,
     new_config: ArchiveConfig,
 ) -> Result<RepackStats> {
-    let (_, temp_dir) = prepare_repack(source.to_path_buf(), output.to_path_buf()).await?;
+    let (_, preexisting, temp_dir) =
+        prepare_repack_with_snapshot(source.to_path_buf(), output.to_path_buf()).await?;
     let extract_dir = temp_dir.path();
 
     let mut reader = ArchiveReader::open_with_keypair(source, keypair).await?;
     let extract_opts = ExtractOptions::new(extract_dir).overwrite(true);
     let extract_stats = reader.extract_all(&extract_opts).await?;
 
-    let mut writer = ArchiveWriter::builder(output)
+    let builder = ArchiveWriter::builder(output)
         .certificate(keypair.certificate())
-        .config(new_config)
-        .build()
-        .await?;
-
-    writer.add_path(extract_dir, true).await?;
-    let archive_stats = writer.finalize().await?;
+        .config(new_config);
+    let archive_stats =
+        build_and_write_repacked(builder, extract_dir, output, &preexisting).await?;
 
     Ok(RepackStats {
         files_repacked: extract_stats.extracted as u64,
@@ -443,5 +567,14 @@ mod tests {
         assert_eq!(canonical_source, expected_source);
         assert!(output_parent.is_dir());
         assert!(temp_dir.path().is_dir());
+    }
+
+    #[test]
+    fn output_parent_dir_maps_bare_filename_to_current_dir() {
+        assert_eq!(output_parent_dir(Path::new("bare.era")), Path::new("."));
+        assert_eq!(
+            output_parent_dir(Path::new("sub/out.era")),
+            Path::new("sub")
+        );
     }
 }

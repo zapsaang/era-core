@@ -419,7 +419,8 @@ fn v2_qual_06_shared_read_and_verify_shard_helper_exists() {
 fn v2_qual_07_fs_copy_wrapped_in_spawn_blocking() {
     let source = include_str!("../src/repair.rs");
     assert!(source.contains("spawn_blocking"));
-    assert!(source.contains("std::fs::copy"));
+    assert!(source.contains("create_repair_backup"));
+    assert!(source.contains("std::io::copy"));
 }
 
 #[test]

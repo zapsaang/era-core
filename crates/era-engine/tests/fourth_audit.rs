@@ -1325,28 +1325,44 @@ fn pattern_recipient_slot_tryfrom() {
 /// Verify zeroize is used in reader.rs for all key material
 #[test]
 fn pattern_reader_zeroizes_key_material() {
-    let source = include_str!("../src/reader.rs");
-
+    let reader_source = include_str!("../src/reader.rs");
+    let open_start = reader_source
+        .find("pub async fn open_with_providers")
+        .expect("open_with_providers must exist");
     assert!(
-        source.contains("use zeroize::Zeroize"),
-        "reader.rs must import zeroize"
+        reader_source[open_start..open_start + 800].contains("unlock_header_session"),
+        "reader.rs open_with_providers must delegate to auth::unlock_header_session"
     );
 
+    let source = include_str!("../src/auth.rs");
+
+    assert!(
+        source.contains("use zeroize::Zeroize") && source.contains("use zeroize::Zeroizing"),
+        "auth.rs must import zeroize::Zeroize and zeroize::Zeroizing"
+    );
+
+    let unlock_start = source
+        .find("fn unlock_header_session")
+        .expect("unlock_header_session must exist");
     // Check AnyOfN path zeroizes master_key_bytes
-    let anyofn_start = source
+    let anyofn_start = source[unlock_start..]
         .find("AccessPolicy::AnyOfN")
         .expect("AnyOfN branch must exist");
-    let anyofn_body = &source[anyofn_start..anyofn_start + 1000];
+    let anyofn_body = &source[unlock_start + anyofn_start..unlock_start + anyofn_start + 1000];
     assert!(
-        anyofn_body.contains("zeroize"),
+        anyofn_body.contains("zeroize") || anyofn_body.contains("Zeroizing"),
         "AnyOfN branch must zeroize master_key_bytes"
     );
 
     // Check Threshold path: shares zeroized BEFORE ? on reconstruct
-    let threshold_start = source
+    let threshold_start = source[unlock_start..]
         .find("AccessPolicy::Threshold(t)")
         .expect("Threshold branch must exist");
-    let threshold_body = &source[threshold_start..threshold_start + 800];
+    let threshold_end = source[unlock_start + threshold_start..]
+        .find("\n        _ =>")
+        .map(|off| unlock_start + threshold_start + off)
+        .unwrap_or_else(|| (unlock_start + threshold_start + 1500).min(source.len()));
+    let threshold_body = &source[unlock_start + threshold_start..threshold_end];
 
     // Find reconstruct call and check zeroize is before ?
     if let Some(reconstruct_pos) = threshold_body.find("reconstruct_master_key") {
