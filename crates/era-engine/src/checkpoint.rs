@@ -29,6 +29,14 @@ use era_storage::StorageWriter;
 /// Checkpoint format version (rkyv-based, v2.2+)
 pub const CHECKPOINT_VERSION: u32 = 3;
 
+const CHECKPOINT_ENVELOPE_MAGIC: &[u8; 5] = b"ECKP\x01";
+const CHECKPOINT_FLAG_ZSTD: u8 = 0x01;
+const CHECKPOINT_ENVELOPE_HEADER_LEN: usize = 18;
+const MAX_CHECKPOINT_CHUNKS: usize = 256;
+const MAX_CHECKPOINT_PLAINTEXT_SIZE: usize = 256 * 1024 * 1024;
+const CHECKPOINT_CHUNK_PAYLOAD_CAP: usize = 4 * 1024 * 1024;
+const CHECKPOINT_CONTINUATION_FLAG: u64 = 1u64 << 62;
+
 /// Checkpoint record for crash recovery
 ///
 /// This structure contains all the state needed to resume archival
@@ -243,7 +251,7 @@ impl CheckpointManager {
 
     /// Read a volume's primary footer, falling back to the backup footer copy at
     /// `HEADER_SIZE` when the primary copy is unreadable.
-    fn read_volume_footer_sync(path: &Path) -> Option<era_volume::Footer> {
+    pub(crate) fn read_volume_footer_sync(path: &Path) -> Option<era_volume::Footer> {
         use std::io::{Read, Seek, SeekFrom};
 
         let file_len = std::fs::metadata(path).ok()?.len();
@@ -276,38 +284,87 @@ impl CheckpointManager {
         None
     }
 
+    pub(crate) async fn read_volume_footer(path: PathBuf) -> Result<Option<era_volume::Footer>> {
+        tokio::task::spawn_blocking(move || Self::read_volume_footer_sync(&path))
+            .await
+            .map_err(|e| EraError::AsyncError(format!("footer read task failed: {e}")))
+    }
+
+    fn read_header_with_backup_sync(path: &Path) -> Option<era_volume::SuperHeader> {
+        use std::io::{Read, Seek, SeekFrom};
+
+        let mut buf = [0u8; era_volume::HEADER_SIZE];
+        let mut file = std::fs::File::open(path).ok()?;
+        if file.read_exact(&mut buf).is_ok() {
+            if let Ok(hdr) = era_volume::SuperHeader::from_bytes(&buf) {
+                return Some(hdr);
+            }
+        }
+        let footer = Self::read_volume_footer_sync(path)?;
+        file.seek(SeekFrom::Start(footer.backup_header_offset()))
+            .ok()?;
+        file.read_exact(&mut buf).ok()?;
+        era_volume::SuperHeader::from_bytes(&buf).ok()
+    }
+
+    /// Discover existing sibling volumes belonging to the same `archive_id` as volume 0,
+    /// handling stale `total_volumes` in volume 0's header after crash-mid-rotation.
+    pub(crate) fn discover_archive_volumes_sync(archive_path: &Path) -> Vec<PathBuf> {
+        const SCAN_TOLERANCE: u16 = 2;
+        let max_cap = u16::try_from(era_common::ArchiveManifest::MAX_VOLUMES).unwrap_or(1024);
+
+        let Some(vol0_hdr) = Self::read_header_with_backup_sync(archive_path) else {
+            return if archive_path.exists() {
+                vec![archive_path.to_path_buf()]
+            } else {
+                Vec::new()
+            };
+        };
+        let archive_id = vol0_hdr.archive_id();
+        let mut max_total = vol0_hdr.total_volumes().max(1).min(max_cap);
+        let mut found = vec![archive_path.to_path_buf()];
+        let mut seq: u16 = 1;
+        while seq < max_total.saturating_add(SCAN_TOLERANCE).min(max_cap) {
+            let sibling_path = era_volume::volume_path(archive_path, seq);
+            if let Some(hdr) = Self::read_header_with_backup_sync(&sibling_path) {
+                if hdr.archive_id() == archive_id && hdr.volume_sequence() == seq {
+                    max_total = max_total
+                        .max(hdr.total_volumes().min(max_cap))
+                        .max(seq.saturating_add(1));
+                    found.push(sibling_path);
+                }
+            }
+            seq = seq.saturating_add(1);
+        }
+        found
+    }
+
     /// Find the newest volume that carries a durable checkpoint.
     ///
-    /// The writer commits checkpoints to the active volume slot, whose sequence can
-    /// be > 0 after rotation on multi-volume archives. Probing only volume 0 made
-    /// `exists()`/`load_from_durable_checkpoint()` silently miss those checkpoints
-    /// (and `RecoveryManager::analyze` report "no checkpoint"). Read volume 0's
-    /// header for `total_volumes`, then scan sequences newest-first.
+    /// Probes sibling volumes belonging to the same `archive_id` newest-first so
+    /// checkpoints on rotated volumes are discovered even if volume 0 still has a
+    /// stale `total_volumes` header after a crash.
     pub(crate) async fn find_checkpoint_volume(
         archive_path: &Path,
     ) -> Result<Option<(std::path::PathBuf, era_volume::Footer)>> {
         let archive_path = archive_path.to_path_buf();
         tokio::task::spawn_blocking(
             move || -> Result<Option<(std::path::PathBuf, era_volume::Footer)>> {
-                use std::io::Read;
-
-                let mut header_bytes = [0u8; era_volume::HEADER_SIZE];
-                let mut header_file = match std::fs::File::open(&archive_path) {
-                    Ok(file) => file,
-                    Err(_) => return Ok(None),
-                };
-                if header_file.read_exact(&mut header_bytes).is_err() {
-                    return Ok(None);
-                }
-                let total_volumes = match era_volume::SuperHeader::from_bytes(&header_bytes) {
-                    Ok(header) => header.total_volumes().max(1),
-                    Err(_) => 1,
-                };
-                for sequence in (0..total_volumes).rev() {
-                    let volume_path = era_volume::volume_path(&archive_path, sequence);
-                    if let Some(footer) = Self::read_volume_footer_sync(&volume_path) {
+                let volumes = Self::discover_archive_volumes_sync(&archive_path);
+                for (idx, volume_path) in volumes.into_iter().enumerate().rev() {
+                    let probe_path = if idx == 0 {
+                        archive_path.clone()
+                    } else {
+                        era_volume::volume_path(&archive_path, idx as u16)
+                    };
+                    let target = if volume_path.exists() {
+                        volume_path
+                    } else {
+                        probe_path
+                    };
+                    if let Some(footer) = Self::read_volume_footer_sync(&target) {
                         if footer.last_checkpoint_offset() > 0 {
-                            return Ok(Some((volume_path, footer)));
+                            return Ok(Some((target, footer)));
                         }
                     }
                 }
@@ -431,35 +488,21 @@ impl CheckpointManager {
         .await
     }
 
-    /// Compute exact on-disk size (BlockHeader + sealed ciphertext) for committing this checkpoint.
+    /// Compute exact total on-disk bytes (BlockHeader + sealed ciphertext across all
+    /// envelope chunks) for committing this checkpoint.
     pub fn serialized_disk_size(&self) -> Result<u64> {
-        let plaintext_len = self.checkpoint.serialized_size()?;
-        let sealed_len = plaintext_len
-            .checked_add(era_crypto::TAG_SIZE)
-            .ok_or_else(|| EraError::InvalidConfig("Checkpoint sealed size overflow".into()))?;
-        if sealed_len > era_volume::MAX_SHARD_SIZE {
-            return Err(EraError::InvalidConfig(format!(
-                "Checkpoint size {} exceeds MAX_SHARD_SIZE ({})",
-                sealed_len,
-                era_volume::MAX_SHARD_SIZE
-            )));
-        }
-        u64::try_from(sealed_len)
-            .ok()
-            .and_then(|size| size.checked_add(era_common::BlockHeader::SIZE as u64))
-            .ok_or_else(|| EraError::InvalidConfig("Checkpoint disk size overflow".into()))
+        checkpoint_disk_size_with_cap(&self.checkpoint, CHECKPOINT_CHUNK_PAYLOAD_CAP)
     }
 
-    /// Clear durable checkpoint pointers from the volume's primary/backup footers.
-    pub fn delete(&self) -> Result<()> {
-        if !self.archive_path.exists() {
+    fn clear_volume_checkpoint_footer_sync(volume_path: &Path) -> Result<()> {
+        if !volume_path.exists() {
             return Ok(());
         }
 
         let mut file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
-            .open(&self.archive_path)
+            .open(volume_path)
             .map_err(EraError::Io)?;
 
         let file_len = file.metadata().map_err(EraError::Io)?.len();
@@ -484,9 +527,16 @@ impl CheckpointManager {
                     .map_err(EraError::Io)?;
                 let mut backup_buf = [0u8; era_volume::FOOTER_SIZE];
                 file.read_exact(&mut backup_buf).map_err(EraError::Io)?;
-                (era_volume::Footer::from_bytes(&backup_buf)?, false)
+                match era_volume::Footer::from_bytes(&backup_buf) {
+                    Ok(f) => (f, false),
+                    Err(_) => return Ok(()),
+                }
             }
         };
+
+        if footer.last_checkpoint_offset() == 0 && footer.last_checkpoint_block_id() == 0 {
+            return Ok(());
+        }
 
         let footer = era_volume::Footer::builder(
             footer.data_end_offset(),
@@ -522,6 +572,14 @@ impl CheckpointManager {
         }
         file.sync_all().map_err(EraError::Io)?;
 
+        Ok(())
+    }
+
+    /// Clear durable checkpoint pointers from every discovered volume's primary/backup footers.
+    pub fn delete(&self) -> Result<()> {
+        for volume_path in Self::discover_archive_volumes_sync(&self.archive_path) {
+            Self::clear_volume_checkpoint_footer_sync(&volume_path)?;
+        }
         Ok(())
     }
 
@@ -658,6 +716,74 @@ impl CheckpointManager {
 /// The checkpoint is encrypted and written as `BlockType::Checkpoint`.
 /// The volume footer's `last_checkpoint_offset` field is updated to point
 /// to this checkpoint, creating a linked list of checkpoints for recovery.
+fn encode_checkpoint_envelope(checkpoint: &Checkpoint) -> Result<(u8, Vec<u8>)> {
+    let raw = checkpoint.to_bytes()?;
+    if raw.len() > MAX_CHECKPOINT_PLAINTEXT_SIZE {
+        return Err(EraError::InvalidConfig(format!(
+            "Checkpoint plaintext size {} exceeds maximum {}",
+            raw.len(),
+            MAX_CHECKPOINT_PLAINTEXT_SIZE
+        )));
+    }
+    let compressed = zstd::stream::encode_all(raw.as_slice(), 3)
+        .map_err(|e| EraError::compression(format!("Checkpoint zstd compression failed: {e}")))?;
+    if compressed.len() < raw.len() {
+        Ok((CHECKPOINT_FLAG_ZSTD, compressed))
+    } else {
+        Ok((0, raw))
+    }
+}
+
+fn checkpoint_disk_size_with_cap(checkpoint: &Checkpoint, chunk_cap: usize) -> Result<u64> {
+    let (_flags, payload) = encode_checkpoint_envelope(checkpoint)?;
+    let max_chunk_payload = chunk_cap.clamp(64, era_volume::MAX_SHARD_SIZE - era_crypto::TAG_SIZE);
+    let per_block_overhead = era_common::BlockHeader::SIZE + era_crypto::TAG_SIZE;
+
+    if CHECKPOINT_ENVELOPE_HEADER_LEN + payload.len() <= max_chunk_payload {
+        let total = CHECKPOINT_ENVELOPE_HEADER_LEN
+            .checked_add(payload.len())
+            .and_then(|n| n.checked_add(per_block_overhead))
+            .ok_or_else(|| EraError::InvalidConfig("Checkpoint disk size overflow".into()))?;
+        return u64::try_from(total)
+            .map_err(|_| EraError::InvalidConfig("Checkpoint disk size exceeds u64::MAX".into()));
+    }
+
+    let chunk_count = payload.len().div_ceil(max_chunk_payload);
+    if chunk_count > MAX_CHECKPOINT_CHUNKS {
+        return Err(EraError::InvalidConfig(format!(
+            "Checkpoint requires {} chunks, exceeds maximum {}",
+            chunk_count, MAX_CHECKPOINT_CHUNKS
+        )));
+    }
+    let chunks_overhead = chunk_count
+        .checked_mul(per_block_overhead)
+        .ok_or_else(|| EraError::InvalidConfig("Checkpoint chunk overhead overflow".into()))?;
+    let manifest_plaintext = CHECKPOINT_ENVELOPE_HEADER_LEN + chunk_count * 20;
+    let total = payload
+        .len()
+        .checked_add(chunks_overhead)
+        .and_then(|n| n.checked_add(manifest_plaintext))
+        .and_then(|n| n.checked_add(per_block_overhead))
+        .ok_or_else(|| EraError::InvalidConfig("Checkpoint disk size overflow".into()))?;
+    u64::try_from(total)
+        .map_err(|_| EraError::InvalidConfig("Checkpoint disk size exceeds u64::MAX".into()))
+}
+
+fn continuation_checkpoint_block_id(
+    root_block_id: u32,
+    chunk_index: usize,
+) -> Result<era_common::BlockId> {
+    if chunk_index >= MAX_CHECKPOINT_CHUNKS {
+        return Err(EraError::InvalidConfig(format!(
+            "Checkpoint chunk index {} exceeds {}",
+            chunk_index, MAX_CHECKPOINT_CHUNKS
+        )));
+    }
+    Ok(era_common::BlockId::new(
+        CHECKPOINT_CONTINUATION_FLAG | (u64::from(root_block_id) << 16) | (chunk_index as u64),
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn write_checkpoint<W: StorageWriter>(
     volume_writer: &mut era_volume::VolumeWriter<W>,
@@ -669,46 +795,136 @@ pub async fn write_checkpoint<W: StorageWriter>(
     block_id: u64,
     checkpoint: &Checkpoint,
 ) -> Result<u64> {
+    write_checkpoint_with_chunk_cap(
+        volume_writer,
+        session,
+        volume_key,
+        nonce_context,
+        archive_id,
+        epoch_id,
+        block_id,
+        checkpoint,
+        CHECKPOINT_CHUNK_PAYLOAD_CAP,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn write_checkpoint_with_chunk_cap<W: StorageWriter>(
+    volume_writer: &mut era_volume::VolumeWriter<W>,
+    session: &KeySession,
+    volume_key: &VolumeKey,
+    nonce_context: [u8; 16],
+    archive_id: [u8; 16],
+    epoch_id: u32,
+    block_id: u64,
+    checkpoint: &Checkpoint,
+    chunk_cap: usize,
+) -> Result<u64> {
     use era_common::{BlockId, EncryptedMacroBlock};
 
-    // Serialize checkpoint
-    let checkpoint_bytes = checkpoint.to_bytes()?;
+    let checkpoint_block_id = u32::try_from(block_id).map_err(|_| {
+        EraError::InvalidConfig(format!("Checkpoint block_id {} exceeds u32::MAX", block_id))
+    })?;
+    let (flags, payload) = encode_checkpoint_envelope(checkpoint)?;
+    let max_chunk_payload = chunk_cap.clamp(64, era_volume::MAX_SHARD_SIZE - era_crypto::TAG_SIZE);
+    let volume_sequence = volume_writer.volume_sequence() as u32;
 
-    let block_id = BlockId::new(block_id);
+    let checkpoint_bytes = if CHECKPOINT_ENVELOPE_HEADER_LEN + payload.len() <= max_chunk_payload {
+        let mut buf = Vec::with_capacity(CHECKPOINT_ENVELOPE_HEADER_LEN + payload.len());
+        buf.extend_from_slice(CHECKPOINT_ENVELOPE_MAGIC);
+        buf.push(flags);
+        buf.extend_from_slice(&1u32.to_le_bytes());
+        buf.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        buf.extend_from_slice(&payload);
+        buf
+    } else {
+        let chunk_slices: Vec<&[u8]> = payload.chunks(max_chunk_payload).collect();
+        if chunk_slices.len() > MAX_CHECKPOINT_CHUNKS {
+            return Err(EraError::InvalidConfig(format!(
+                "Checkpoint requires {} chunks, exceeds maximum {}",
+                chunk_slices.len(),
+                MAX_CHECKPOINT_CHUNKS
+            )));
+        }
 
-    // Encrypt checkpoint data
-    let block_key = session.derive_block_key(volume_key, block_id.sequence(), &nonce_context)?;
+        let mut chunk_locs = Vec::with_capacity(chunk_slices.len());
+        for (idx, chunk_slice) in chunk_slices.iter().enumerate() {
+            let cont_id = continuation_checkpoint_block_id(checkpoint_block_id, idx)?;
+            let cont_key =
+                session.derive_block_key(volume_key, cont_id.sequence(), &nonce_context)?;
+            let cont_derived = cont_key.to_derived_key()?;
+            let encrypted_chunk = era_crypto::encrypt_with_context_for_type(
+                &cont_derived,
+                &nonce_context,
+                &archive_id,
+                epoch_id,
+                volume_sequence,
+                BlockType::Checkpoint,
+                cont_id,
+                chunk_slice,
+            )?;
+            let chunk_size = u32::try_from(chunk_slice.len())
+                .map_err(|_| EraError::Other("Checkpoint chunk size exceeds u32::MAX".into()))?;
+            let chunk_block = EncryptedMacroBlock {
+                block_id: cont_id,
+                data: encrypted_chunk,
+                original_size: chunk_size,
+                compressed_size: chunk_size,
+                chunk_count: 0,
+            };
+            let loc = volume_writer
+                .write_canonical_block(&chunk_block, BlockType::Checkpoint)
+                .await?;
+            chunk_locs.push((loc.physical_offset, loc.encrypted_size, cont_id.sequence()));
+        }
+
+        let mut buf = Vec::with_capacity(CHECKPOINT_ENVELOPE_HEADER_LEN + chunk_locs.len() * 20);
+        buf.extend_from_slice(CHECKPOINT_ENVELOPE_MAGIC);
+        buf.push(flags);
+        buf.extend_from_slice(
+            &u32::try_from(chunk_locs.len())
+                .map_err(|_| EraError::Other("Checkpoint chunk count exceeds u32::MAX".into()))?
+                .to_le_bytes(),
+        );
+        buf.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        for (offset, size, cont_bid) in chunk_locs {
+            buf.extend_from_slice(&offset.to_le_bytes());
+            buf.extend_from_slice(&size.to_le_bytes());
+            buf.extend_from_slice(&cont_bid.to_le_bytes());
+        }
+        buf
+    };
+
+    let root_id = BlockId::new(block_id);
+    let block_key = session.derive_block_key(volume_key, root_id.sequence(), &nonce_context)?;
     let derived_key = block_key.to_derived_key()?;
     let encrypted_data = era_crypto::encrypt_with_context_for_type(
         &derived_key,
         &nonce_context,
         &archive_id,
         epoch_id,
-        volume_writer.volume_sequence() as u32,
+        volume_sequence,
         BlockType::Checkpoint,
-        block_id,
+        root_id,
         &checkpoint_bytes,
     )?;
 
     let checkpoint_size = u32::try_from(checkpoint_bytes.len())
         .map_err(|_| EraError::Other("Checkpoint size exceeds u32::MAX".into()))?;
 
-    // Create encrypted block
     let encrypted_block = EncryptedMacroBlock {
-        block_id,
+        block_id: root_id,
         data: encrypted_data,
         original_size: checkpoint_size,
-        compressed_size: checkpoint_size, // No compression for checkpoints
-        chunk_count: 0,                   // Metadata block
+        compressed_size: checkpoint_size,
+        chunk_count: 0,
     };
 
-    // Write as canonical block
     let location = volume_writer
         .write_canonical_block(&encrypted_block, BlockType::Checkpoint)
         .await?;
 
-    // Update footer's last_checkpoint_offset and block_id for direct decryption
-    let checkpoint_block_id = block_id.sequence() as u32;
     volume_writer
         .set_last_checkpoint_with_block_id(location.physical_offset, checkpoint_block_id)?;
 
@@ -777,7 +993,7 @@ pub async fn read_checkpoint<R: era_storage::StorageReader>(
 
     // If block_id is provided, try direct decryption first
     if let Some(id) = checkpoint_block_id {
-        if let Some(checkpoint) = try_decrypt_checkpoint_block(
+        if let Some(decoded) = try_decrypt_checkpoint_block(
             volume_reader,
             session,
             volume_key,
@@ -787,6 +1003,16 @@ pub async fn read_checkpoint<R: era_storage::StorageReader>(
             id as u64,
             &encrypted_block.data,
         )? {
+            let checkpoint = resolve_decrypted_checkpoint(
+                volume_reader,
+                session,
+                volume_key,
+                &nonce_context,
+                &archive_id,
+                epoch_id,
+                decoded,
+            )
+            .await?;
             tracing::info!(
                 "Checkpoint recovered with block_id {}: {} chunks, {} files",
                 id,
@@ -801,27 +1027,46 @@ pub async fn read_checkpoint<R: era_storage::StorageReader>(
         ));
     }
 
-    // Legacy fallback when checkpoint_block_id is absent: scan canonical BlockHeaders
-    // from data_region_start up to checkpoint_offset to count preceding canonical blocks,
-    // then also check bounded footer block_count sequences in case non-canonical blocks exist.
+    // Legacy fallback when checkpoint_block_id is absent: bounded 16-byte BlockHeader scan
+    // up to checkpoint_offset (rejecting invalid/zero-length headers immediately), then
+    // candidate block IDs (including guaranteed fallback attempt for block_id = 0).
     let mut scan_offset = data_region_start;
     let mut scanned_seq = 0u64;
-    while scan_offset < checkpoint_offset && scan_offset < data_region_end {
-        let scan_loc = BlockLocation::single(era_common::VolumeId::new(), 0, scan_offset, 0);
-        let Ok((_, scanned_block)) = volume_reader.read_typed_block(&scan_loc).await else {
+    let mut scanned_blocks = 0usize;
+    while scan_offset < checkpoint_offset
+        && scan_offset < data_region_end
+        && scanned_blocks < MAX_LEGACY_CHECKPOINT_CANDIDATES
+    {
+        if data_region_end.saturating_sub(scan_offset) < era_common::BlockHeader::SIZE as u64 {
             break;
-        };
-        let Some(next_offset) = scan_offset
-            .checked_add(era_common::BlockHeader::SIZE as u64)
-            .and_then(|o| o.checked_add(u64::from(scanned_block.compressed_size)))
+        }
+        let Ok(hdr_bytes) = volume_reader
+            .read_raw(scan_offset, era_common::BlockHeader::SIZE)
+            .await
         else {
             break;
         };
-        if next_offset <= scan_offset {
+        let Some(hdr) = era_common::BlockHeader::from_bytes(&hdr_bytes) else {
+            break;
+        };
+        if hdr.version != era_common::BlockHeader::VERSION
+            || u64::from(hdr.length) < era_crypto::TAG_SIZE as u64
+            || (hdr.length as usize) > era_volume::MAX_SHARD_SIZE
+        {
+            break;
+        }
+        let Some(next_offset) = scan_offset
+            .checked_add(era_common::BlockHeader::SIZE as u64)
+            .and_then(|o| o.checked_add(u64::from(hdr.length)))
+        else {
+            break;
+        };
+        if next_offset <= scan_offset || next_offset > checkpoint_offset {
             break;
         }
         scan_offset = next_offset;
         scanned_seq = scanned_seq.saturating_add(1);
+        scanned_blocks += 1;
     }
 
     let max_possible_blocks = data_region_end
@@ -831,10 +1076,13 @@ pub async fn read_checkpoint<R: era_storage::StorageReader>(
     let max_footer_seq = u64::from(volume_reader.block_count()).min(max_possible_blocks);
 
     let scanned_seq = (scan_offset == checkpoint_offset).then_some(scanned_seq);
-    let candidates = legacy_checkpoint_candidates(scanned_seq, max_footer_seq);
+    let mut candidates = legacy_checkpoint_candidates(scanned_seq, max_footer_seq);
+    if !candidates.contains(&0) {
+        candidates.push(0);
+    }
 
     for seq_id in candidates {
-        if let Some(checkpoint) = try_decrypt_checkpoint_block(
+        if let Some(decoded) = try_decrypt_checkpoint_block(
             volume_reader,
             session,
             volume_key,
@@ -844,6 +1092,16 @@ pub async fn read_checkpoint<R: era_storage::StorageReader>(
             seq_id,
             &encrypted_block.data,
         )? {
+            let checkpoint = resolve_decrypted_checkpoint(
+                volume_reader,
+                session,
+                volume_key,
+                &nonce_context,
+                &archive_id,
+                epoch_id,
+                decoded,
+            )
+            .await?;
             tracing::info!(
                 "Checkpoint recovered via header scan (block_id {}): {} chunks, {} files",
                 seq_id,
@@ -895,6 +1153,193 @@ fn legacy_checkpoint_candidates(scanned_seq: Option<u64>, max_footer_seq: u64) -
     candidates
 }
 
+enum DecryptedCheckpoint {
+    Complete(Checkpoint),
+    ChunkedManifest {
+        flags: u8,
+        total_len: usize,
+        chunks: Vec<(u64, u32, u64)>,
+    },
+}
+
+fn decode_checkpoint_payload(flags: u8, payload: &[u8]) -> Result<Checkpoint> {
+    if flags & !CHECKPOINT_FLAG_ZSTD != 0 {
+        return Err(EraError::InvalidFormat(format!(
+            "Unsupported checkpoint envelope flags: 0x{flags:02x}"
+        )));
+    }
+    if flags & CHECKPOINT_FLAG_ZSTD != 0 {
+        let mut decoder =
+            zstd::Decoder::new(payload).map_err(|e| EraError::decompression(e.to_string()))?;
+        let mut output = Vec::new();
+        let mut buf = [0u8; 65536];
+        loop {
+            let n = decoder
+                .read(&mut buf)
+                .map_err(|e| EraError::decompression(e.to_string()))?;
+            if n == 0 {
+                break;
+            }
+            if output
+                .len()
+                .checked_add(n)
+                .is_none_or(|total| total > MAX_CHECKPOINT_PLAINTEXT_SIZE)
+            {
+                return Err(EraError::decompression(format!(
+                    "Decompressed checkpoint exceeds maximum allowed size of {} bytes",
+                    MAX_CHECKPOINT_PLAINTEXT_SIZE
+                )));
+            }
+            output.extend_from_slice(&buf[..n]);
+        }
+        Checkpoint::from_bytes(&output)
+    } else {
+        if payload.len() > MAX_CHECKPOINT_PLAINTEXT_SIZE {
+            return Err(EraError::InvalidFormat(format!(
+                "Checkpoint plaintext size {} exceeds maximum {}",
+                payload.len(),
+                MAX_CHECKPOINT_PLAINTEXT_SIZE
+            )));
+        }
+        Checkpoint::from_bytes(payload)
+    }
+}
+
+fn parse_decrypted_checkpoint(decrypted_data: &[u8]) -> Option<Result<DecryptedCheckpoint>> {
+    if !decrypted_data.starts_with(CHECKPOINT_ENVELOPE_MAGIC) {
+        return Some(Checkpoint::from_bytes(decrypted_data).map(DecryptedCheckpoint::Complete));
+    }
+    if decrypted_data.len() < CHECKPOINT_ENVELOPE_HEADER_LEN {
+        return Some(Err(EraError::InvalidFormat(
+            "Truncated checkpoint envelope header".into(),
+        )));
+    }
+    let flags = decrypted_data[5];
+    if flags & !CHECKPOINT_FLAG_ZSTD != 0 {
+        return Some(Err(EraError::InvalidFormat(format!(
+            "Unsupported checkpoint envelope flags: 0x{flags:02x}"
+        ))));
+    }
+    let chunk_count = u32::from_le_bytes(decrypted_data[6..10].try_into().ok()?) as usize;
+    let total_len_u64 = u64::from_le_bytes(decrypted_data[10..18].try_into().ok()?);
+    let Ok(total_len) = usize::try_from(total_len_u64) else {
+        return Some(Err(EraError::InvalidFormat(
+            "Checkpoint payload length overflows usize".into(),
+        )));
+    };
+    if chunk_count == 0
+        || chunk_count > MAX_CHECKPOINT_CHUNKS
+        || total_len > MAX_CHECKPOINT_PLAINTEXT_SIZE
+    {
+        return Some(Err(EraError::InvalidFormat(format!(
+            "Invalid checkpoint envelope bounds: chunks={chunk_count}, total_len={total_len}"
+        ))));
+    }
+
+    let body = &decrypted_data[CHECKPOINT_ENVELOPE_HEADER_LEN..];
+    if chunk_count == 1 {
+        if body.len() != total_len {
+            return Some(Err(EraError::InvalidFormat(format!(
+                "Single-chunk checkpoint length mismatch: {} != {}",
+                body.len(),
+                total_len
+            ))));
+        }
+        return Some(decode_checkpoint_payload(flags, body).map(DecryptedCheckpoint::Complete));
+    }
+
+    let expected_table_len = chunk_count * 20;
+    if body.len() != expected_table_len {
+        return Some(Err(EraError::InvalidFormat(format!(
+            "Multi-chunk checkpoint manifest length mismatch: {} != {}",
+            body.len(),
+            expected_table_len
+        ))));
+    }
+    let mut chunks = Vec::with_capacity(chunk_count);
+    for entry in body.as_chunks::<20>().0 {
+        let offset = u64::from_le_bytes(entry[0..8].try_into().ok()?);
+        let size = u32::from_le_bytes(entry[8..12].try_into().ok()?);
+        let cont_bid = u64::from_le_bytes(entry[12..20].try_into().ok()?);
+        chunks.push((offset, size, cont_bid));
+    }
+    Some(Ok(DecryptedCheckpoint::ChunkedManifest {
+        flags,
+        total_len,
+        chunks,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn resolve_decrypted_checkpoint<R: era_storage::StorageReader>(
+    volume_reader: &era_volume::VolumeReader<R>,
+    session: &KeySession,
+    volume_key: &VolumeKey,
+    nonce_context: &[u8; 16],
+    archive_id: &[u8; 16],
+    epoch_id: u32,
+    decrypted: DecryptedCheckpoint,
+) -> Result<Checkpoint> {
+    match decrypted {
+        DecryptedCheckpoint::Complete(cp) => Ok(cp),
+        DecryptedCheckpoint::ChunkedManifest {
+            flags,
+            total_len,
+            chunks,
+        } => {
+            let (data_start, data_end) = volume_reader.data_region();
+            let volume_sequence = volume_reader.header().volume_sequence() as u32;
+            let mut assembled = Vec::with_capacity(total_len);
+            for (offset, size, cont_bid) in chunks {
+                if offset < data_start || offset >= data_end {
+                    return Err(EraError::InvalidFormat(format!(
+                        "Checkpoint continuation offset {offset} out of data region {data_start}..{data_end}"
+                    )));
+                }
+                let loc = BlockLocation::single(era_common::VolumeId::new(), 0, offset, size);
+                let (btype, enc_block) = volume_reader.read_typed_block(&loc).await?;
+                if btype != BlockType::Checkpoint {
+                    return Err(EraError::InvalidFormat(format!(
+                        "Expected Checkpoint continuation block, found {:?}",
+                        btype
+                    )));
+                }
+                let block_id = era_common::BlockId::new(cont_bid);
+                let cont_key =
+                    session.derive_block_key(volume_key, block_id.sequence(), nonce_context)?;
+                let derived = cont_key.to_derived_key()?;
+                let plain = era_crypto::decrypt_with_context_for_type(
+                    &derived,
+                    nonce_context,
+                    archive_id,
+                    epoch_id,
+                    volume_sequence,
+                    BlockType::Checkpoint,
+                    block_id,
+                    &enc_block.data,
+                )?;
+                let new_len = assembled.len().checked_add(plain.len()).ok_or_else(|| {
+                    EraError::InvalidFormat("Checkpoint continuation length overflow".into())
+                })?;
+                if new_len > total_len {
+                    return Err(EraError::InvalidFormat(format!(
+                        "Checkpoint continuation data exceeds declared total length {total_len}"
+                    )));
+                }
+                assembled.extend_from_slice(&plain);
+            }
+            if assembled.len() != total_len {
+                return Err(EraError::InvalidFormat(format!(
+                    "Reassembled checkpoint size {} != declared {}",
+                    assembled.len(),
+                    total_len
+                )));
+            }
+            decode_checkpoint_payload(flags, &assembled)
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn try_decrypt_checkpoint_block<R: era_storage::StorageReader>(
     volume_reader: &era_volume::VolumeReader<R>,
@@ -905,7 +1350,7 @@ fn try_decrypt_checkpoint_block<R: era_storage::StorageReader>(
     epoch_id: u32,
     seq_id: u64,
     ciphertext: &[u8],
-) -> Result<Option<Checkpoint>> {
+) -> Result<Option<DecryptedCheckpoint>> {
     use era_common::BlockId;
 
     let block_id = BlockId::new(seq_id);
@@ -922,8 +1367,8 @@ fn try_decrypt_checkpoint_block<R: era_storage::StorageReader>(
         block_id,
         ciphertext,
     ) {
-        if let Ok(checkpoint) = Checkpoint::from_bytes(&decrypted_data) {
-            return Ok(Some(checkpoint));
+        if let Some(Ok(parsed)) = parse_decrypted_checkpoint(&decrypted_data) {
+            return Ok(Some(parsed));
         }
     }
 
@@ -1243,6 +1688,125 @@ mod tests {
         assert_eq!(
             huge[huge.len() - 1],
             u64::MAX - (super::MAX_LEGACY_CHECKPOINT_CANDIDATES as u64 - 1)
+        );
+    }
+
+    #[tokio::test]
+    async fn multi_chunk_checkpoint_roundtrips_and_rejects_corrupted_continuation() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let backend = era_storage::LocalStorageBackend::new(temp_dir.path());
+        let file_name = Path::new("multi_chunk_ckpt.era");
+
+        let archive_id_obj = era_common::ArchiveId::new();
+        let archive_id = *archive_id_obj.0.as_bytes();
+        let nonce_context = [0x11u8; 16];
+        let epoch_id = 0u32;
+        let session = KeySession::from_master_key(&[0x22u8; 32]).unwrap();
+        let (volume_key, wrapped_vk) = session.generate_and_wrap_volume_key().unwrap();
+
+        let header = era_volume::SuperHeader::new(
+            archive_id_obj,
+            vec![era_volume::RecipientSlot::new(
+                era_volume::RecipientType::Argon2idPassword,
+                Some([0x12; 8]),
+                vec![0xAB; 16],
+                vec![0xCD; 48],
+            )],
+            era_common::ArchiveConfig::default(),
+            nonce_context,
+            era_volume::EncryptedVolumeKey::new(
+                era_volume::KeyWrapAlgorithm::XChaCha20Poly1305,
+                wrapped_vk.nonce,
+                wrapped_vk.ciphertext,
+            ),
+            era_volume::AccessPolicy::AnyOfN,
+        )
+        .unwrap();
+
+        let mut chunks_map = HashMap::new();
+        let vol_id = era_common::VolumeId::new();
+        for i in 0..200u64 {
+            let mut h = [0u8; 32];
+            h[0..8].copy_from_slice(&i.to_le_bytes());
+            h[8..16].copy_from_slice(&(i.wrapping_mul(0x9E37_79B9)).to_le_bytes());
+            chunks_map.insert(
+                ChunkHash::from_bytes(h),
+                BlockLocation::single(vol_id, 0, 4224 + i * 128, 128),
+            );
+        }
+        let cp = Checkpoint::new(0, 8192, 65536, 4, 200, chunks_map);
+        assert!(super::checkpoint_disk_size_with_cap(&cp, 512).unwrap() > 512);
+
+        let mut writer = era_volume::VolumeWriter::create(&backend, file_name, header)
+            .await
+            .unwrap();
+        let ckpt_offset = super::write_checkpoint_with_chunk_cap(
+            &mut writer,
+            &session,
+            &volume_key,
+            nonce_context,
+            archive_id,
+            epoch_id,
+            5,
+            &cp,
+            512,
+        )
+        .await
+        .unwrap();
+        writer.finalize().await.unwrap();
+
+        let reader = era_volume::VolumeReader::open(&backend, file_name)
+            .await
+            .unwrap();
+        let restored = read_checkpoint(
+            &reader,
+            &session,
+            &volume_key,
+            nonce_context,
+            archive_id,
+            epoch_id,
+            ckpt_offset,
+            Some(5),
+        )
+        .await
+        .unwrap();
+        assert_eq!(restored.chunks_written, 200);
+        assert_eq!(restored.written_chunks.len(), 200);
+
+        // Corrupt the first continuation chunk payload right after DATA_REGION_START
+        // and verify read_checkpoint fails rather than silently succeeding or truncating.
+        let vol_path = temp_dir.path().join(file_name);
+        let mut raw_vol = std::fs::read(&vol_path).unwrap();
+        let tamper_offset =
+            era_volume::DATA_REGION_START as usize + era_common::BlockHeader::SIZE + 4;
+        assert!(tamper_offset < ckpt_offset as usize);
+        raw_vol[tamper_offset] ^= 0xFF;
+        std::fs::write(&vol_path, &raw_vol).unwrap();
+
+        let tampered_reader = era_volume::VolumeReader::open(&backend, file_name)
+            .await
+            .unwrap();
+        let err = read_checkpoint(
+            &tampered_reader,
+            &session,
+            &volume_key,
+            nonce_context,
+            archive_id,
+            epoch_id,
+            ckpt_offset,
+            Some(5),
+        )
+        .await
+        .expect_err("corrupted checkpoint continuation chunk must fail authentication");
+        assert!(
+            matches!(
+                err,
+                EraError::Decryption(_)
+                    | EraError::CorruptedHeader(_)
+                    | EraError::IntegrityError(_)
+                    | EraError::InvalidKey(_)
+            ),
+            "{err:?}"
         );
     }
 }

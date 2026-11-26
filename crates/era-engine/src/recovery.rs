@@ -97,34 +97,32 @@ async fn volume_has_checkpoint(archive_path: &Path) -> Result<bool> {
 
 /// Recovery manager for handling interrupted archive creation
 ///
-/// Note: This struct uses a reference-based design to avoid cloning
-/// large chunk location maps. Use `written_chunks()` for direct access.
+/// Unauthenticated inspection (`new()`) discovers whether a checkpoint exists on
+/// disk without forging a dummy manager (`can_recover()` stays `false`). Use
+/// `open()` / `open_with_providers()` / `open_with_session()` (or `load_checkpoint()`)
+/// to authenticate and decrypt the durable checkpoint state.
 pub struct RecoveryManager {
-    /// Archive path
+    /// Archive path (volume 0)
     archive_path: PathBuf,
 
-    /// Checkpoint manager (if recovery is possible)
+    /// Path of the discovered checkpoint-bearing volume (may be unauthenticated)
+    checkpoint_volume: Option<PathBuf>,
+
+    /// Authenticated checkpoint manager (populated only after decrypting a durable checkpoint)
     checkpoint_manager: Option<CheckpointManager>,
 }
 
 impl RecoveryManager {
     /// Analyze the recovery situation for an archive
-    ///
-    /// **V2.2 Change:** Now checks the volume footer for checkpoint presence
-    /// instead of looking for sidecar files. Populates `bytes_written` from
-    /// the footer's `data_end_offset` when a checkpoint exists.
     pub async fn analyze(archive_path: &Path) -> Result<RecoveryStatus> {
         let archive_exists = tokio::fs::try_exists(archive_path).await?;
-
-        // V2.2: Check volume footer for checkpoint, not sidecar files
-        let checkpoint_exists = if archive_exists {
-            volume_has_checkpoint(archive_path).await?
+        let checkpoint_hit = if archive_exists {
+            CheckpointManager::find_checkpoint_volume(archive_path).await?
         } else {
-            false
+            None
         };
 
-        // If no checkpoint, no recovery is possible
-        if !checkpoint_exists {
+        let Some((ckpt_vol_path, ckpt_footer)) = checkpoint_hit else {
             return Ok(RecoveryStatus {
                 checkpoint_exists: false,
                 archive_exists,
@@ -134,72 +132,153 @@ impl RecoveryManager {
                 chunks_written: 0,
                 bytes_written: 0,
             });
-        }
-
-        // Load footer to populate bytes_written from data_end_offset
-        let bytes_written = match Self::read_footer_data_end(archive_path).await {
-            Ok(val) => val,
-            Err(e) => {
-                warn!(
-                    "Failed to read footer data_end offset: {}. Defaulting to 0.",
-                    e
-                );
-                0
-            }
         };
 
+        let vol0_finalized = CheckpointManager::read_volume_footer(archive_path.to_path_buf())
+            .await?
+            .is_some_and(|f| f.has_manifest() || f.has_catalog_location());
+        let is_finalized =
+            ckpt_footer.has_manifest() || ckpt_footer.has_catalog_location() || vol0_finalized;
+        let bytes_written = ckpt_footer.data_end_offset();
+
         debug!(
-            "Checkpoint detected in volume footer for {:?}, data_end_offset={}",
-            archive_path, bytes_written
+            "Checkpoint detected in volume {:?}, data_end_offset={}, finalized={}",
+            ckpt_vol_path, bytes_written, is_finalized
         );
 
         Ok(RecoveryStatus {
             checkpoint_exists: true,
             archive_exists,
-            recovery_needed: true,
-            completed_files: Vec::new(), // Will be populated when checkpoint is loaded
-            in_progress_file: None,      // Will be populated when checkpoint is loaded
-            chunks_written: 0,           // Will be populated when checkpoint is loaded
+            recovery_needed: !is_finalized,
+            completed_files: Vec::new(),
+            in_progress_file: None,
+            chunks_written: 0,
             bytes_written,
         })
     }
 
-    /// Read the footer's data_end_offset from the archive file.
-    async fn read_footer_data_end(archive_path: &Path) -> Result<u64> {
-        let parent_dir = archive_path.parent().unwrap_or(Path::new("."));
-        let backend = LocalStorageBackend::new(parent_dir);
-        let volume_name = archive_path.file_name().unwrap_or_default();
-
-        let reader = VolumeReader::open(&backend, Path::new(volume_name)).await?;
-        if let Some(footer) = reader.footer() {
-            Ok(footer.data_end_offset())
-        } else {
-            Ok(0)
+    /// Analyze recovery state and decrypt the durable checkpoint if valid credentials are provided.
+    pub async fn analyze_with_providers(
+        archive_path: &Path,
+        providers: Vec<Box<dyn crate::auth::AuthProvider>>,
+    ) -> Result<RecoveryStatus> {
+        let mut status = Self::analyze(archive_path).await?;
+        if !status.checkpoint_exists {
+            return Ok(status);
         }
+        let manager = Self::open_with_providers(archive_path, providers).await?;
+        status.completed_files = manager.completed_files();
+        status.in_progress_file = manager.in_progress_file().map(|f| PathBuf::from(&f.path));
+        if let Some(cp) = manager.checkpoint_manager.as_ref().map(|m| m.checkpoint()) {
+            status.chunks_written = usize::try_from(cp.chunks_written).unwrap_or(usize::MAX);
+        }
+        Ok(status)
     }
 
-    /// Create a recovery manager for an archive
+    /// Create an unauthenticated recovery handle for discovery and `--force` truncation.
     ///
-    /// **V2.2 Change:** Now checks volume footer instead of sidecar files.
+    /// Does NOT decrypt the checkpoint (`can_recover()` remains `false` until
+    /// `load_checkpoint()` / `open*()` succeeds).
     pub async fn new(archive_path: &Path) -> Result<Self> {
-        let checkpoint_manager = if tokio::fs::try_exists(archive_path).await?
-            && volume_has_checkpoint(archive_path).await?
-        {
-            // Note: In V2.2, the actual checkpoint data is in the volume
-            // CheckpointManager is kept for API compatibility but doesn't
-            // manage sidecar files anymore
-            Some(CheckpointManager::new(archive_path))
+        let has_ckpt = tokio::fs::try_exists(archive_path).await?
+            && volume_has_checkpoint(archive_path).await?;
+        let checkpoint_volume = if has_ckpt {
+            CheckpointManager::find_checkpoint_volume(archive_path)
+                .await?
+                .map(|(path, _)| path)
         } else {
             None
         };
 
         Ok(Self {
             archive_path: archive_path.to_path_buf(),
-            checkpoint_manager,
+            checkpoint_volume,
+            checkpoint_manager: None,
         })
     }
 
-    /// Check if recovery is available
+    /// Open and authenticate a recovery session using a password.
+    pub async fn open(archive_path: &Path, password: &str) -> Result<Self> {
+        let providers: Vec<Box<dyn crate::auth::AuthProvider>> = vec![Box::new(
+            crate::auth::PasswordProvider::new(password.to_string()),
+        )];
+        Self::open_with_providers(archive_path, providers).await
+    }
+
+    /// Open and authenticate a recovery session using explicit credential providers.
+    pub async fn open_with_providers(
+        archive_path: &Path,
+        providers: Vec<Box<dyn crate::auth::AuthProvider>>,
+    ) -> Result<Self> {
+        let parent_dir = archive_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let volume_name = archive_path
+            .file_name()
+            .ok_or_else(|| EraError::InvalidFormat("Invalid archive file name".into()))?;
+        let backend = LocalStorageBackend::new(parent_dir);
+        let reader = VolumeReader::open(&backend, Path::new(volume_name)).await?;
+        let header = reader.header().clone();
+        let (session, volume_key) = crate::auth::unlock_header_session(&header, &providers)?;
+        Self::open_with_session(
+            archive_path,
+            &session,
+            &volume_key,
+            *header.salt(),
+            *header.archive_id().0.as_bytes(),
+            header.epoch_id(),
+        )
+        .await
+    }
+
+    /// Open a recovery session with pre-unlocked cryptographic keys.
+    pub async fn open_with_session(
+        archive_path: &Path,
+        session: &era_crypto::KeySession,
+        volume_key: &era_crypto::VolumeKey,
+        salt: [u8; 16],
+        archive_id: [u8; 16],
+        epoch_id: u32,
+    ) -> Result<Self> {
+        let mut manager = Self::new(archive_path).await?;
+        manager
+            .load_checkpoint(session, volume_key, salt, archive_id, epoch_id)
+            .await?;
+        Ok(manager)
+    }
+
+    /// Decrypt and load the durable checkpoint into this `RecoveryManager`.
+    pub async fn load_checkpoint(
+        &mut self,
+        session: &era_crypto::KeySession,
+        volume_key: &era_crypto::VolumeKey,
+        salt: [u8; 16],
+        archive_id: [u8; 16],
+        epoch_id: u32,
+    ) -> Result<bool> {
+        if self.checkpoint_volume.is_none() {
+            return Ok(false);
+        }
+        let mgr = CheckpointManager::load_from_durable_checkpoint(
+            &self.archive_path,
+            session,
+            volume_key,
+            salt,
+            archive_id,
+            epoch_id,
+        )
+        .await?;
+        self.checkpoint_manager = Some(mgr);
+        Ok(true)
+    }
+
+    /// Check if an unauthenticated durable checkpoint footer pointer exists on disk.
+    pub fn has_checkpoint(&self) -> bool {
+        self.checkpoint_volume.is_some()
+    }
+
+    /// Check if authenticated recovery state is loaded and ready.
     pub fn can_recover(&self) -> bool {
         self.checkpoint_manager.is_some()
     }
@@ -267,6 +346,12 @@ impl RecoveryManager {
                 self.archive_path.display()
             );
             manager.delete()?;
+        } else if self.checkpoint_volume.is_some() {
+            info!(
+                "Cleaning up checkpoint pointers for {:?}",
+                self.archive_path.display()
+            );
+            CheckpointManager::load_or_create(&self.archive_path)?.delete()?;
         }
         Ok(())
     }

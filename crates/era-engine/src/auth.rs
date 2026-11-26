@@ -3,9 +3,10 @@ use era_crypto::certificate::{EraKeyPair, KeyEncapsulation};
 use era_crypto::hybrid_certificate::HybridKeyPair;
 use era_crypto::{AeadContext, XChaCha20Poly1305Context, NONCE_SIZE};
 use era_crypto::{KdfParams, Salt};
-use era_volume::{RecipientSlot, RecipientType};
+use era_volume::{AccessPolicy, RecipientSlot, RecipientType, SuperHeader};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use subtle::ConstantTimeEq;
+use zeroize::Zeroize;
 use zeroize::Zeroizing;
 
 /// AAD domain separator for password-based Master Key encryption.
@@ -184,6 +185,71 @@ impl AuthProvider for HybridCertificateProvider {
             Err(other) => Err(other),
         }
     }
+}
+
+/// Unlock an archive `SuperHeader` using the supplied credential providers,
+/// returning an initialized `(KeySession, VolumeKey)` and zeroizing temporary key buffers.
+pub(crate) fn unlock_header_session(
+    header: &SuperHeader,
+    providers: &[Box<dyn AuthProvider>],
+) -> Result<(era_crypto::KeySession, era_crypto::VolumeKey)> {
+    let mut mk_array: Zeroizing<[u8; 32]> = match header.access_policy() {
+        AccessPolicy::AnyOfN => {
+            let mut master_key = None;
+            'outer: for slot in header.recipients() {
+                for provider in providers {
+                    if let Ok(Some(mk)) = provider.try_unlock(slot) {
+                        master_key = Some(Zeroizing::new(mk));
+                        break 'outer;
+                    }
+                }
+            }
+            let master_key_bytes = master_key
+                .ok_or_else(|| EraError::InvalidKey("No valid credentials found".into()))?;
+            let mk: [u8; 32] = master_key_bytes
+                .as_slice()
+                .try_into()
+                .map_err(|_| EraError::InvalidKey("Invalid master key length".into()))?;
+            Zeroizing::new(mk)
+        }
+        AccessPolicy::Threshold(t) => {
+            if t < 2 {
+                return Err(EraError::InvalidConfig("Threshold must be >= 2".into()));
+            }
+            let t_u8 = u8::try_from(t)
+                .map_err(|_| EraError::InvalidConfig(format!("Threshold {t} exceeds u8::MAX")))?;
+            let mut shares: Vec<Vec<u8>> = Vec::new();
+            for slot in header.recipients() {
+                for provider in providers {
+                    if let Ok(Some(share)) = provider.try_unlock(slot) {
+                        shares.push(share);
+                        break;
+                    }
+                }
+            }
+            let reconstruct_res = if (shares.len() as u32) < t {
+                Err(EraError::ThresholdNotMet {
+                    required: t,
+                    provided: shares.len() as u32,
+                })
+            } else {
+                era_crypto::reconstruct_master_key(&shares, t_u8)
+            };
+            shares.iter_mut().for_each(|s| s.zeroize());
+            Zeroizing::new(reconstruct_res?)
+        }
+        _ => {
+            return Err(EraError::InvalidConfig("Unsupported access policy".into()));
+        }
+    };
+
+    let session = era_crypto::KeySession::from_master_key(&mk_array)?;
+    mk_array.zeroize();
+    let volume_key = session.unwrap_volume_key(
+        header.encrypted_volume_key().nonce(),
+        header.encrypted_volume_key().ciphertext(),
+    )?;
+    Ok((session, volume_key))
 }
 
 #[cfg(test)]
