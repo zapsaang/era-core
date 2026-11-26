@@ -52,6 +52,9 @@ fn deserialize_entry_with_buf(bytes: &[u8], buf: &mut AlignedVec) -> Result<Inde
 /// Convenience wrapper over [`deserialize_entry_with_buf`] for single-call
 /// sites (e.g. `get()`). For hot loops, prefer the buffered variant directly.
 fn deserialize_entry_aligned(bytes: &[u8]) -> Result<IndexEntry> {
+    if bytes.len() > std::mem::size_of::<IndexEntry>() * 4 {
+        return Err(EraError::Deserialization("oversized".to_string()));
+    }
     let mut buf = AlignedVec::with_capacity(bytes.len());
     deserialize_entry_with_buf(bytes, &mut buf)
 }
@@ -77,6 +80,13 @@ pub struct IndexStore {
 impl IndexStore {
     /// Create a new staging IndexStore at the given path.
     pub fn create(path: &Path, bloom_capacity: usize) -> Result<Self> {
+        if bloom_capacity > MAX_BLOOM_ITEMS {
+            return Err(EraError::InvalidConfig(format!(
+                "IndexStore::create: bloom_capacity {} exceeds maximum {}",
+                bloom_capacity, MAX_BLOOM_ITEMS
+            )));
+        }
+
         let db = Database::create(path)
             .map_err(|e| EraError::IndexError(format!("Redb create failed: {}", e)))?;
 
@@ -229,6 +239,13 @@ impl IndexStore {
                 .map_err(|e| EraError::IndexError(e.to_string()))?
                 .is_none();
             if is_new {
+                if self.entry_count >= crate::MAX_INDEX_ENTRIES {
+                    return Err(EraError::IndexError(format!(
+                        "IndexStore::insert: entry count {} reached format maximum {}",
+                        self.entry_count,
+                        crate::MAX_INDEX_ENTRIES
+                    )));
+                }
                 let value_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(entry)
                     .map_err(|e| EraError::Serialization(e.to_string()))?;
                 table
@@ -328,6 +345,12 @@ impl IndexStore {
                     .map_err(|e| EraError::IndexError(e.to_string()))?
                     .is_none();
                 if is_new {
+                    if self.entry_count.saturating_add(new_count) >= crate::MAX_INDEX_ENTRIES {
+                        return Err(EraError::IndexError(format!(
+                            "IndexStore::insert_batch: entry count would exceed format maximum {}",
+                            crate::MAX_INDEX_ENTRIES
+                        )));
+                    }
                     let value_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(*entry)
                         .map_err(|e| EraError::Serialization(e.to_string()))?;
                     table
@@ -391,33 +414,34 @@ impl IndexStore {
         self.bloom.check(hash)
     }
 
-    /// Eagerly set a hash in the bloom filter (for buffered insert paths).
-    #[inline]
-    /// V19-F11: Renamed from `bloom_set` to make the unchecked nature explicit.
-    /// This method sets a bit in the bloom filter without verifying that the
-    /// corresponding entry has been committed to the Redb store.
-    pub(crate) fn bloom_set_unchecked(&mut self, hash: &ChunkHash) {
-        self.bloom.set(hash);
-    }
-
     /// Get reference to bloom filter.
     #[must_use]
     pub fn bloom(&self) -> &Bloom<ChunkHash> {
         &self.bloom
     }
 
+    /// Compute the serialized bitmap byte count for an embedded MetaIndex bloom filter.
+    pub(crate) fn embedded_bloom_bitmap_bytes(entry_count: usize) -> usize {
+        let items = entry_count.max(1024);
+        Bloom::<ChunkHash>::compute_bitmap_size(items, BLOOM_FP_RATE)
+            .min(crate::MAX_META_BLOOM_BITMAP_BYTES)
+    }
+
     /// Build the Bloom filter used by both size estimation and finalization.
     ///
-    /// Small indexes do not need the staging filter's full pre-allocation. Rebuild
-    /// from the committed Redb keys so the serialized filter remains right-sized
-    /// without introducing false negatives.
+    /// Small indexes do not need the staging filter's full pre-allocation, and
+    /// oversized indexes cap bitmap bytes to fit inside the single-block MetaIndex budget.
     pub(crate) fn build_right_sized_bloom(&self) -> Result<Bloom<ChunkHash>> {
-        if self.entry_count >= self.bloom_sized_for {
+        let items = self.entry_count.max(1024);
+        let bitmap_bytes = Self::embedded_bloom_bitmap_bytes(self.entry_count);
+        if self.entry_count >= self.bloom_sized_for
+            && self.bloom.as_slice().len() <= crate::MAX_META_BLOOM_BITMAP_BYTES
+        {
             return Ok(self.bloom.clone());
         }
 
-        let mut bloom = Bloom::new_for_fp_rate(self.entry_count.max(1024), BLOOM_FP_RATE)
-            .map_err(|e| EraError::IndexError(e.to_string()))?;
+        let mut bloom =
+            Bloom::new(bitmap_bytes, items).map_err(|e| EraError::IndexError(e.to_string()))?;
         let read_txn = self
             .db
             .begin_read()
@@ -446,13 +470,17 @@ impl IndexStore {
     /// V13-F6: This performs a full table scan and is O(n) in the number of stored entries.
     /// Called from both `insert()` and `insert_batch()` to maintain bloom FPR guarantees.
     fn rebuild_bloom_if_needed(&mut self) -> Result<()> {
+        if self.bloom_sized_for >= MAX_BLOOM_ITEMS || self.entry_count > crate::MAX_INDEX_ENTRIES {
+            return Ok(());
+        }
+        // Safe without overflow because both operands are bounded <= MAX_BLOOM_ITEMS (100M).
         if self.entry_count <= self.bloom_sized_for * 2 {
             return Ok(());
         }
         // V21-F5 fix: Log when bloom rebuild triggers for observability.
         // This can be a silent performance cliff for callers.
         let old_capacity = self.bloom_sized_for;
-        let new_capacity = (self.entry_count * 2).min(MAX_BLOOM_ITEMS);
+        let new_capacity = (self.entry_count * 2).clamp(1024, MAX_BLOOM_ITEMS);
         tracing::info!(
             "rebuild_bloom_if_needed: rebuilding bloom filter (old_capacity={}, new_capacity={}, entry_count={})",
             old_capacity,
@@ -482,6 +510,41 @@ impl IndexStore {
         self.bloom_sized_for = new_capacity;
         Ok(())
     }
+
+    fn checked_table_len(
+        table: &redb::ReadOnlyTable<&[u8; 32], &[u8]>,
+        max_entries: usize,
+        context: &str,
+    ) -> Result<()> {
+        let len = usize::try_from(
+            table
+                .len()
+                .map_err(|e: redb::StorageError| EraError::IndexError(e.to_string()))?,
+        )
+        .map_err(|_| EraError::IndexError(format!("{context}: count overflows usize")))?;
+        if len > max_entries {
+            return Err(EraError::IndexError(format!(
+                "{context}: entry count {len} exceeds maximum {max_entries}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn check_materialized_cap(&self) -> Result<()> {
+        let read_txn = self
+            .db
+            .begin_read()
+            .map_err(|e| EraError::IndexError(e.to_string()))?;
+        let table = read_txn
+            .open_table(TABLE_CHUNKS)
+            .map_err(|e| EraError::IndexError(e.to_string()))?;
+        Self::checked_table_len(
+            &table,
+            MAX_SORTED_ENTRIES,
+            "materialized index read (V7-F6)",
+        )
+    }
+
     /// Drain all entries in sorted hash order for finalization.
     ///
     /// Redb's B-tree stores keys in sorted order, so iteration
@@ -490,6 +553,7 @@ impl IndexStore {
     pub fn read_sorted(&self) -> Result<Vec<IndexEntry>> {
         // V20-F4 fix: Delegate to for_each_sorted_page() to avoid duplicating
         // the iteration logic. Collects entries via extend_from_slice(page.entries()).
+        self.check_materialized_cap()?;
         let mut entries = Vec::new();
         self.for_each_sorted_page(|page, _block_id| {
             entries.extend_from_slice(page.entries());
@@ -506,8 +570,9 @@ impl IndexStore {
     /// For production callers that process pages one at a time, prefer
     /// [`for_each_sorted_page`] which uses O(ENTRIES_PER_PAGE) memory per invocation.
     pub fn read_sorted_pages(&self) -> Result<Vec<(crate::IndexPage, era_common::BlockId)>> {
-        let entries_per_page = crate::ENTRIES_PER_PAGE;
-        let estimated_pages = (self.entry_count + entries_per_page - 1) / entries_per_page.max(1);
+        self.check_materialized_cap()?;
+        let entries_per_page = crate::ENTRIES_PER_PAGE.max(1);
+        let estimated_pages = self.entry_count.div_ceil(entries_per_page);
         let mut pages = Vec::with_capacity(estimated_pages);
         self.for_each_sorted_page(|page, block_id| {
             pages.push((page, block_id));
@@ -540,21 +605,11 @@ impl IndexStore {
 
         let entries_per_page = crate::ENTRIES_PER_PAGE;
         // V13-F11 fix: use Redb table.len() as ground truth for the guard check
-        let table_len = table
-            .len()
-            .map_err(|e: redb::StorageError| EraError::IndexError(e.to_string()))?
-            as usize;
-        if table_len > MAX_SORTED_ENTRIES {
-            return Err(EraError::IndexError(format!(
-                "for_each_sorted_page: entry count {} exceeds maximum {} (V7-F6)",
-                table_len, MAX_SORTED_ENTRIES
-            )));
-        }
+        Self::checked_table_len(&table, crate::MAX_INDEX_ENTRIES, "for_each_sorted_page")?;
 
         let mut chunk = Vec::with_capacity(entries_per_page);
         let mut block_id_counter = 0u64;
-        // V21-F12 fix: Initialize align_buf with a capacity based on actual IndexEntry
-        // memory size to reduce reallocations. 256 bytes was often too small.
+        // V21-F12 fix: Initialize align_buf with IndexEntry::memory_size() * 2.
         let mut align_buf = AlignedVec::with_capacity(IndexEntry::memory_size() * 2);
         for result in table
             .iter()
@@ -572,8 +627,6 @@ impl IndexStore {
                 callback(page, BlockId::new(block_id_counter))?;
                 block_id_counter += 1;
                 // V23-F8 fix: Progress logging moved AFTER page callback emission.
-                // Previously, this check was inside the inner entry loop and fired on
-                // every entry after a page boundary, not once per 100 pages.
                 if block_id_counter > 0 && block_id_counter.is_multiple_of(100) {
                     tracing::debug!(
                         "for_each_sorted_page: processed {} pages so far",
@@ -590,6 +643,101 @@ impl IndexStore {
         }
 
         Ok(())
+    }
+
+    /// Read a bounded batch of sorted `IndexPage`s starting strictly after `start_after`.
+    ///
+    /// Returns `(pages, next_cursor)` where `next_cursor` is `Some(last_emitted_hash)` if
+    /// more entries remain in the table, or `None` when the scan reached EOF.
+    pub(crate) fn read_sorted_page_batch(
+        &self,
+        start_after: Option<ChunkHash>,
+        max_pages: usize,
+    ) -> Result<(Vec<crate::IndexPage>, Option<ChunkHash>)> {
+        if max_pages == 0 {
+            return Ok((Vec::new(), start_after));
+        }
+
+        let read_txn = self
+            .db
+            .begin_read()
+            .map_err(|e| EraError::IndexError(e.to_string()))?;
+        let table = read_txn
+            .open_table(TABLE_CHUNKS)
+            .map_err(|e| EraError::IndexError(e.to_string()))?;
+        let table_len = usize::try_from(
+            table
+                .len()
+                .map_err(|e: redb::StorageError| EraError::IndexError(e.to_string()))?,
+        )
+        .map_err(|_| {
+            EraError::IndexError("read_sorted_page_batch: count overflows usize".into())
+        })?;
+        if table_len > crate::MAX_INDEX_ENTRIES {
+            return Err(EraError::IndexError(format!(
+                "read_sorted_page_batch: entry count {} exceeds maximum {}",
+                table_len,
+                crate::MAX_INDEX_ENTRIES
+            )));
+        }
+
+        if let Some(ref prev_hash) = start_after {
+            let start_key: &[u8; 32] = prev_hash.as_bytes();
+            let range = table
+                .range::<&[u8; 32]>((
+                    std::ops::Bound::Excluded(start_key),
+                    std::ops::Bound::Unbounded,
+                ))
+                .map_err(|e| EraError::IndexError(e.to_string()))?;
+            Self::collect_page_batch(range, max_pages)
+        } else {
+            let iter = table
+                .iter()
+                .map_err(|e| EraError::IndexError(e.to_string()))?;
+            Self::collect_page_batch(iter, max_pages)
+        }
+    }
+
+    fn collect_page_batch<'a, I, K, V>(
+        mut iter: I,
+        max_pages: usize,
+    ) -> Result<(Vec<crate::IndexPage>, Option<ChunkHash>)>
+    where
+        I: Iterator<Item = std::result::Result<(K, V), redb::StorageError>>,
+        V: std::borrow::Borrow<redb::AccessGuard<'a, &'static [u8]>>,
+    {
+        let entries_per_page = crate::ENTRIES_PER_PAGE;
+        let mut pages = Vec::with_capacity(max_pages.min(16));
+        let mut chunk = Vec::with_capacity(entries_per_page);
+        let mut align_buf = AlignedVec::with_capacity(IndexEntry::memory_size() * 2);
+
+        while let Some(result) = iter.next() {
+            let (_, value) = result.map_err(|e| EraError::IndexError(e.to_string()))?;
+            let entry = deserialize_entry_with_buf(value.borrow().value(), &mut align_buf)?;
+            let entry_hash = entry.hash;
+            chunk.push(entry);
+
+            if chunk.len() >= entries_per_page {
+                let page = crate::IndexPage::try_new_presorted(std::mem::take(&mut chunk))?;
+                chunk = Vec::with_capacity(entries_per_page);
+                pages.push(page);
+                if pages.len() >= max_pages {
+                    let has_more = iter
+                        .next()
+                        .transpose()
+                        .map_err(|e| EraError::IndexError(e.to_string()))?
+                        .is_some();
+                    return Ok((pages, has_more.then_some(entry_hash)));
+                }
+            }
+        }
+
+        if !chunk.is_empty() {
+            let page = crate::IndexPage::try_new_presorted(chunk)?;
+            pages.push(page);
+        }
+
+        Ok((pages, None))
     }
 
     /// Destroy the staging database file.
@@ -805,5 +953,51 @@ mod tests {
         // read_sorted should have exactly 1 entry (deduped by key)
         let sorted = store.read_sorted().unwrap();
         assert_eq!(sorted.len(), 1);
+    }
+
+    #[test]
+    fn test_store_create_rejects_excessive_bloom_capacity() {
+        let temp_dir = TempDir::new().unwrap();
+        let db_path = temp_dir.path().join("excessive_bloom.redb");
+        let res = IndexStore::create(&db_path, MAX_BLOOM_ITEMS + 1);
+        assert!(
+            res.is_err(),
+            "IndexStore::create must reject bloom_capacity above MAX_BLOOM_ITEMS"
+        );
+    }
+
+    #[test]
+    fn test_read_sorted_page_batch_matches_full_pages_and_caps_bloom_bytes() {
+        assert!(
+            IndexStore::embedded_bloom_bitmap_bytes(crate::MAX_INDEX_ENTRIES)
+                <= crate::MAX_META_BLOOM_BITMAP_BYTES
+        );
+
+        let total = crate::ENTRIES_PER_PAGE * 2 + 5;
+        let temp_dir = TempDir::new().unwrap();
+        let db_path = temp_dir.path().join("batch_pages.redb");
+        let mut store = IndexStore::create(&db_path, total).unwrap();
+        let entries: Vec<IndexEntry> = (0..total as u64).map(make_entry).collect();
+        store.insert_batch(&entries).unwrap();
+
+        let expected = store.read_sorted_pages().unwrap();
+        let mut collected = Vec::new();
+        let mut cursor = None;
+        loop {
+            let (batch, next) = store.read_sorted_page_batch(cursor, 2).unwrap();
+            assert!(batch.len() <= 2);
+            collected.extend(batch);
+            cursor = next;
+            if cursor.is_none() {
+                break;
+            }
+        }
+
+        assert_eq!(collected.len(), expected.len());
+        for (actual_page, (expected_page, _)) in collected.iter().zip(expected.iter()) {
+            assert_eq!(actual_page.min_hash(), expected_page.min_hash());
+            assert_eq!(actual_page.max_hash(), expected_page.max_hash());
+            assert_eq!(actual_page.entries(), expected_page.entries());
+        }
     }
 }

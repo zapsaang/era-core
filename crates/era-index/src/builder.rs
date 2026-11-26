@@ -5,6 +5,8 @@
 //! At finalization, entries are read in sorted order and written as encrypted
 //! IndexPage blocks to the volume.
 
+use std::collections::HashSet;
+
 use bloomfilter::Bloom;
 
 use era_common::{
@@ -50,6 +52,8 @@ pub struct IndexBuilder {
     store: IndexStore,
     /// In-memory buffer for batch writes
     buffer: Vec<IndexEntry>,
+    /// Unflushed buffered hashes tracked locally so store.bloom stays strictly post-commit.
+    pending_hashes: HashSet<ChunkHash>,
     /// V21-F8 fix: Configurable batch size for Redb flush threshold.
     /// Defaults to DEFAULT_BATCH_SIZE (1000). Callers can override via
     /// `with_batch_size()` for workloads that benefit from larger/smaller batches.
@@ -73,11 +77,12 @@ impl IndexBuilder {
             .suffix(".redb")
             .tempfile()
             .map_err(EraError::Io)?;
-        let (_, temp_path) = temp_file.keep().map_err(|e| EraError::Io(e.error))?;
-        let store = IndexStore::create(&temp_path, bloom_expected_items(mem_limit))?;
+        let store = IndexStore::create(temp_file.path(), bloom_expected_items(mem_limit))?;
+        let (_, _temp_path) = temp_file.keep().map_err(|e| EraError::Io(e.error))?;
         Ok(Self {
             store,
             buffer: Vec::with_capacity(DEFAULT_BATCH_SIZE),
+            pending_hashes: HashSet::with_capacity(DEFAULT_BATCH_SIZE),
             batch_size: DEFAULT_BATCH_SIZE,
             archive_id,
             epoch_id,
@@ -99,6 +104,7 @@ impl IndexBuilder {
         Ok(Self {
             store,
             buffer: Vec::with_capacity(DEFAULT_BATCH_SIZE),
+            pending_hashes: HashSet::with_capacity(DEFAULT_BATCH_SIZE),
             batch_size: DEFAULT_BATCH_SIZE,
             archive_id,
             epoch_id,
@@ -130,6 +136,7 @@ impl IndexBuilder {
         let size = batch_size.max(1);
         self.batch_size = size;
         self.buffer = Vec::with_capacity(size);
+        self.pending_hashes = HashSet::with_capacity(size);
         self
     }
 
@@ -138,15 +145,9 @@ impl IndexBuilder {
     /// Entries are buffered in memory and flushed to the Redb staging database
     /// in batches of 1000 for optimal write performance.
     pub fn insert(&mut self, entry: IndexEntry) -> Result<()> {
-        // NOTE (V6-F9 / V15-F4): bloom_set is called BEFORE flush_buffer, unlike
-        // store.insert() which sets bloom AFTER commit (V13-F4). This is intentional —
-        // the builder's bloom must reflect buffered entries for early dedup detection.
-        // Phantom entries on flush failure are harmless: they only cause redundant lookups.
-        // Push to buffer first, then update bloom — ensures bloom never
-        // contains entries that aren't at least in the buffer (V6-F9 fix)
         let hash = entry.hash;
         self.buffer.push(entry);
-        self.store.bloom_set_unchecked(&hash);
+        self.pending_hashes.insert(hash);
         if self.buffer.len() >= self.batch_size {
             self.flush_buffer()?;
         }
@@ -158,6 +159,7 @@ impl IndexBuilder {
         if !self.buffer.is_empty() {
             self.store.insert_batch(&self.buffer)?;
             self.buffer.clear();
+            self.pending_hashes.clear();
         }
         Ok(())
     }
@@ -181,10 +183,10 @@ impl IndexBuilder {
         self.store.entry_count()
     }
 
-    /// Check if a hash exists in the Bloom filter
+    /// Check if a hash exists in the Bloom filter or buffered pending batch
     #[must_use]
     pub fn bloom_contains(&self, hash: &ChunkHash) -> bool {
-        self.store.bloom_contains(hash)
+        self.pending_hashes.contains(hash) || self.store.bloom_contains(hash)
     }
 
     /// Get reference to the bloom filter
@@ -252,10 +254,24 @@ impl IndexBuilder {
         meta.set_bloom_filter(bloom_bytes)?;
         let meta_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&meta)
             .map_err(|e| EraError::Serialization(e.to_string()))?;
+        if meta_bytes.len() > crate::MAX_META_INDEX_SIZE {
+            return Err(EraError::IndexError(format!(
+                "MetaIndex size {} exceeds maximum {}",
+                meta_bytes.len(),
+                crate::MAX_META_INDEX_SIZE
+            )));
+        }
         let encrypted_meta_size = meta_bytes
             .len()
             .checked_add(era_crypto::TAG_SIZE)
             .ok_or_else(|| EraError::IndexError("MetaIndex size overflow".into()))?;
+        if encrypted_meta_size > era_volume::MAX_SHARD_SIZE {
+            return Err(EraError::IndexError(format!(
+                "Encrypted MetaIndex size {} exceeds MAX_SHARD_SIZE ({})",
+                encrypted_meta_size,
+                era_volume::MAX_SHARD_SIZE
+            )));
+        }
 
         total
             .checked_add(BlockHeader::SIZE as u64)
@@ -308,39 +324,23 @@ impl IndexBuilder {
     ) -> Result<(super::MetaIndex, era_common::BlockLocation)> {
         use era_common::BlockId;
 
-        // V19-F7: Note on spawn_blocking for finalize().
-        // The CPU-heavy work (rkyv serialization + AEAD encryption per page) runs
-        // synchronously inside `for_each_sorted_page`. Ideally this would use
-        // `spawn_blocking` to avoid stalling the async runtime. However:
-        //   1. The Redb `ReadTransaction` is !Send (tied to the thread that created it),
-        //      so it cannot be moved into a spawn_blocking closure.
-        //   2. The volume_writer requires &mut and is also !Send in some backends.
-        // Deferring to a future refactor that separates the Redb read phase (sync,
-        // collect pages into memory) from the encrypt+write phase (can be async).
-        // Risk is low: finalize() runs once per archive, not per-block.
-
-        // Flush any remaining buffered entries, then stream pages from Redb.
-        // Uses for_each_sorted_page to process one page at a time: each page is
-        // serialized + encrypted inside the callback, so raw IndexEntry memory
-        // is O(ENTRIES_PER_PAGE) rather than O(all_entries).
-        // The encrypted blocks (much smaller) are collected for async volume writes.
+        // V19-F7: Redb ReadTransaction and &mut VolumeWriter require synchronous read batching before async writes.
         self.flush_buffer()?;
 
-        // Build L1 MetaIndex
         let mut meta = super::MetaIndex::new();
-
-        // V14-F1 fix: Multi-byte domain separation for index blocks.
-        // Overwriting a single byte with XOR was weak domain separation.
-        // Now we use a 4-byte domain tag that clearly distinguishes index nonces.
+        // V14-F1 fix: 4-byte domain tag for index nonces.
         let mut index_nonce_context = nonce_context;
         index_nonce_context[0..4].copy_from_slice(b"IDX\x01");
 
-        // V22-F2 fix: Pre-allocate encrypted_blocks Vec based on estimated page count.
-        // Previously Vec::new() caused repeated reallocations as pages were pushed.
-        // The store's entry_count / ENTRIES_PER_PAGE gives a reasonable estimate.
-        let estimated_pages = (self.store.entry_count() / crate::ENTRIES_PER_PAGE).max(1);
+        const INDEX_FINALIZE_BATCH_PAGES: usize = 16;
+        // V22-F2 fix: Pre-allocate encrypted_blocks Vec using estimated_pages (capped per batch).
+        let estimated_pages = self
+            .store
+            .entry_count()
+            .div_ceil(crate::ENTRIES_PER_PAGE)
+            .max(1);
         let mut encrypted_blocks: Vec<(EncryptedMacroBlock, ChunkHash, ChunkHash, BlockId)> =
-            Vec::with_capacity(estimated_pages);
+            Vec::with_capacity(estimated_pages.min(INDEX_FINALIZE_BATCH_PAGES));
 
         let page_count = self.store.entry_count().div_ceil(crate::ENTRIES_PER_PAGE);
         let page_count_u64 = u64::try_from(page_count)
@@ -357,21 +357,32 @@ impl IndexBuilder {
 
         let mut block_id_counter = starting_block_id;
         let volume_index = volume_writer.volume_sequence() as u32;
-        {
-            let idx_nonce = index_nonce_context;
-            self.store.for_each_sorted_page(|page, _page_block_id| {
+        let mut cursor: Option<ChunkHash> = None;
+        loop {
+            let (pages, next_cursor) = self
+                .store
+                .read_sorted_page_batch(cursor, INDEX_FINALIZE_BATCH_PAGES)?;
+            if pages.is_empty() {
+                break;
+            }
+            encrypted_blocks.clear();
+
+            for page in pages {
                 // Serialize page to rkyv
                 let page_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&page)
                     .map_err(|e| EraError::Serialization(e.to_string()))?;
 
                 // Encrypt page with session keys
                 let block_id = BlockId::new(block_id_counter);
-                let block_key =
-                    session.derive_block_key(volume_key, block_id.sequence(), &idx_nonce)?;
+                let block_key = session.derive_block_key(
+                    volume_key,
+                    block_id.sequence(),
+                    &index_nonce_context,
+                )?;
                 let derived_key = block_key.to_derived_key()?;
                 let encrypted_data = era_crypto::encrypt_with_context_for_type(
                     &derived_key,
-                    &idx_nonce,
+                    &index_nonce_context,
                     &self.archive_id,
                     self.epoch_id,
                     volume_index,
@@ -397,8 +408,7 @@ impl IndexBuilder {
                         ))
                     })?,
                     // V14-F8: chunk_count here represents IndexPage entry count,
-                    // not the number of data chunks. This reuses EncryptedMacroBlock's
-                    // field with different semantics for index blocks vs data blocks.
+                    // not the number of data chunks.
                     chunk_count: u16::try_from(page.len()).map_err(|_| {
                         EraError::IndexError(format!(
                             "IndexPage entry count {} exceeds u16::MAX",
@@ -407,27 +417,34 @@ impl IndexBuilder {
                     })?,
                 };
 
-                let min_h = *page.min_hash();
-                let max_h = *page.max_hash();
-                encrypted_blocks.push((encrypted_block, min_h, max_h, block_id));
+                encrypted_blocks.push((
+                    encrypted_block,
+                    *page.min_hash(),
+                    *page.max_hash(),
+                    block_id,
+                ));
                 block_id_counter += 1;
-                Ok(())
-            })?;
-        }
+            }
 
-        // Write encrypted blocks to volume (async) and build MetaIndex
-        for (encrypted_block, min_hash, max_hash, block_id) in encrypted_blocks {
-            let location = volume_writer
-                .write_canonical_block(&encrypted_block, BlockType::IndexPage)
-                .await?;
+            // Write encrypted batch blocks to volume (async) and record in MetaIndex
+            for (encrypted_block, min_hash, max_hash, block_id) in encrypted_blocks.drain(..) {
+                let location = volume_writer
+                    .write_canonical_block(&encrypted_block, BlockType::IndexPage)
+                    .await?;
 
-            meta.add_page(
-                min_hash,
-                max_hash,
-                block_id,
-                location.physical_offset,
-                location.encrypted_size,
-            )?;
+                meta.add_page(
+                    min_hash,
+                    max_hash,
+                    block_id,
+                    location.physical_offset,
+                    location.encrypted_size,
+                )?;
+            }
+
+            cursor = next_cursor;
+            if cursor.is_none() {
+                break;
+            }
         }
 
         // Use the same right-sized Bloom filter as the disk-space estimate.
@@ -437,6 +454,13 @@ impl IndexBuilder {
         // Encrypt and write MetaIndex as IndexManifest block
         let meta_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&meta)
             .map_err(|e| EraError::Serialization(e.to_string()))?;
+        if meta_bytes.len() > crate::MAX_META_INDEX_SIZE {
+            return Err(EraError::IndexError(format!(
+                "MetaIndex size {} exceeds maximum {}",
+                meta_bytes.len(),
+                crate::MAX_META_INDEX_SIZE
+            )));
+        }
 
         let manifest_block_id = BlockId::new(block_id_counter);
         let manifest_key = session.derive_block_key(
@@ -455,6 +479,13 @@ impl IndexBuilder {
             manifest_block_id,
             &meta_bytes,
         )?;
+        if encrypted_manifest.len() > era_volume::MAX_SHARD_SIZE {
+            return Err(EraError::IndexError(format!(
+                "Encrypted MetaIndex size {} exceeds MAX_SHARD_SIZE ({})",
+                encrypted_manifest.len(),
+                era_volume::MAX_SHARD_SIZE
+            )));
+        }
 
         let manifest_encrypted_block = EncryptedMacroBlock {
             block_id: manifest_block_id,
@@ -532,6 +563,7 @@ impl IndexBuilder {
         // V13-F9 fix: skip flush — buffer entries are about to be deleted anyway.
         // Clear the buffer to prevent the Drop warning about unflushed entries.
         self.buffer.clear();
+        self.pending_hashes.clear();
         self.store.discard()?;
         Ok(())
         // Drop runs but store.read_only=true, so no double-remove
@@ -599,5 +631,22 @@ mod tests {
 
         // Should be < 20 false positives (2% of 1000 queries)
         assert!(false_positives < 20);
+    }
+
+    #[test]
+    fn test_insert_tracks_pending_hashes_without_polluting_store_bloom() {
+        let mut builder = IndexBuilder::new_default().unwrap().with_batch_size(16);
+        let entry =
+            IndexEntry::new(test_hash(777), VolumeId::new(), BlockId::new(0), 0, 1024).unwrap();
+        builder.insert(entry).unwrap();
+
+        assert!(
+            builder.bloom_contains(&test_hash(777)),
+            "builder must report buffered pending hash in bloom_contains"
+        );
+        assert!(
+            !builder.store().bloom_contains(&test_hash(777)),
+            "unflushed buffered hash must not be set in store.bloom before commit"
+        );
     }
 }

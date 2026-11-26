@@ -222,23 +222,13 @@ fn v15_f4a_bloom_set_comment_explains_intentional_ordering() {
     let source = read_source_file("src/builder.rs");
     let fn_body = extract_fn_body(&source, "insert(&mut self", 10000);
 
-    // Look for a comment near bloom_set that mentions intentionality or V6-F9 or V15-F4
-    let bloom_set_pos = fn_body
-        .find("bloom_set")
-        .expect("bloom_set must be called in builder insert()");
-    let start = bloom_set_pos.saturating_sub(500);
-    let comment_region = &fn_body[start..bloom_set_pos + 50];
-
-    let has_explanation = comment_region.contains("V6-F9")
-        || comment_region.contains("V15-F4")
-        || comment_region.contains("intentional")
-        || comment_region.contains("Intentional");
-
     assert!(
-        has_explanation,
-        "V15-F4: comment near bloom_set in builder.rs must explain the ordering is intentional \
-         (mentioning V6-F9, V15-F4, or 'intentional'), got:\n{}",
-        comment_region
+        fn_body.contains("pending_hashes.insert"),
+        "V15-F4 tightened: builder::insert() must track buffered hashes via pending_hashes without mutating store.bloom before commit"
+    );
+    assert!(
+        !fn_body.contains("bloom_set_unchecked"),
+        "V15-F4 tightened: builder::insert() must no longer call unchecked pre-commit bloom_set_unchecked"
     );
 }
 
@@ -747,25 +737,19 @@ fn v15_f1c_explicit_match_pattern_in_hint_scan() {
     );
 }
 
-/// V15-F4 behavioral: builder bloom_set comment mentions phantom entries are harmless
+/// V15-F4 tightened: builder uses pending_hashes instead of polluting store.bloom pre-commit.
 #[test]
 fn v15_f4b_bloom_set_comment_mentions_phantom_harmless() {
     let source = read_source_file("src/builder.rs");
     let fn_body = extract_fn_body(&source, "insert(&mut self", 10000);
 
-    let bloom_set_pos = fn_body
-        .find("bloom_set")
-        .expect("bloom_set must exist in insert()");
-    // Search the ENTIRE region from fn start to bloom_set for the "harmless" comment.
-    // The comment is between the fn signature and the bloom_set call.
-    let region = &fn_body[..bloom_set_pos + 400];
-
-    let mentions_harmless =
-        region.contains("harmless") || region.contains("Harmless") || region.contains("redundant");
-
     assert!(
-        mentions_harmless,
-        "V15-F4: comment near bloom_set must explain phantom entries are harmless/redundant, got:\n{}",
-        region
+        fn_body.contains("pending_hashes"),
+        "V15-F4 tightened: insert() must track pending_hashes pre-commit"
+    );
+    let contains_fn = extract_fn_body(&source, "bloom_contains(", 500);
+    assert!(
+        contains_fn.contains("pending_hashes.contains"),
+        "V15-F4 tightened: bloom_contains must check pending_hashes alongside store bloom"
     );
 }

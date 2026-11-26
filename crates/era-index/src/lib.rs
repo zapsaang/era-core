@@ -70,6 +70,13 @@ pub(crate) const MAX_META_PAGES: usize = 10_000;
 /// Maximum bloom filter items to prevent excessive memory allocation.
 /// Previously duplicated in builder.rs and store.rs.
 pub(crate) const MAX_BLOOM_ITEMS: usize = 100_000_000;
+/// Maximum number of entries supported by the V2.1 L1/L2 index format (`MAX_META_PAGES * ENTRIES_PER_PAGE`).
+pub(crate) const MAX_INDEX_ENTRIES: usize = MAX_META_PAGES * ENTRIES_PER_PAGE;
+/// Single-block MetaIndex plaintext limit aligned with `era_volume::MAX_SHARD_SIZE` minus AEAD overhead.
+pub(crate) const MAX_META_INDEX_SIZE: usize = era_volume::MAX_SHARD_SIZE - 64;
+/// Maximum serialized Bloom bitmap bytes inside an embedded `MetaIndex` (14 MiB),
+/// leaving headroom below `MAX_META_INDEX_SIZE` for up to `MAX_META_PAGES` pointers.
+pub(crate) const MAX_META_BLOOM_BITMAP_BYTES: usize = 14 * 1024 * 1024;
 
 /// A single entry mapping a chunk hash to its physical location
 ///
@@ -560,6 +567,20 @@ impl MetaIndex {
     pub fn clear_pages(&mut self) {
         self.pages.clear();
     }
+
+    /// Serialize a canonical offset-independent representation for commitment hashing.
+    ///
+    /// Volume fanout writes identical index pages at volume-local physical offsets.
+    /// Normalizing `physical_offset = 0` yields identical commitments across all volume replicas.
+    pub fn commitment_bytes(&self) -> era_common::Result<Vec<u8>> {
+        let mut canonical = self.clone();
+        for page in &mut canonical.pages {
+            page.physical_offset = 0;
+        }
+        rkyv::to_bytes::<rkyv::rancor::Error>(&canonical)
+            .map(|bytes| bytes.to_vec())
+            .map_err(|e| EraError::Serialization(e.to_string()))
+    }
 }
 
 impl Default for MetaIndex {
@@ -648,5 +669,42 @@ mod tests {
             BlockId::new(2)
         );
         assert!(meta.find_page(&test_hash(3000)).is_none());
+    }
+
+    #[test]
+    fn test_meta_index_commitment_bytes_ignores_physical_offsets() {
+        let mut meta0 = MetaIndex::new();
+        meta0
+            .add_page(test_hash(0), test_hash(99), BlockId::new(0), 4224, 512)
+            .unwrap();
+        meta0
+            .add_page(test_hash(100), test_hash(199), BlockId::new(1), 5000, 768)
+            .unwrap();
+
+        let mut meta1 = MetaIndex::new();
+        meta1
+            .add_page(test_hash(0), test_hash(99), BlockId::new(0), 16384, 512)
+            .unwrap();
+        meta1
+            .add_page(test_hash(100), test_hash(199), BlockId::new(1), 24576, 768)
+            .unwrap();
+
+        assert_eq!(
+            meta0.commitment_bytes().unwrap(),
+            meta1.commitment_bytes().unwrap(),
+            "commitment_bytes must be invariant to volume-local physical offsets"
+        );
+
+        let mut meta_diff = MetaIndex::new();
+        meta_diff
+            .add_page(test_hash(0), test_hash(99), BlockId::new(0), 4224, 513)
+            .unwrap();
+        meta_diff
+            .add_page(test_hash(100), test_hash(199), BlockId::new(1), 5000, 768)
+            .unwrap();
+        assert_ne!(
+            meta0.commitment_bytes().unwrap(),
+            meta_diff.commitment_bytes().unwrap()
+        );
     }
 }

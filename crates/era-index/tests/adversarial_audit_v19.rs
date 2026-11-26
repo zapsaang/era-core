@@ -494,8 +494,8 @@ fn v19_f11a_bloom_set_unchecked_exists() {
     let source = read_source_file("src/store.rs");
 
     assert!(
-        source.contains("bloom_set_unchecked"),
-        "V19-F11: store.rs must contain bloom_set_unchecked"
+        !source.contains("fn bloom_set_unchecked(") && !source.contains("fn bloom_set("),
+        "V19-F11 tightened: store.rs must not expose unchecked pre-commit bloom mutators"
     );
 }
 
@@ -504,8 +504,8 @@ fn v19_f11b_builder_uses_bloom_set_unchecked() {
     let source = read_source_file("src/builder.rs");
 
     assert!(
-        source.contains("bloom_set_unchecked"),
-        "V19-F11: builder.rs must call bloom_set_unchecked"
+        source.contains("pending_hashes"),
+        "V19-F11 tightened: builder.rs must track buffered entries via pending_hashes until commit"
     );
 }
 
