@@ -12,9 +12,7 @@ use era_common::{
     compute_shard_crc, BlockLocation, EncryptedMacroBlock, EraError, Result, VolumeId,
 };
 use era_storage::{StorageBackend, StorageReader, StorageWriter};
-use std::io::SeekFrom;
-use std::path::Path;
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use std::path::{Path, PathBuf};
 
 use crate::footer::{BACKUP_FOOTER_GAP, FOOTER_SIZE};
 use crate::header::{DATA_REGION_START, HEADER_SIZE};
@@ -23,87 +21,12 @@ use rand::rngs::OsRng;
 use rand::RngCore;
 
 /// Space reserved at the end of a fixed-size volume for the backup header + primary footer.
-const BACKUP_HEADER_FOOTER_RESERVED: u64 = (HEADER_SIZE + FOOTER_SIZE) as u64;
-/// Streaming copy buffer size for disk-backed append spooling and rollback.
-const SPOOL_CHUNK_SIZE: usize = 64 * 1024;
+pub const BACKUP_HEADER_FOOTER_RESERVED: u64 = (HEADER_SIZE + FOOTER_SIZE) as u64;
+/// Streaming copy buffer size for COW sibling prefix staging.
+const COW_COPY_CHUNK_SIZE: usize = 64 * 1024;
 
 pub(crate) fn superheader_digest(header: &SuperHeader) -> Result<[u8; 32]> {
     Ok(*blake3::hash(&header.to_bytes()?).as_bytes())
-}
-
-struct StagedAppend {
-    base_offset: u64,
-    initial_block_count: u32,
-    original_size: u64,
-    original_footer: Footer,
-    spool: tokio::fs::File,
-    staged_data_offset: u64,
-    staged_len: u64,
-}
-
-impl StagedAppend {
-    async fn append_slices(&mut self, slices: &[&[u8]]) -> Result<()> {
-        let write_offset = self
-            .staged_data_offset
-            .checked_add(self.staged_len)
-            .ok_or_else(|| EraError::InvalidFormat("staged append spool offset overflow".into()))?;
-        self.spool
-            .seek(SeekFrom::Start(write_offset))
-            .await
-            .map_err(EraError::Io)?;
-        let mut added = 0u64;
-        for slice in slices {
-            if !slice.is_empty() {
-                self.spool.write_all(slice).await.map_err(EraError::Io)?;
-                added = added.checked_add(slice.len() as u64).ok_or_else(|| {
-                    EraError::InvalidFormat("staged append length overflow".into())
-                })?;
-            }
-        }
-        self.staged_len = self
-            .staged_len
-            .checked_add(added)
-            .ok_or_else(|| EraError::InvalidFormat("staged append length overflow".into()))?;
-        Ok(())
-    }
-
-    async fn overwrite_original_head_footer(&mut self, footer_bytes: &[u8]) -> Result<()> {
-        self.spool
-            .seek(SeekFrom::Start(HEADER_SIZE as u64))
-            .await
-            .map_err(EraError::Io)?;
-        self.spool
-            .write_all(footer_bytes)
-            .await
-            .map_err(EraError::Io)
-    }
-
-    async fn overwrite_original_tail_slice(
-        &mut self,
-        volume_offset: u64,
-        bytes: &[u8],
-    ) -> Result<()> {
-        if volume_offset < self.base_offset {
-            return Ok(());
-        }
-        let Some(rel) = volume_offset.checked_sub(self.base_offset) else {
-            return Ok(());
-        };
-        let Some(end) = volume_offset.checked_add(bytes.len() as u64) else {
-            return Ok(());
-        };
-        if end > self.original_size {
-            return Ok(());
-        }
-        let spool_offset = DATA_REGION_START
-            .checked_add(rel)
-            .ok_or_else(|| EraError::InvalidFormat("staged spool tail offset overflow".into()))?;
-        self.spool
-            .seek(SeekFrom::Start(spool_offset))
-            .await
-            .map_err(EraError::Io)?;
-        self.spool.write_all(bytes).await.map_err(EraError::Io)
-    }
 }
 
 /// Metadata snapshot of a retired volume whose write handle was closed to bound file descriptors.
@@ -113,7 +36,7 @@ pub(crate) struct RetiredVolumeState {
     block_count: u32,
     raw_bytes_written: u64,
     sequence: u64,
-    max_size: Option<u64>,
+    pub(crate) max_size: Option<u64>,
     last_checkpoint_offset: u64,
     last_checkpoint_block_id: u32,
     last_catalog_offset: u64,
@@ -124,7 +47,8 @@ pub(crate) struct RetiredVolumeState {
     last_index_block_id: u32,
     last_manifest_offset: u64,
     last_manifest_block_id: u32,
-    staged_append: Option<StagedAppend>,
+    pub(crate) staged_path: Option<PathBuf>,
+    staged_base_offset: Option<u64>,
 }
 
 /// Writer for a single volume
@@ -163,8 +87,9 @@ pub struct VolumeWriter<W: StorageWriter> {
     last_manifest_offset: u64,
     /// Last manifest block ID (preserved across checkpoints)
     last_manifest_block_id: u32,
-    /// Buffered append tail so an existing volume stays readable until finalization.
-    staged_append: Option<StagedAppend>,
+    /// Base data offset for copy-on-write staged writers (when opened via
+    /// `open_append_at` or `create_staged`).
+    staged_base_offset: Option<u64>,
 }
 
 impl<W: StorageWriter> VolumeWriter<W> {
@@ -182,8 +107,26 @@ impl<W: StorageWriter> VolumeWriter<W> {
         path: &Path,
         header: SuperHeader,
     ) -> Result<Self> {
-        let mut writer = backend.create(path).await?;
+        let writer = backend.create(path).await?;
+        Self::init_new_volume(writer, header, None).await
+    }
 
+    /// Create a new volume in a hidden staged sibling file that atomically replaces `path`
+    /// on commit.
+    pub(crate) async fn create_staged<B: StorageBackend<Writer = W>>(
+        backend: &B,
+        path: &Path,
+        header: SuperHeader,
+    ) -> Result<Self> {
+        let writer = backend.create_staged_replace(path).await?;
+        Self::init_new_volume(writer, header, Some(DATA_REGION_START)).await
+    }
+
+    async fn init_new_volume(
+        mut writer: W,
+        header: SuperHeader,
+        staged_base_offset: Option<u64>,
+    ) -> Result<Self> {
         // Write primary header
         let header_bytes = header.to_bytes()?;
         writer.append(&header_bytes).await?;
@@ -212,11 +155,11 @@ impl<W: StorageWriter> VolumeWriter<W> {
             last_index_block_id: 0,
             last_manifest_offset: 0,
             last_manifest_block_id: 0,
-            staged_append: None,
+            staged_base_offset,
         })
     }
 
-    /// Open an existing volume for appending (truncate footer)
+    /// Open an existing volume for copy-on-write staged appending.
     pub async fn open_append<B: StorageBackend<Writer = W>>(
         backend: &B,
         path: &Path,
@@ -234,8 +177,9 @@ impl<W: StorageWriter> VolumeWriter<W> {
         .await
     }
 
-    /// Open an existing volume for appending, staging new writes from `append_offset`
-    /// and continuing canonical block numbering from `initial_block_count` until finalization.
+    /// Open an existing volume for copy-on-write appending, copying `[0..append_offset)`
+    /// into a staged sibling file and continuing canonical block numbering from
+    /// `initial_block_count` until atomic replacement on finalization.
     pub async fn open_append_at<B: StorageBackend<Writer = W>>(
         backend: &B,
         path: &Path,
@@ -244,11 +188,8 @@ impl<W: StorageWriter> VolumeWriter<W> {
         append_offset: u64,
         initial_block_count: u32,
     ) -> Result<Self> {
-        let writer = backend.open_append(path).await?;
-
-        // SECURITY: Validate footer.data_end_offset against actual file size
-        // to prevent seeking past end of file with a corrupted footer
-        let actual_size = writer.current_size();
+        let reader = backend.open_read(path).await?;
+        let actual_size = reader.size();
         if footer.data_end_offset() > actual_size {
             return Err(era_common::EraError::CorruptedFooter(format!(
                 "footer data_end_offset {} exceeds actual file size {}",
@@ -265,41 +206,24 @@ impl<W: StorageWriter> VolumeWriter<W> {
             )));
         }
 
-        let reader = backend.open_read(path).await?;
-        let std_spool = tempfile::tempfile().map_err(EraError::Io)?;
-        let mut spool = tokio::fs::File::from_std(std_spool);
-        let head = reader.read_at(0, DATA_REGION_START as usize).await?;
-        if head.len() != DATA_REGION_START as usize {
-            return Err(EraError::CorruptedHeader(format!(
-                "short volume head read during append staging: got {} bytes, expected {}",
-                head.len(),
-                DATA_REGION_START
-            )));
-        }
-        spool.write_all(&head).await.map_err(EraError::Io)?;
-
-        let mut tail_offset = append_offset;
-        while tail_offset < actual_size {
+        let mut writer = backend.create_staged_replace(path).await?;
+        let mut copy_offset = 0u64;
+        while copy_offset < append_offset {
             let chunk_len =
-                usize::try_from((actual_size - tail_offset).min(SPOOL_CHUNK_SIZE as u64))
-                    .unwrap_or(SPOOL_CHUNK_SIZE);
-            let chunk = reader.read_at(tail_offset, chunk_len).await?;
-            if chunk.is_empty() {
+                usize::try_from((append_offset - copy_offset).min(COW_COPY_CHUNK_SIZE as u64))
+                    .unwrap_or(COW_COPY_CHUNK_SIZE);
+            let chunk = reader.read_at(copy_offset, chunk_len).await?;
+            if chunk.len() != chunk_len {
                 return Err(EraError::CorruptedFooter(format!(
-                    "unexpected EOF while staging append rollback tail at offset {tail_offset}"
+                    "short read while COW-staging volume prefix at offset {copy_offset}"
                 )));
             }
-            spool.write_all(&chunk).await.map_err(EraError::Io)?;
-            tail_offset = tail_offset
+            writer.append(&chunk).await?;
+            copy_offset = copy_offset
                 .checked_add(chunk.len() as u64)
-                .ok_or_else(|| EraError::InvalidFormat("staged tail offset overflow".into()))?;
+                .ok_or_else(|| EraError::InvalidFormat("COW copy offset overflow".into()))?;
         }
         drop(reader);
-
-        let original_tail_len = actual_size - append_offset;
-        let staged_data_offset = DATA_REGION_START
-            .checked_add(original_tail_len)
-            .ok_or_else(|| EraError::InvalidFormat("staged spool offset overflow".into()))?;
 
         let (last_checkpoint_offset, last_checkpoint_block_id) =
             if footer.last_checkpoint_offset() < append_offset {
@@ -355,130 +279,22 @@ impl<W: StorageWriter> VolumeWriter<W> {
             last_index_block_id,
             last_manifest_offset,
             last_manifest_block_id,
-            staged_append: Some(StagedAppend {
-                base_offset: append_offset,
-                initial_block_count,
-                original_size: actual_size,
-                original_footer: footer.clone(),
-                spool,
-                staged_data_offset,
-                staged_len: 0,
-            }),
+            staged_base_offset: Some(append_offset),
         })
     }
 
     /// Bytes currently buffered in heap memory for a staged append (always 0 because
-    /// append writes spool to an anonymous temporary file).
+    /// append writes directly into a disk-backed staged sibling file).
     #[must_use]
     pub fn staged_in_memory_bytes(&self) -> usize {
         0
     }
 
-    /// Bytes currently spooled on disk for a pending staged append session.
+    /// Bytes appended beyond the copied prefix in the staged sibling file.
     #[must_use]
     pub fn staged_disk_bytes(&self) -> u64 {
-        self.staged_append
-            .as_ref()
-            .map_or(0, |staged| staged.staged_len)
-    }
-
-    fn build_transitional_footer(staged: &StagedAppend) -> Footer {
-        let base = staged.base_offset;
-        let orig = &staged.original_footer;
-        let mut builder = Footer::builder(base, staged.initial_block_count, orig.sequence_number());
-        if orig.catalog_offset() >= DATA_REGION_START
-            && orig
-                .catalog_offset()
-                .checked_add(u64::from(orig.catalog_size()))
-                .is_some_and(|end| end <= base)
-        {
-            builder = builder.catalog(
-                orig.catalog_offset(),
-                orig.catalog_size(),
-                orig.catalog_block_id(),
-            );
-        }
-        if orig.last_checkpoint_offset() >= DATA_REGION_START
-            && orig.last_checkpoint_offset() < base
-        {
-            builder = builder.checkpoint(
-                orig.last_checkpoint_offset(),
-                orig.last_checkpoint_block_id(),
-            );
-        }
-        if orig.manifest_offset() >= DATA_REGION_START && orig.manifest_offset() < base {
-            builder = builder.manifest(orig.manifest_offset(), orig.manifest_block_id());
-        }
-        if orig.index_offset() >= DATA_REGION_START
-            && orig
-                .index_offset()
-                .checked_add(u64::from(orig.index_size()))
-                .is_some_and(|end| end <= base)
-        {
-            builder = builder.index(
-                orig.index_offset(),
-                orig.index_size(),
-                orig.index_block_id(),
-            );
-        }
-        builder.backup_header(0).build()
-    }
-
-    async fn stream_staged_tail(writer: &mut W, staged: &mut StagedAppend) -> Result<()> {
-        writer.truncate(staged.base_offset).await?;
-        staged
-            .spool
-            .seek(SeekFrom::Start(staged.staged_data_offset))
-            .await
-            .map_err(EraError::Io)?;
-        let mut remaining = staged.staged_len;
-        let mut buf = vec![0u8; SPOOL_CHUNK_SIZE];
-        while remaining > 0 {
-            let to_read =
-                usize::try_from(remaining.min(SPOOL_CHUNK_SIZE as u64)).unwrap_or(SPOOL_CHUNK_SIZE);
-            staged
-                .spool
-                .read_exact(&mut buf[..to_read])
-                .await
-                .map_err(EraError::Io)?;
-            writer.append(&buf[..to_read]).await?;
-            remaining -= to_read as u64;
-        }
-        Ok(())
-    }
-
-    async fn restore_staged_original(writer: &mut W, staged: &mut StagedAppend) -> Result<()> {
-        staged
-            .spool
-            .seek(SeekFrom::Start(0))
-            .await
-            .map_err(EraError::Io)?;
-        let mut head = vec![0u8; DATA_REGION_START as usize];
-        staged
-            .spool
-            .read_exact(&mut head)
-            .await
-            .map_err(EraError::Io)?;
-        writer.write_at(0, &head).await?;
-
-        let mut remaining = staged.staged_data_offset - DATA_REGION_START;
-        let mut target_offset = staged.base_offset;
-        let mut buf = vec![0u8; SPOOL_CHUNK_SIZE];
-        while remaining > 0 {
-            let to_read =
-                usize::try_from(remaining.min(SPOOL_CHUNK_SIZE as u64)).unwrap_or(SPOOL_CHUNK_SIZE);
-            staged
-                .spool
-                .read_exact(&mut buf[..to_read])
-                .await
-                .map_err(EraError::Io)?;
-            writer.write_at(target_offset, &buf[..to_read]).await?;
-            target_offset += to_read as u64;
-            remaining -= to_read as u64;
-        }
-
-        writer.truncate(staged.original_size).await?;
-        writer.sync().await
+        self.staged_base_offset
+            .map_or(0, |base| self.position.saturating_sub(base))
     }
 
     /// Set the maximum size for this volume.
@@ -487,13 +303,24 @@ impl<W: StorageWriter> VolumeWriter<W> {
     /// use positional `write_at` instead of `append`.
     ///
     /// # Errors
-    /// Returns `InvalidConfig` if called on a staged append writer.
+    /// Returns `InvalidConfig` if called on a staged append writer or if `max_size` cannot fit
+    /// the current data position plus reserved backup header and primary footer.
     /// Returns I/O errors from the underlying storage backend during padding.
     pub async fn set_max_size(&mut self, max_size: u64) -> Result<()> {
-        if self.staged_append.is_some() {
+        if self.staged_base_offset.is_some() {
             return Err(EraError::InvalidConfig(
                 "cannot set max_size on a staged append volume writer".into(),
             ));
+        }
+        let min_required = self
+            .position
+            .checked_add(BACKUP_HEADER_FOOTER_RESERVED)
+            .ok_or_else(|| EraError::InvalidConfig("max_size calculation overflow".into()))?
+            .max(DATA_REGION_START + BACKUP_HEADER_FOOTER_RESERVED);
+        if max_size < min_required {
+            return Err(EraError::InvalidConfig(format!(
+                "max_size ({max_size}) is below minimum required size ({min_required}) reserving {BACKUP_HEADER_FOOTER_RESERVED} trailer bytes"
+            )));
         }
         self.max_size = Some(max_size);
         self.pad_to_size(max_size).await
@@ -531,59 +358,9 @@ impl<W: StorageWriter> VolumeWriter<W> {
         Ok(())
     }
 
-    /// Zero out stale backup footer bytes in the reserved gap after append truncation
-    /// and clear in-memory checkpoint pointers so StartFresh discards prior checkpoint state.
-    ///
-    /// When the append tail is staged (not yet finalized), rewrite the primary and backup
-    /// footers with cleared checkpoint pointers instead of blanking the backup footer, so the
-    /// existing finalized archive remains readable if the append session aborts before `finalize()`.
+    /// Zero out stale backup footer bytes in the reserved gap and clear in-memory
+    /// checkpoint pointers so StartFresh discards prior checkpoint state.
     pub async fn clear_backup_footer_gap(&mut self) -> Result<()> {
-        if let Some(ref mut staged) = self.staged_append {
-            let cleared_footer = Footer::builder(
-                staged.original_footer.data_end_offset(),
-                staged.original_footer.block_count(),
-                staged.original_footer.sequence_number(),
-            )
-            .catalog(
-                staged.original_footer.catalog_offset(),
-                staged.original_footer.catalog_size(),
-                staged.original_footer.catalog_block_id(),
-            )
-            .checkpoint(0, 0)
-            .manifest(
-                staged.original_footer.manifest_offset(),
-                staged.original_footer.manifest_block_id(),
-            )
-            .index(
-                staged.original_footer.index_offset(),
-                staged.original_footer.index_size(),
-                staged.original_footer.index_block_id(),
-            )
-            .backup_header(staged.original_footer.backup_header_offset())
-            .build();
-            let footer_bytes = cleared_footer.to_bytes()?;
-            self.writer
-                .write_at(HEADER_SIZE as u64, &footer_bytes)
-                .await?;
-            staged.overwrite_original_head_footer(&footer_bytes).await?;
-            let backup_hdr = staged.original_footer.backup_header_offset();
-            if backup_hdr >= DATA_REGION_START {
-                let primary_footer_offset = backup_hdr + HEADER_SIZE as u64;
-                if self.writer.current_size() >= primary_footer_offset + FOOTER_SIZE as u64 {
-                    self.writer
-                        .write_at(primary_footer_offset, &footer_bytes)
-                        .await?;
-                    staged
-                        .overwrite_original_tail_slice(primary_footer_offset, &footer_bytes)
-                        .await?;
-                }
-            }
-            staged.original_footer = cleared_footer;
-            self.writer.sync_data().await?;
-            self.last_checkpoint_offset = 0;
-            self.last_checkpoint_block_id = 0;
-            return Ok(());
-        }
         let zeros = [0u8; BACKUP_FOOTER_GAP];
         self.writer.write_at(HEADER_SIZE as u64, &zeros).await?;
         self.writer.sync_data().await?;
@@ -730,14 +507,20 @@ impl<W: StorageWriter> VolumeWriter<W> {
     pub async fn commit_checkpoint(&mut self, checkpoint_offset: u64) -> Result<()> {
         self.set_last_checkpoint(checkpoint_offset)?;
 
-        if self.staged_append.is_some() {
+        if self.staged_base_offset.is_some() {
             // Keep the previously finalized on-disk footers intact until finalize_with_catalog
-            // flushes the staged append tail atomically.
+            // atomically commits the staged sibling file.
             return Ok(());
         }
 
         if let Some(max_size) = self.max_size {
-            let pad_target = max_size.saturating_sub(BACKUP_HEADER_FOOTER_RESERVED);
+            let min_required = DATA_REGION_START + BACKUP_HEADER_FOOTER_RESERVED;
+            let pad_target = max_size
+                .checked_sub(BACKUP_HEADER_FOOTER_RESERVED)
+                .filter(|&p| max_size >= min_required && self.position <= p)
+                .ok_or_else(|| EraError::VolumeFull {
+                    volume_id: self.header.volume_id().to_string(),
+                })?;
             self.pad_to_size(pad_target).await?;
             self.writer.sync_data().await?;
 
@@ -867,12 +650,14 @@ impl<W: StorageWriter> VolumeWriter<W> {
             era_common::EraError::InvalidConfig("block data exceeds u32::MAX".into())
         })?;
         let header_size = era_common::BlockHeader::SIZE as u64;
-        let total_len = block_len as u64 + header_size;
+        let total_len = u64::from(block_len) + header_size;
 
-        // Check availability if max_size is set
+        // Check availability if max_size is set (reserve BACKUP_HEADER_FOOTER_RESERVED = 4224 bytes)
         if let Some(max_size) = self.max_size {
-            let footer_size = crate::footer::FOOTER_SIZE as u64;
-            if offset + total_len + footer_size > max_size {
+            let required_end = offset
+                .checked_add(total_len)
+                .and_then(|end| end.checked_add(BACKUP_HEADER_FOOTER_RESERVED));
+            if required_end.is_none_or(|end| end > max_size) {
                 return Err(era_common::EraError::VolumeFull {
                     volume_id: self.header.volume_id().to_string(),
                 });
@@ -884,9 +669,7 @@ impl<W: StorageWriter> VolumeWriter<W> {
         let header = era_common::BlockHeader::new(block_type, block_len, crc);
         let header_bytes = header.to_bytes();
 
-        if let Some(ref mut staged) = self.staged_append {
-            staged.append_slices(&[&header_bytes, &block.data]).await?;
-        } else if self.max_size.is_some() {
+        if self.max_size.is_some() {
             // Traffic Analysis Defense: Use write_at inside the padded volume
             self.writer.write_at(offset, &header_bytes).await?;
             self.writer
@@ -900,8 +683,10 @@ impl<W: StorageWriter> VolumeWriter<W> {
         let location =
             BlockLocation::single(self.header.volume_id(), self.block_count, offset, block_len);
 
-        if self.staged_append.is_some() || self.max_size.is_some() {
-            self.position += total_len;
+        if self.max_size.is_some() {
+            self.position = offset
+                .checked_add(total_len)
+                .ok_or_else(|| era_common::EraError::InvalidFormat("position overflow".into()))?;
         } else {
             self.position = self.writer.current_size();
         }
@@ -921,9 +706,6 @@ impl<W: StorageWriter> VolumeWriter<W> {
     /// # Errors
     /// Returns I/O errors from the underlying storage backend.
     pub async fn sync_data(&mut self) -> Result<()> {
-        if let Some(ref staged) = self.staged_append {
-            staged.spool.sync_data().await.map_err(EraError::Io)?;
-        }
         self.writer.sync_data().await
     }
     /// Write raw bytes to the volume (for index embedding and low-level access).
@@ -933,6 +715,8 @@ impl<W: StorageWriter> VolumeWriter<W> {
     ///
     /// # Errors
     /// Returns `InvalidConfig` if the data exceeds `MAX_SHARD_SIZE`.
+    /// Returns `VolumeFull` if `max_size` is set and writing would encroach on the
+    /// reserved backup header + footer trailer (`BACKUP_HEADER_FOOTER_RESERVED`).
     /// Returns I/O errors from the underlying storage backend.
     pub async fn write_raw(&mut self, data: &[u8]) -> Result<u64> {
         // SECURITY: Validate raw write size against MAX_SHARD_SIZE (symmetric with reader)
@@ -945,19 +729,33 @@ impl<W: StorageWriter> VolumeWriter<W> {
         }
 
         let offset = self.position;
+        let len_u64 = u64::try_from(data.len()).map_err(|_| {
+            era_common::EraError::InvalidConfig("raw write length exceeds u64".into())
+        })?;
+        let next_pos = offset.checked_add(len_u64).ok_or_else(|| {
+            era_common::EraError::InvalidFormat("raw write offset overflow".into())
+        })?;
 
-        if let Some(ref mut staged) = self.staged_append {
-            staged.append_slices(&[data]).await?;
-            self.position += data.len() as u64;
-        } else if self.max_size.is_some() {
+        if let Some(max_size) = self.max_size {
+            let required_end = next_pos.checked_add(BACKUP_HEADER_FOOTER_RESERVED);
+            if required_end.is_none_or(|end| end > max_size) {
+                return Err(era_common::EraError::VolumeFull {
+                    volume_id: self.header.volume_id().to_string(),
+                });
+            }
+        }
+
+        if self.max_size.is_some() {
             self.writer.write_at(offset, data).await?;
-            self.position += data.len() as u64;
+            self.position = next_pos;
         } else {
             self.writer.append(data).await?;
             self.position = self.writer.current_size();
         }
 
-        self.raw_bytes_written += data.len() as u64;
+        self.raw_bytes_written = self.raw_bytes_written.checked_add(len_u64).ok_or_else(|| {
+            era_common::EraError::InvalidFormat("raw_bytes_written overflow".into())
+        })?;
 
         Ok(offset)
     }
@@ -972,44 +770,9 @@ impl<W: StorageWriter> VolumeWriter<W> {
         self.finalize_with_catalog(0, 0, 0, 0, 0, 0).await
     }
 
-    /// Finalize the volume with catalog location information
-    ///
-    /// Layout on finalize:
-    /// 1. Write backup header (copy of primary) at current position
-    /// 2. Write primary footer after backup header
-    /// 3. Write backup footer at reserved gap (offset HEADER_SIZE = 4096)
-    ///
-    /// Final layout:
-    /// ```text
-    /// [0]           Primary Header (4096 bytes)
-    /// [4096]        Backup Footer (128 bytes)
-    /// [4224]        Data Region Start
-    /// ...           Blocks / Shards
-    /// [N]           Backup Header (4096 bytes) - copy of primary
-    /// [N+4096]      Primary Footer (128 bytes)
-    /// ```
-    ///
-    /// # Errors
-    /// Returns `InvalidConfig` if catalog or index offsets exceed the current write position.
-    /// Returns `Serialization` if the header or footer cannot be encoded.
-    /// Returns I/O errors from padding, writing backup header/footer, syncing, or closing.
-    ///
-    /// # Crash Safety
-    ///
-    /// This method syncs padding data to disk (fdatasync) before writing
-    /// backup header and footers, preventing "garbage tail" on power loss.
-    /// On crash, the volume will either have:
-    /// - Old footer (finalize not committed) — data intact, recoverable via re-finalize
-    /// - New footer with synced padding — fully valid
-    ///
-    /// # Cancellation Safety
-    ///
-    /// This method consumes `self`, so cancellation (dropping the future) drops the
-    /// writer without syncing. The volume file remains on disk with valid data blocks
-    /// but no footer. Recovery: re-open via `open_append()` using floating footer
-    /// recovery (if a checkpoint was committed) or re-create.
+    /// Finalize the volume with catalog location information and commit any staged replacement.
     pub async fn finalize_with_catalog(
-        mut self,
+        self,
         catalog_offset: u64,
         catalog_size: u32,
         catalog_block_id: u32,
@@ -1017,16 +780,78 @@ impl<W: StorageWriter> VolumeWriter<W> {
         index_size: u32,
         index_block_id: u32,
     ) -> Result<SuperHeader> {
+        let (header, _) = self
+            .finalize_with_catalog_inner(
+                catalog_offset,
+                catalog_size,
+                catalog_block_id,
+                index_offset,
+                index_size,
+                index_block_id,
+                true,
+            )
+            .await?;
+        Ok(header)
+    }
+
+    /// Finalize and sync the volume trailers without committing staged atomic rename yet.
+    pub(crate) async fn finalize_with_catalog_staged(
+        self,
+        catalog_offset: u64,
+        catalog_size: u32,
+        catalog_block_id: u32,
+        index_offset: u64,
+        index_size: u32,
+        index_block_id: u32,
+    ) -> Result<(SuperHeader, Option<PathBuf>)> {
+        self.finalize_with_catalog_inner(
+            catalog_offset,
+            catalog_size,
+            catalog_block_id,
+            index_offset,
+            index_size,
+            index_block_id,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn finalize_with_catalog_inner(
+        mut self,
+        catalog_offset: u64,
+        catalog_size: u32,
+        catalog_block_id: u32,
+        index_offset: u64,
+        index_size: u32,
+        index_block_id: u32,
+        commit: bool,
+    ) -> Result<(SuperHeader, Option<PathBuf>)> {
         // Validate offsets: non-zero offsets must not exceed current write position
         self.validate_offset_in_bounds("catalog", catalog_offset)?;
         self.validate_offset_in_bounds("index", index_offset)?;
 
         let backup_header_offset = if let Some(max_size) = self.max_size {
-            max_size.saturating_sub(BACKUP_HEADER_FOOTER_RESERVED)
+            let min_required = DATA_REGION_START + BACKUP_HEADER_FOOTER_RESERVED;
+            let pad_target = max_size
+                .checked_sub(BACKUP_HEADER_FOOTER_RESERVED)
+                .filter(|_| max_size >= min_required)
+                .ok_or_else(|| {
+                    era_common::EraError::InvalidConfig(format!(
+                        "backup_header_offset invalid for max_size {max_size}"
+                    ))
+                })?;
+            if self.position > pad_target {
+                return Err(era_common::EraError::InvalidConfig(format!(
+                    "volume position {} exceeds backup_header_offset {}",
+                    self.position, pad_target
+                )));
+            }
+            pad_target
         } else {
             self.position
         };
-        // V30-04: Validate backup header offset is not below DATA_REGION_START
+        // Validate backup header offset is not below DATA_REGION_START
         if backup_header_offset < DATA_REGION_START {
             return Err(era_common::EraError::InvalidConfig(format!(
                 "backup_header_offset {} is below DATA_REGION_START {}",
@@ -1057,75 +882,55 @@ impl<W: StorageWriter> VolumeWriter<W> {
             .build();
         let footer_bytes = footer.to_bytes()?;
 
-        let mut staged_opt = self.staged_append.take();
-        let commit_result: Result<()> = async {
-            if let Some(ref mut staged) = staged_opt {
-                // Persist a valid transitional footer at offset 4096 BEFORE truncating
-                // old metadata, so a hard crash right after truncate still leaves the
-                // retained data region openable.
-                let transitional_bytes = Self::build_transitional_footer(staged).to_bytes()?;
-                self.writer
-                    .write_at(HEADER_SIZE as u64, &transitional_bytes)
-                    .await?;
-                self.writer.sync_data().await?;
-                Self::stream_staged_tail(&mut self.writer, staged).await?;
-            }
+        // Random padding if max_size is set
+        if let Some(max_size) = self.max_size {
+            let pad_target = max_size - BACKUP_HEADER_FOOTER_RESERVED;
+            self.pad_to_size(pad_target).await?;
+            self.position = pad_target;
+        }
 
-            // Random padding if max_size is set
-            if let Some(max_size) = self.max_size {
-                // Ensure full padding to max_size minus space for backup header + footer
-                let pad_target = max_size.saturating_sub(BACKUP_HEADER_FOOTER_RESERVED);
-                self.pad_to_size(pad_target).await?;
-                self.position = pad_target;
-            }
+        // CRASH SAFETY (LL-03 / RF-06): Sync data/padding to disk BEFORE writing
+        // backup header and overwriting the recovery backup footer at offset 4096.
+        self.writer.sync_data().await?;
 
-            // CRASH SAFETY (LL-03 / RF-06): Sync data/padding to disk BEFORE writing
-            // backup header and overwriting the recovery backup footer at offset 4096,
-            // for both fixed-size and growable volumes.
-            self.writer.sync_data().await?;
+        // 1. Rewrite primary header at offset 0 so total_volumes is current,
+        // and write backup header (copy of primary) at backup_header_offset.
+        self.writer.write_at(0, &header_bytes).await?;
 
-            // 1. Rewrite primary header at offset 0 so total_volumes is current,
-            // and write backup header (copy of primary) at backup_header_offset.
-            self.writer.write_at(0, &header_bytes).await?;
-
-            if self.max_size.is_some() {
-                self.writer
-                    .write_at(backup_header_offset, &header_bytes)
-                    .await?;
-            } else {
-                self.writer.append(&header_bytes).await?;
-            }
-
-            // 2. Write primary footer after backup header
-            let primary_footer_offset = backup_header_offset + HEADER_SIZE as u64;
-            if self.max_size.is_some() {
-                self.writer
-                    .write_at(primary_footer_offset, &footer_bytes)
-                    .await?;
-            } else {
-                self.writer.append(&footer_bytes).await?;
-            }
-
-            // 3. Write backup footer at reserved gap (offset HEADER_SIZE = 4096)
+        if self.max_size.is_some() {
             self.writer
-                .write_at(HEADER_SIZE as u64, &footer_bytes)
+                .write_at(backup_header_offset, &header_bytes)
                 .await?;
-
-            // Sync to disk
-            self.writer.sync().await
-        }
-        .await;
-
-        if let Err(err) = commit_result {
-            if let Some(ref mut staged) = staged_opt {
-                let _ = Self::restore_staged_original(&mut self.writer, staged).await;
-            }
-            return Err(err);
+        } else {
+            self.writer.append(&header_bytes).await?;
         }
 
-        self.writer.close().await?;
+        // 2. Write primary footer after backup header
+        let primary_footer_offset = backup_header_offset + HEADER_SIZE as u64;
+        if self.max_size.is_some() {
+            self.writer
+                .write_at(primary_footer_offset, &footer_bytes)
+                .await?;
+        } else {
+            self.writer.append(&footer_bytes).await?;
+        }
 
-        Ok(self.header)
+        // 3. Write backup footer at reserved gap (offset HEADER_SIZE = 4096)
+        self.writer
+            .write_at(HEADER_SIZE as u64, &footer_bytes)
+            .await?;
+
+        // Sync to disk before closing / committing rename
+        self.writer.sync().await?;
+
+        let staged_path = if commit {
+            self.writer.close().await?;
+            None
+        } else {
+            self.writer.close_without_commit().await?
+        };
+
+        Ok((self.header, staged_path))
     }
 
     /// Digest the bytes that finalization writes to both header locations.
@@ -1135,7 +940,8 @@ impl<W: StorageWriter> VolumeWriter<W> {
 
     /// Close the underlying writer handle while preserving state for deferred finalization.
     pub(crate) async fn close_for_later_finalize(self) -> Result<RetiredVolumeState> {
-        let state = RetiredVolumeState {
+        let staged_path = self.writer.close_without_commit().await?;
+        Ok(RetiredVolumeState {
             header: self.header,
             position: self.position,
             block_count: self.block_count,
@@ -1152,10 +958,9 @@ impl<W: StorageWriter> VolumeWriter<W> {
             last_index_block_id: self.last_index_block_id,
             last_manifest_offset: self.last_manifest_offset,
             last_manifest_block_id: self.last_manifest_block_id,
-            staged_append: self.staged_append,
-        };
-        self.writer.close().await?;
-        Ok(state)
+            staged_path,
+            staged_base_offset: self.staged_base_offset,
+        })
     }
 
     /// Reopen a previously retired volume to rewrite its final header and trailers.
@@ -1164,22 +969,16 @@ impl<W: StorageWriter> VolumeWriter<W> {
         path: &Path,
         state: RetiredVolumeState,
     ) -> Result<Self> {
-        let mut writer = backend.open_append(path).await?;
+        let open_path = state.staged_path.as_deref().unwrap_or(path);
+        let mut writer = backend.open_append(open_path).await?;
         let actual_size = writer.current_size();
-        let min_expected_size = state
-            .staged_append
-            .as_ref()
-            .map_or(state.position, |staged| staged.base_offset);
-        if actual_size < min_expected_size {
+        if actual_size < state.position {
             return Err(era_common::EraError::CorruptedHeader(format!(
                 "retired volume size {} is less than expected position {}",
-                actual_size, min_expected_size
+                actual_size, state.position
             )));
         }
-        if state.staged_append.is_none()
-            && state.max_size.is_none()
-            && actual_size != state.position
-        {
+        if state.max_size.is_none() && actual_size != state.position {
             writer.truncate(state.position).await?;
         }
         Ok(Self {
@@ -1200,7 +999,7 @@ impl<W: StorageWriter> VolumeWriter<W> {
             last_index_block_id: state.last_index_block_id,
             last_manifest_offset: state.last_manifest_offset,
             last_manifest_block_id: state.last_manifest_block_id,
-            staged_append: state.staged_append,
+            staged_base_offset: state.staged_base_offset,
         })
     }
 
@@ -1427,5 +1226,80 @@ mod tests {
         assert_eq!(writer.writer.current_size(), max_size);
 
         writer.finalize().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_set_max_size_and_writes_enforce_backup_header_footer_reserved() {
+        let temp_dir = TempDir::new().unwrap();
+        let backend = LocalStorageBackend::new(temp_dir.path());
+        let header = SuperHeader::new(
+            ArchiveId::new(),
+            vec![RecipientSlot::new(
+                RecipientType::Argon2idPassword,
+                Some([0x12; 8]),
+                vec![0xAB; 16],
+                vec![0xCD; 48],
+            )],
+            ArchiveConfig::default(),
+            [0u8; 16],
+            EncryptedVolumeKey::new(
+                KeyWrapAlgorithm::XChaCha20Poly1305,
+                [0u8; 24],
+                vec![0u8; 48],
+            ),
+            AccessPolicy::AnyOfN,
+        )
+        .unwrap();
+
+        let mut too_small_writer =
+            VolumeWriter::create(&backend, Path::new("too_small.era"), header.clone())
+                .await
+                .unwrap();
+        assert!(
+            too_small_writer.set_max_size(5000).await.is_err(),
+            "set_max_size below DATA_REGION_START + 4224 must be rejected"
+        );
+        drop(too_small_writer);
+
+        let max_size = 16 * 1024u64;
+        let mut writer = VolumeWriter::create(&backend, Path::new("bounds.era"), header.clone())
+            .await
+            .unwrap();
+        writer.set_max_size(max_size).await.unwrap();
+
+        // Available payload after DATA_REGION_START (4224) and BACKUP_HEADER_FOOTER_RESERVED (4224)
+        // is max_size - 8448 = 7936 bytes. Writing raw 7000 succeeds; another 1000 must fail VolumeFull
+        // rather than colliding with backup header/footer on finalize.
+        assert!(writer.write_raw(&vec![0x11; 7000]).await.is_ok());
+        assert!(
+            matches!(
+                writer.write_raw(&vec![0x22; 1000]).await,
+                Err(EraError::VolumeFull { .. })
+            ),
+            "write_raw exceeding max_size - BACKUP_HEADER_FOOTER_RESERVED must fail VolumeFull"
+        );
+        writer.finalize().await.unwrap();
+
+        let mut block_writer =
+            VolumeWriter::create(&backend, Path::new("block_bounds.era"), header)
+                .await
+                .unwrap();
+        block_writer.set_max_size(max_size).await.unwrap();
+        let near_limit = EncryptedMacroBlock {
+            block_id: BlockId::new(0),
+            data: Bytes::from(vec![0x33; 8000]),
+            original_size: 8000,
+            compressed_size: 8000,
+            chunk_count: 1,
+        };
+        assert!(
+            matches!(
+                block_writer
+                    .write_canonical_block(&near_limit, era_common::BlockType::Data)
+                    .await,
+                Err(EraError::VolumeFull { .. })
+            ),
+            "write_canonical_block that only leaves < 4224 bytes must fail VolumeFull"
+        );
     }
 }

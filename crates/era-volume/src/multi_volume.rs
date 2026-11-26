@@ -242,10 +242,11 @@ impl<W: StorageWriter> MultiVolumeWriter<W> {
         if let Some(ref writer) = self.current_writer {
             let current_size = writer.current_size();
             let reserved = FOOTER_SIZE as u64 + HEADER_SIZE as u64; // Structural: footer (128) + backup header (4096)
-            if current_size + reserved >= self.config.max_volume_size {
-                0
-            } else {
-                self.config.max_volume_size - current_size - reserved
+            match current_size.checked_add(reserved) {
+                Some(used) if used < self.config.max_volume_size => {
+                    self.config.max_volume_size - used
+                }
+                _ => 0,
             }
         } else {
             0

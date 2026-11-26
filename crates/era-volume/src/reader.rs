@@ -126,24 +126,19 @@ impl<R: StorageReader> VolumeReader<R> {
             ));
         }
 
-        // Validate that the file is not truncated: footer.data_end_offset must not exceed file size
+        // Validate that data_end_offset is at least DATA_REGION_START and does not exceed file size
         if let Some(ref f) = footer {
-            if f.data_end_offset() > size {
-                return Err(EraError::CorruptedFooter(format!(
-                    "Archive appears truncated: footer claims data_end_offset={} but file size is {}",
-                    f.data_end_offset(), size
-                )));
-            }
-        }
-
-        // V30-03: Validate that data_end_offset is not below DATA_REGION_START
-        // (plausibility cross-check for floating footer recovery)
-        if let Some(ref f) = footer {
-            if f.data_end_offset() != 0 && f.data_end_offset() < DATA_REGION_START {
+            if f.data_end_offset() < DATA_REGION_START {
                 return Err(EraError::CorruptedFooter(format!(
                     "Footer data_end_offset {} is below minimum data region start {}",
                     f.data_end_offset(),
                     DATA_REGION_START
+                )));
+            }
+            if f.data_end_offset() > size {
+                return Err(EraError::CorruptedFooter(format!(
+                    "Archive appears truncated: footer claims data_end_offset={} but file size is {}",
+                    f.data_end_offset(), size
                 )));
             }
         }

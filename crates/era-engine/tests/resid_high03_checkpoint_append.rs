@@ -723,3 +723,74 @@ async fn interrupted_append_after_volume_rotation_preserves_original_archive() {
         rotated_volume.display()
     );
 }
+
+#[tokio::test]
+async fn mem_forget_mid_append_and_rotation_preserve_original_and_hide_uncommitted_volumes() {
+    use era_engine::ArchiveReader;
+
+    let unique_payload = |seed: u64, len: usize| -> Vec<u8> {
+        let mut state = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut out = Vec::with_capacity(len);
+        for _ in 0..len {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            out.push((state >> 24) as u8);
+        }
+        out
+    };
+
+    let temp = TempDir::new().unwrap();
+    let archive_path = temp.path().join("sigkill_cow_append.era");
+    let mut cfg = non_ec_config();
+    cfg.compression.algorithm = era_common::CompressionAlgorithm::None;
+    cfg.volume.max_size = 1024 * 1024;
+    cfg.block.target_size = 256 * 1024;
+
+    let original_payload = unique_payload(11, 512 * 1024);
+    create_original(
+        &archive_path,
+        Some((ORIGINAL_NAME, &original_payload)),
+        cfg.clone(),
+    )
+    .await;
+    let baseline_bytes = fs::read(&archive_path).unwrap();
+
+    // Simulate SIGKILL (std::mem::forget skips Drop) after rotating during an append session.
+    {
+        let mut writer = ArchiveWriter::builder(&archive_path)
+            .password(PASSWORD)
+            .config(cfg.clone())
+            .max_volume_size(1024 * 1024)
+            .target_block_size(256 * 1024)
+            .append_existing(true)
+            .enable_erasure(false)
+            .build()
+            .await
+            .unwrap();
+        writer
+            .add_bytes("trigger_rotation.bin", &unique_payload(22, 700 * 1024))
+            .await
+            .unwrap();
+        std::mem::forget(writer);
+    }
+
+    assert!(
+        !era_volume::volume_path(&archive_path, 1).exists(),
+        "SIGKILL mid-append-rotation must not expose visible .era.001 before atomic commit"
+    );
+    assert_eq!(
+        fs::read(&archive_path).unwrap(),
+        baseline_bytes,
+        "SIGKILL mid-append-rotation must leave original .era byte-identical"
+    );
+
+    let mut reader = ArchiveReader::open(&archive_path, PASSWORD).await.unwrap();
+    let stats = reader.verify().await.unwrap();
+    assert!(stats.is_healthy(), "{:?}", stats.archive_health);
+    assert_extraction(
+        &archive_path,
+        &[(ORIGINAL_NAME.to_owned(), original_payload)],
+    )
+    .await;
+}

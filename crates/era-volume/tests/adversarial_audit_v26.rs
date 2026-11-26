@@ -148,9 +148,9 @@ fn test_v26_f1_footer_catalog_offset_below_header() {
         8192,
         1,
         1,
-        HEADER_SIZE as u64,
+        DATA_REGION_START,
         512,
-        1, // catalog at HEADER_SIZE (valid)
+        1, // catalog at DATA_REGION_START (valid)
         0,
         0,
         0,
@@ -191,9 +191,9 @@ fn test_v26_f1_footer_index_offset_below_header() {
         0,
         0,
         0,
-        HEADER_SIZE as u64,
+        DATA_REGION_START,
         512,
-        2, // index at HEADER_SIZE (valid)
+        2, // index at DATA_REGION_START (valid)
         0,
         0,
     );
@@ -751,8 +751,8 @@ fn test_v26_f1_footer_data_end_zero_accepted() {
     let bytes = footer.to_bytes().unwrap();
     let result = Footer::from_bytes(&bytes);
     assert!(
-        result.is_ok(),
-        "Footer with data_end_offset=0 must be accepted (means unset)"
+        result.is_err(),
+        "Footer with data_end_offset=0 must be rejected to close metadata bounds bypass"
     );
 }
 

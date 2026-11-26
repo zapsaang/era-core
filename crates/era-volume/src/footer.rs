@@ -423,46 +423,50 @@ impl Footer {
             )));
         }
 
-        // Validate field ranges (Defect #6):
-        // data_end_offset must be 0 or at least HEADER_SIZE + FOOTER_SIZE (minimum structural size)
+        // Validate field ranges:
+        // data_end_offset must be at least DATA_REGION_START (4224 = HEADER_SIZE + BACKUP_FOOTER_GAP).
+        // Zero or [1, 4224) allows metadata offsets to bypass region checks or land in the backup footer gap.
         let min_data_end = crate::header::DATA_REGION_START;
-        if footer.data_end_offset != 0 && footer.data_end_offset < min_data_end {
+        if footer.data_end_offset < min_data_end {
             return Err(EraError::CorruptedFooter(format!(
                 "data_end_offset {} is below minimum structural size {}",
                 footer.data_end_offset, min_data_end
             )));
         }
-        Self::validate_offset_above_header("catalog_offset", footer.catalog_offset)?;
-        Self::validate_offset_above_header("index_offset", footer.index_offset)?;
-        Self::validate_offset_above_header(
+        Self::validate_offset_in_data_region("catalog_offset", footer.catalog_offset)?;
+        Self::validate_offset_in_data_region("index_offset", footer.index_offset)?;
+        Self::validate_offset_in_data_region(
             "last_checkpoint_offset",
             footer.last_checkpoint_offset,
         )?;
-        Self::validate_offset_above_header("backup_header_offset", footer.backup_header_offset)?;
-        Self::validate_offset_above_header("manifest_offset", footer.manifest_offset)?;
+        Self::validate_offset_in_data_region("backup_header_offset", footer.backup_header_offset)?;
+        Self::validate_offset_in_data_region("manifest_offset", footer.manifest_offset)?;
 
-        // D10-01: Cross-field validation — catalog region must not overflow
-        // and must be contained within the data region when present.
+        // Cross-field validation — catalog/index offset and size must match presence
+        // and be contained within [DATA_REGION_START, data_end_offset].
         Self::validate_region_bounds(
             "catalog",
             footer.catalog_offset,
             footer.catalog_size,
             footer.data_end_offset,
         )?;
-        // D10-01: Cross-field validation — index region must not overflow
-        // and must be contained within the data region when present.
         Self::validate_region_bounds(
             "index",
             footer.index_offset,
             footer.index_size,
             footer.data_end_offset,
         )?;
-        // D10-01: Cross-field validation — manifest offset must be contained
-        // within the data region when present (manifest size is in its BlockHeader).
-        if footer.manifest_offset != 0
-            && footer.data_end_offset != 0
-            && footer.manifest_offset > footer.data_end_offset
+        if footer.last_checkpoint_offset != 0
+            && footer.last_checkpoint_offset > footer.data_end_offset
         {
+            return Err(EraError::CorruptedFooter(format!(
+                "last_checkpoint_offset {} exceeds data_end_offset {}",
+                footer.last_checkpoint_offset, footer.data_end_offset
+            )));
+        }
+        // Cross-field validation — manifest offset must be contained
+        // within the data region when present (manifest size is in its BlockHeader).
+        if footer.manifest_offset != 0 && footer.manifest_offset > footer.data_end_offset {
             return Err(EraError::CorruptedFooter(format!(
                 "manifest region offset {} exceeds data_end_offset {}",
                 footer.manifest_offset, footer.data_end_offset
@@ -472,18 +476,25 @@ impl Footer {
         Ok(footer)
     }
 
-    /// Validate that a region (offset+size) does not overflow u64 and fits within `data_end_offset`.
+    /// Validate that a region (offset+size) has paired presence, does not overflow u64,
+    /// and fits within `data_end_offset`.
     fn validate_region_bounds(
         name: &str,
         offset: u64,
         size: u32,
         data_end_offset: u64,
     ) -> Result<()> {
+        if (offset == 0) != (size == 0) {
+            return Err(EraError::CorruptedFooter(format!(
+                "{} offset ({}) and size ({}) must both be zero or both be non-zero",
+                name, offset, size
+            )));
+        }
         if offset != 0 && size != 0 {
             let region_end = offset.checked_add(size as u64).ok_or_else(|| {
                 EraError::CorruptedFooter(format!("{}_offset + {}_size overflows u64", name, name))
             })?;
-            if data_end_offset != 0 && region_end > data_end_offset {
+            if region_end > data_end_offset {
                 return Err(EraError::CorruptedFooter(format!(
                     "{} region [{}, {}) exceeds data_end_offset {}",
                     name, offset, region_end, data_end_offset
@@ -493,14 +504,14 @@ impl Footer {
         Ok(())
     }
 
-    /// Validate that a non-zero offset is at least `HEADER_SIZE`.
-    fn validate_offset_above_header(name: &str, offset: u64) -> Result<()> {
-        if offset != 0 && offset < crate::header::HEADER_SIZE as u64 {
+    /// Validate that a non-zero offset is at least `DATA_REGION_START`.
+    fn validate_offset_in_data_region(name: &str, offset: u64) -> Result<()> {
+        if offset != 0 && offset < crate::header::DATA_REGION_START {
             return Err(EraError::CorruptedFooter(format!(
-                "{} {} is below HEADER_SIZE {}",
+                "{} {} is below HEADER_SIZE+BACKUP_FOOTER_GAP ({})",
                 name,
                 offset,
-                crate::header::HEADER_SIZE
+                crate::header::DATA_REGION_START
             )));
         }
         Ok(())
@@ -986,5 +997,44 @@ mod tests {
             .backup_header(9000)
             .build();
         assert_eq!(footer_no_manifest.manifest_location(), None);
+    }
+
+    #[test]
+    fn test_footer_rejects_data_end_zero_and_backup_gap_offsets() {
+        let zero_end = Footer::new(0, 0, 0).to_bytes().unwrap();
+        assert!(
+            Footer::from_bytes(&zero_end).is_err(),
+            "Footer::from_bytes must reject data_end_offset == 0"
+        );
+
+        let gap_catalog = Footer::builder(8192, 1, 1)
+            .catalog(crate::header::HEADER_SIZE as u64, 512, 1)
+            .build()
+            .to_bytes()
+            .unwrap();
+        assert!(
+            Footer::from_bytes(&gap_catalog).is_err(),
+            "Footer::from_bytes must reject catalog_offset in reserved gap [4096, 4224)"
+        );
+
+        let mismatched_cat = Footer::builder(8192, 1, 1)
+            .catalog(5000, 0, 1)
+            .build()
+            .to_bytes()
+            .unwrap();
+        assert!(
+            Footer::from_bytes(&mismatched_cat).is_err(),
+            "Footer::from_bytes must reject non-zero catalog_offset with zero catalog_size"
+        );
+
+        let oob_ckpt = Footer::builder(8192, 1, 1)
+            .checkpoint(9000, 1)
+            .build()
+            .to_bytes()
+            .unwrap();
+        assert!(
+            Footer::from_bytes(&oob_ckpt).is_err(),
+            "Footer::from_bytes must reject last_checkpoint_offset exceeding data_end_offset"
+        );
     }
 }

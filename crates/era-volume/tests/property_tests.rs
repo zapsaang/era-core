@@ -7,19 +7,16 @@
 use era_common::{ArchiveId, VolumeId};
 use era_volume::{
     AccessPolicy, EncryptedVolumeKey, Footer, KeyWrapAlgorithm, RecipientSlot, RecipientType,
-    SuperHeader, FOOTER_MAGIC, FOOTER_SIZE, FOOTER_VERSION, HEADER_SIZE, HEADER_VERSION, MAGIC,
+    SuperHeader, DATA_REGION_START, FOOTER_MAGIC, FOOTER_SIZE, FOOTER_VERSION, HEADER_SIZE,
+    HEADER_VERSION, MAGIC,
 };
 use proptest::prelude::*;
 
 // ──────────────────── Strategies ────────────────────
 
-/// Generate a valid `data_end_offset`: either 0 or ≥ HEADER_SIZE + FOOTER_SIZE.
+/// Generate a valid `data_end_offset`: >= DATA_REGION_START (4224).
 fn arb_data_end_offset() -> impl Strategy<Value = u64> {
-    prop_oneof![
-        Just(0u64),
-        // Minimum valid: header (4096) + footer (128) = 4224 up to a reasonable upper bound
-        ((HEADER_SIZE + FOOTER_SIZE) as u64..=u64::MAX / 2),
-    ]
+    DATA_REGION_START..=u64::MAX / 2
 }
 
 /// Generate a valid `Footer` with consistent cross-field invariants.
@@ -33,46 +30,40 @@ fn arb_footer() -> impl Strategy<Value = Footer> {
         any::<u32>(), // index_block_id
     )
         .prop_flat_map(|(data_end, block_count, seq, cat_bid, ckpt_bid, idx_bid)| {
-            // Constrain catalog and index regions to fit within data_end
-            let max_offset = if data_end == 0 {
-                0u64
-            } else {
-                data_end.saturating_sub(1)
-            };
-
-            let catalog_strat: BoxedStrategy<(u64, u32)> = if data_end == 0 {
+            // Constrain catalog and index regions to fit within [DATA_REGION_START, data_end]
+            let catalog_strat: BoxedStrategy<(u64, u32)> = if data_end <= DATA_REGION_START {
                 Just((0u64, 0u32)).boxed()
             } else {
                 prop_oneof![
                     Just((0u64, 0u32)),
-                    (HEADER_SIZE as u64..=max_offset).prop_flat_map(move |off| {
+                    (DATA_REGION_START..data_end).prop_flat_map(move |off| {
                         let max_size =
                             u32::try_from(data_end.saturating_sub(off)).unwrap_or(u32::MAX);
-                        (Just(off), 0u32..=max_size)
+                        (Just(off), 1u32..=max_size)
                     }),
                 ]
                 .boxed()
             };
 
-            let index_strat: BoxedStrategy<(u64, u32)> = if data_end == 0 {
+            let index_strat: BoxedStrategy<(u64, u32)> = if data_end <= DATA_REGION_START {
                 Just((0u64, 0u32)).boxed()
             } else {
                 prop_oneof![
                     Just((0u64, 0u32)),
-                    (HEADER_SIZE as u64..=max_offset).prop_flat_map(move |off| {
+                    (DATA_REGION_START..data_end).prop_flat_map(move |off| {
                         let max_size =
                             u32::try_from(data_end.saturating_sub(off)).unwrap_or(u32::MAX);
-                        (Just(off), 0u32..=max_size)
+                        (Just(off), 1u32..=max_size)
                     }),
                 ]
                 .boxed()
             };
 
-            // backup_header_offset: 0 or any value
-            let backup_strat = prop_oneof![Just(0u64), any::<u64>(),];
+            // backup_header_offset: 0 or >= DATA_REGION_START
+            let backup_strat = prop_oneof![Just(0u64), DATA_REGION_START..=u64::MAX / 2];
 
-            // checkpoint offset: any u64
-            let ckpt_strat = any::<u64>();
+            // checkpoint offset: 0 or within [DATA_REGION_START, data_end]
+            let ckpt_strat = prop_oneof![Just(0u64), DATA_REGION_START..=data_end];
 
             (
                 Just(data_end),
@@ -472,9 +463,9 @@ proptest! {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(512))]
 
-    /// P17: Footer rejects data_end_offset in the dead zone (1..HEADER_SIZE+FOOTER_SIZE).
+    /// P17: Footer rejects data_end_offset in the dead zone (0..DATA_REGION_START).
     #[test]
-    fn footer_rejects_small_data_end(data_end in 1u64..(HEADER_SIZE + FOOTER_SIZE) as u64) {
+    fn footer_rejects_small_data_end(data_end in 0u64..(HEADER_SIZE + FOOTER_SIZE) as u64) {
         // Use Footer::with_catalog which calls update_checksum internally,
         // so the checksum check passes and field validation catches the bad offset.
         let bad_footer = Footer::with_catalog(
@@ -490,10 +481,10 @@ proptest! {
         prop_assert!(result.is_err(), "data_end_offset {} should be rejected", data_end);
     }
 
-    /// P18: Footer rejects catalog_offset in the dead zone (1..HEADER_SIZE).
+    /// P18: Footer rejects catalog_offset in the dead zone (1..DATA_REGION_START).
     #[test]
     fn footer_rejects_small_catalog_offset(
-        cat_off in 1u64..HEADER_SIZE as u64,
+        cat_off in 1u64..DATA_REGION_START,
     ) {
         let min_data_end = (HEADER_SIZE + FOOTER_SIZE) as u64;
         // data_end must be large enough to not be the rejection reason

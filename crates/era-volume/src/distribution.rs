@@ -149,9 +149,9 @@ impl VolumePoolStatusExt for VolumePoolStatus {
             + era_common::BlockHeader::SIZE as u64
             + era_common::ShardHeader::SIZE as u64;
         self.volume_sizes[volume_idx]
-            .saturating_add(block_size)
-            .saturating_add(reserved)
-            <= self.max_volume_size
+            .checked_add(block_size)
+            .and_then(|s| s.checked_add(reserved))
+            .is_some_and(|total| total <= self.max_volume_size)
     }
 
     fn find_available_volume(&self, start_idx: usize, block_size: u64) -> Option<usize> {

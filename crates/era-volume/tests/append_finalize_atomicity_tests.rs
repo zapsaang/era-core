@@ -17,18 +17,15 @@ use tempfile::TempDir;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FailureMode {
-    None,
-    /// Fail every write/sync after the first truncate (simulating process death right after truncate).
-    PermanentAfterTruncate,
-    /// Fail only the first append after truncate, allowing rollback writes to succeed.
-    TransientOnceAfterTruncate,
+    /// Fail on sync inside staged writer before atomic commit.
+    FailSyncOnStaged,
+    /// Fail on atomic rename_replace during commit.
+    FailRenameReplace,
 }
 
 #[derive(Default)]
 struct FaultState {
     mode: Option<FailureMode>,
-    truncate_seen: bool,
-    transient_fired: bool,
     ops: Vec<String>,
 }
 
@@ -49,8 +46,6 @@ impl RecordingFaultBackend {
     fn set_mode(&self, mode: FailureMode) {
         let mut guard = self.state.lock().unwrap();
         guard.mode = Some(mode);
-        guard.truncate_seen = false;
-        guard.transient_fired = false;
     }
 
     fn clear_ops(&self) {
@@ -65,26 +60,18 @@ impl RecordingFaultBackend {
 struct RecordingFaultWriter {
     inner: LocalStorageWriter,
     state: Arc<Mutex<FaultState>>,
+    is_staged: bool,
 }
 
 impl RecordingFaultWriter {
-    fn should_fail_after_truncate(&self, is_append: bool) -> bool {
-        let mut guard = self.state.lock().unwrap();
-        if !guard.truncate_seen {
+    fn should_fail_staged_sync(&self) -> bool {
+        if !self.is_staged {
             return false;
         }
-        match guard.mode.unwrap_or(FailureMode::None) {
-            FailureMode::None => false,
-            FailureMode::PermanentAfterTruncate => true,
-            FailureMode::TransientOnceAfterTruncate => {
-                if is_append && !guard.transient_fired {
-                    guard.transient_fired = true;
-                    true
-                } else {
-                    false
-                }
-            }
-        }
+        matches!(
+            self.state.lock().unwrap().mode,
+            Some(FailureMode::FailSyncOnStaged)
+        )
     }
 }
 
@@ -96,11 +83,6 @@ impl StorageWriter for RecordingFaultWriter {
             .unwrap()
             .ops
             .push(format!("append:{}", data.len()));
-        if self.should_fail_after_truncate(true) {
-            return Err(EraError::Io(std::io::Error::other(
-                "injected append failure after truncate",
-            )));
-        }
         self.inner.append(data).await
     }
 
@@ -110,19 +92,14 @@ impl StorageWriter for RecordingFaultWriter {
             .unwrap()
             .ops
             .push(format!("write_at:{offset}:{}", data.len()));
-        if self.should_fail_after_truncate(false) {
-            return Err(EraError::Io(std::io::Error::other(
-                "injected write_at failure after truncate",
-            )));
-        }
         self.inner.write_at(offset, data).await
     }
 
     async fn sync(&mut self) -> Result<()> {
         self.state.lock().unwrap().ops.push("sync".to_string());
-        if self.should_fail_after_truncate(false) {
+        if self.should_fail_staged_sync() {
             return Err(EraError::Io(std::io::Error::other(
-                "injected sync failure after truncate",
+                "injected sync failure on staged writer",
             )));
         }
         self.inner.sync().await
@@ -130,11 +107,6 @@ impl StorageWriter for RecordingFaultWriter {
 
     async fn sync_data(&mut self) -> Result<()> {
         self.state.lock().unwrap().ops.push("sync_data".to_string());
-        if self.should_fail_after_truncate(false) {
-            return Err(EraError::Io(std::io::Error::other(
-                "injected sync_data failure after truncate",
-            )));
-        }
         self.inner.sync_data().await
     }
 
@@ -148,15 +120,21 @@ impl StorageWriter for RecordingFaultWriter {
             .unwrap()
             .ops
             .push(format!("truncate:{size}"));
-        let res = self.inner.truncate(size).await;
-        if res.is_ok() {
-            self.state.lock().unwrap().truncate_seen = true;
-        }
-        res
+        self.inner.truncate(size).await
     }
 
     async fn close(self) -> Result<()> {
         self.state.lock().unwrap().ops.push("close".to_string());
+        if self.is_staged
+            && matches!(
+                self.state.lock().unwrap().mode,
+                Some(FailureMode::FailRenameReplace)
+            )
+        {
+            return Err(EraError::Io(std::io::Error::other(
+                "injected rename_replace failure on staged commit",
+            )));
+        }
         self.inner.close().await
     }
 
@@ -180,6 +158,7 @@ impl StorageBackend for RecordingFaultBackend {
         Ok(RecordingFaultWriter {
             inner,
             state: Arc::clone(&self.state),
+            is_staged: false,
         })
     }
 
@@ -188,6 +167,7 @@ impl StorageBackend for RecordingFaultBackend {
         Ok(RecordingFaultWriter {
             inner,
             state: Arc::clone(&self.state),
+            is_staged: false,
         })
     }
 
@@ -197,6 +177,14 @@ impl StorageBackend for RecordingFaultBackend {
             .unwrap()
             .ops
             .push("rename_replace".to_string());
+        if matches!(
+            self.state.lock().unwrap().mode,
+            Some(FailureMode::FailRenameReplace)
+        ) {
+            return Err(EraError::Io(std::io::Error::other(
+                "injected rename_replace failure",
+            )));
+        }
         self.inner.rename_replace(from, to).await
     }
 
@@ -210,6 +198,7 @@ impl StorageBackend for RecordingFaultBackend {
         Ok(RecordingFaultWriter {
             inner,
             state: Arc::clone(&self.state),
+            is_staged: true,
         })
     }
 
@@ -218,6 +207,7 @@ impl StorageBackend for RecordingFaultBackend {
         Ok(RecordingFaultWriter {
             inner,
             state: Arc::clone(&self.state),
+            is_staged: false,
         })
     }
 
@@ -326,21 +316,23 @@ async fn permanent_failure_after_truncate_leaves_volume_openable_at_retained_end
         .await
         .unwrap();
 
-    backend.set_mode(FailureMode::PermanentAfterTruncate);
+    backend.set_mode(FailureMode::FailSyncOnStaged);
     let err = writer.finalize().await.unwrap_err();
     assert!(
         matches!(err, EraError::Io(_)),
         "expected Io error, got {err:?}"
     );
 
-    // Even if the process crashes permanently right after truncate, the backup footer
-    // at offset 4096 was updated before truncate so the volume remains openable.
+    // Failed staged finalize must never truncate or overwrite the live volume.
     let reopened = VolumeReader::open(&backend, Path::new("perm.era"))
         .await
-        .expect("volume must remain openable when finalize fails permanently after truncate");
+        .expect("volume must remain openable when finalize fails");
     let reopened_footer = reopened.footer().expect("reopened volume must have footer");
-    assert_eq!(reopened_footer.data_end_offset(), retained_end);
-    assert_eq!(reopened_footer.block_count(), 1);
+    assert!(!reopened.footer_recovered_from_backup());
+    assert_eq!(reopened_footer.data_end_offset(), footer.data_end_offset());
+    assert_eq!(reopened_footer.block_count(), footer.block_count());
+    assert_eq!(reopened_footer.catalog_offset(), footer.catalog_offset());
+    assert_eq!(reopened_footer.catalog_size(), footer.catalog_size());
 }
 
 #[tokio::test]
@@ -371,7 +363,7 @@ async fn transient_failure_after_truncate_rolls_back_to_byte_identical_volume() 
         .await
         .unwrap();
 
-    backend.set_mode(FailureMode::TransientOnceAfterTruncate);
+    backend.set_mode(FailureMode::FailRenameReplace);
     let err = writer.finalize().await.unwrap_err();
     assert!(
         matches!(err, EraError::Io(_)),
@@ -381,12 +373,12 @@ async fn transient_failure_after_truncate_rolls_back_to_byte_identical_volume() 
     let after_bytes = std::fs::read(temp.path().join("transient.era")).unwrap();
     assert_eq!(
         after_bytes, original_bytes,
-        "transient finalize error after truncate must roll back to exact original bytes"
+        "failed rename_replace during finalize must preserve exact original bytes"
     );
 
     let reopened = VolumeReader::open(&backend, Path::new("transient.era"))
         .await
-        .expect("rolled-back volume must reopen cleanly");
+        .expect("live volume must reopen cleanly");
     assert!(!reopened.footer_recovered_from_backup());
     assert_eq!(
         reopened.footer().unwrap().data_end_offset(),
@@ -537,4 +529,51 @@ async fn staged_append_uses_disk_spool_with_zero_heap_buffer_and_sync_data_persi
         .await
         .expect("finalized spooled append volume must open cleanly");
     assert_eq!(reopened.footer().unwrap().block_count(), 3);
+}
+
+#[tokio::test]
+async fn append_session_never_mutates_or_truncates_live_volume_before_commit() {
+    let temp = TempDir::new().unwrap();
+    let backend = RecordingFaultBackend::new(temp.path());
+    let (header, _retained_end) = create_initial_volume(&backend, "cow_perm.era").await;
+    let baseline_bytes = std::fs::read(temp.path().join("cow_perm.era")).unwrap();
+
+    let reader = VolumeReader::open(&backend, Path::new("cow_perm.era"))
+        .await
+        .unwrap();
+    let footer = reader.footer().unwrap().clone();
+    drop(reader);
+
+    backend.clear_ops();
+    let mut writer =
+        VolumeWriter::open_append(&backend, Path::new("cow_perm.era"), header, &footer)
+            .await
+            .unwrap();
+    writer
+        .write_canonical_block(&test_block(2, 0x99, 4096), BlockType::Data)
+        .await
+        .unwrap();
+
+    backend.set_mode(FailureMode::FailSyncOnStaged);
+    let finalize_res = writer.finalize().await;
+    assert!(finalize_res.is_err());
+    assert!(backend.ops().iter().any(|op| op == "create_staged_replace"));
+
+    assert!(
+        !backend.ops().iter().any(|op| op.starts_with("truncate:")),
+        "COW append must never invoke truncate on the volume: {:?}",
+        backend.ops()
+    );
+    assert_eq!(
+        std::fs::read(temp.path().join("cow_perm.era")).unwrap(),
+        baseline_bytes,
+        "failed finalize must preserve byte-identical live volume with intact catalog/index/manifest"
+    );
+    let reopened = VolumeReader::open(&backend, Path::new("cow_perm.era"))
+        .await
+        .unwrap();
+    assert!(!reopened.footer_recovered_from_backup());
+    let reopened_footer = reopened.footer().unwrap();
+    assert_eq!(reopened_footer.catalog_offset(), footer.catalog_offset());
+    assert_eq!(reopened_footer.catalog_size(), footer.catalog_size());
 }
