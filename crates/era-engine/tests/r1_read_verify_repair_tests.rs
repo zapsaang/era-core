@@ -205,6 +205,20 @@ async fn r1_11_r3_007_embedded_index_commitment_checked_and_damage_reports_degra
             "verify must report Degraded when Volume 0 embedded index is corrupted, got {:?}",
             stats.archive_health
         );
+        drop(reader);
+
+        repair_archive(&archive_path, PASSWORD, RepairOptions::default())
+            .await
+            .expect("repair_archive must restore Volume 0 embedded index from sibling volume 1");
+
+        let mut repaired_reader = ArchiveReader::open(&archive_path, PASSWORD).await.unwrap();
+        let repaired_stats = repaired_reader.verify().await.unwrap();
+        assert!(
+            repaired_stats.archive_health.is_healthy()
+                && repaired_stats.warnings.is_empty()
+                && repaired_stats.errors.is_empty(),
+            "verify after embedded index repair must be Healthy with zero warnings/errors, got {repaired_stats:?}"
+        );
     }
 }
 

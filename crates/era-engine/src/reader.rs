@@ -44,7 +44,7 @@ const INTERNAL_META_PREFIX: &str = ".era/meta/";
 const MAX_DECLARED_FILE_SIZE: u64 = 100 * 1024 * 1024 * 1024;
 
 mod catalog_repair;
-pub(crate) use catalog_repair::{CatalogRepair, ManifestRepair};
+pub(crate) use catalog_repair::{CatalogRepair, IndexRepair, ManifestRepair};
 
 const MAX_SHARD_SIZE: u64 = 16 * 1024 * 1024;
 pub(crate) const MAX_CATALOG_PLAINTEXT_SIZE: u64 = 1024 * 1024 * 1024;

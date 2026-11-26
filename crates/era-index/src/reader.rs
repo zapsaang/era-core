@@ -1094,6 +1094,18 @@ impl IndexReader {
         self.meta.pages().len()
     }
 
+    /// Return read-only access to the recovered L1 `MetaIndex`.
+    #[must_use]
+    pub fn meta(&self) -> &MetaIndex {
+        &self.meta
+    }
+
+    /// Return a recovered embedded L2 `IndexPage` by block ID, if loaded.
+    #[must_use]
+    pub fn page(&self, block_id: BlockId) -> Option<&IndexPage> {
+        self.embedded_pages.get(&block_id).map(|p| p.as_ref())
+    }
+
     pub fn archive_id(&self) -> &[u8; 16] {
         &self.archive_id
     }

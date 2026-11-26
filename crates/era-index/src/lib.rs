@@ -581,6 +581,24 @@ impl MetaIndex {
             .map(|bytes| bytes.to_vec())
             .map_err(|e| EraError::Serialization(e.to_string()))
     }
+
+    /// Return a copy with updated volume-local page `physical_offset`s.
+    ///
+    /// Preserves all page ranges, block IDs, encrypted sizes, and Bloom filter bytes.
+    pub fn with_rebased_offsets(&self, offsets: &[u64]) -> era_common::Result<Self> {
+        if offsets.len() != self.pages.len() {
+            return Err(EraError::InvalidFormat(format!(
+                "Rebased offset count {} does not match MetaIndex page count {}",
+                offsets.len(),
+                self.pages.len()
+            )));
+        }
+        let mut rebased = self.clone();
+        for (page, offset) in rebased.pages.iter_mut().zip(offsets.iter().copied()) {
+            page.physical_offset = offset;
+        }
+        Ok(rebased)
+    }
 }
 
 impl Default for MetaIndex {
@@ -705,6 +723,29 @@ mod tests {
         assert_ne!(
             meta0.commitment_bytes().unwrap(),
             meta_diff.commitment_bytes().unwrap()
+        );
+    }
+
+    #[test]
+    fn test_meta_index_with_rebased_offsets_and_length_mismatch() {
+        let mut meta = MetaIndex::new();
+        meta.add_page(test_hash(0), test_hash(99), BlockId::new(0), 4224, 512)
+            .unwrap();
+        meta.add_page(test_hash(100), test_hash(199), BlockId::new(1), 5000, 768)
+            .unwrap();
+
+        let err = meta
+            .with_rebased_offsets(&[16384])
+            .expect_err("mismatched offset count must fail");
+        assert!(matches!(err, EraError::InvalidFormat(_)));
+
+        let rebased = meta.with_rebased_offsets(&[16384, 24576]).unwrap();
+        assert_eq!(rebased.pages()[0].physical_offset(), 16384);
+        assert_eq!(rebased.pages()[1].physical_offset(), 24576);
+        assert_eq!(
+            rebased.commitment_bytes().unwrap(),
+            meta.commitment_bytes().unwrap(),
+            "rebasing physical offsets must preserve canonical commitment_bytes"
         );
     }
 }

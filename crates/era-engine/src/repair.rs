@@ -17,7 +17,8 @@
 
 use crate::erasure_scan::{read_matrix_shard_header, MatrixScanGeometry};
 use crate::reader::{
-    ArchiveHealthStatus, ArchiveReader, CatalogRepair, DiscoveredVolumes, ManifestRepair,
+    ArchiveHealthStatus, ArchiveReader, CatalogRepair, DiscoveredVolumes, IndexRepair,
+    ManifestRepair,
 };
 use bytes::Bytes;
 use era_codec::{ErasureCoder, ErasureConfig};
@@ -1456,6 +1457,23 @@ async fn apply_manifest_repair(
     apply_metadata_repair(path, repair.offset, Bytes::from(repair.bytes)).await
 }
 
+async fn apply_index_repair(
+    path: &Path,
+    repair: IndexRepair,
+    options: &RepairOptions,
+    cancel_flag: &Arc<AtomicBool>,
+) -> Result<()> {
+    if options.dry_run {
+        info!(
+            "Dry run: would restore the embedded index replica in {}",
+            path.display()
+        );
+        return Ok(());
+    }
+    check_cancelled(cancel_flag, "embedded index replica repair")?;
+    apply_metadata_repair(path, repair.offset, Bytes::from(repair.bytes)).await
+}
+
 async fn apply_metadata_repair(path: &Path, offset: u64, bytes: Bytes) -> Result<()> {
     let path = path.to_path_buf();
     tokio::task::spawn_blocking(move || -> Result<()> {
@@ -1599,11 +1617,15 @@ async fn repair_archive_matrix_with_providers(
     let has_manifest = volume_readers
         .iter()
         .any(|reader| reader.footer().is_some_and(Footer::has_manifest));
+    let has_index = volume_readers
+        .iter()
+        .any(|reader| reader.footer().is_some_and(Footer::has_index));
     if erasure_config.is_none()
         && !header_repair_needed
         && !footer_repair_needed
         && !has_catalog
         && !has_manifest
+        && !has_index
     {
         return Err(EraError::ErasureError(
             "Archive does not use erasure coding".into(),
@@ -1615,10 +1637,12 @@ async fn repair_archive_matrix_with_providers(
     let mut footer_repairs = Vec::new();
     let mut catalog_repairs = Vec::new();
     let mut manifest_repairs = Vec::new();
+    let mut index_repairs = Vec::new();
     let mut authenticated_committed_ends = None;
     let mut verify_stats = None;
     let (session, volume_key) =
-        if header_repair_needed || footer_repair_needed || has_catalog || has_manifest {
+        if header_repair_needed || footer_repair_needed || has_catalog || has_manifest || has_index
+        {
             let mut archive = ArchiveReader::open_with_providers(path, _providers).await?;
             authenticated_committed_ends = archive
                 .manifest()
@@ -1649,11 +1673,21 @@ async fn repair_archive_matrix_with_providers(
                     })?;
                 manifest_repairs.push((index, repair));
             }
+            for repair in archive.plan_index_repairs().await? {
+                let index = volume_indices
+                    .iter()
+                    .position(|&index| index == usize::from(repair.sequence))
+                    .ok_or_else(|| {
+                        EraError::IntegrityError("Embedded index repair volume not found".into())
+                    })?;
+                index_repairs.push((index, repair));
+            }
             if erasure_config.is_none() {
                 if header_repairs.is_empty()
                     && footer_repairs.is_empty()
                     && catalog_repairs.is_empty()
                     && manifest_repairs.is_empty()
+                    && index_repairs.is_empty()
                 {
                     return Err(EraError::ErasureError(
                         "Archive does not use erasure coding".into(),
@@ -1706,6 +1740,9 @@ async fn repair_archive_matrix_with_providers(
     }
     for (index, repair) in manifest_repairs {
         apply_manifest_repair(&volume_paths[index], repair, &options, &cancel_flag).await?;
+    }
+    for (index, repair) in index_repairs {
+        apply_index_repair(&volume_paths[index], repair, &options, &cancel_flag).await?;
     }
 
     let Some(erasure_config) = erasure_config else {
