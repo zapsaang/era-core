@@ -29,13 +29,13 @@ impl TryFrom<proto::ArchiveConfig> for ArchiveConfig {
                 .ok_or_else(|| {
                     crate::EraError::CorruptedHeader("Missing compression config".into())
                 })?
-                .into(),
+                .try_into()?,
             encryption: proto
                 .encryption
                 .ok_or_else(|| {
                     crate::EraError::CorruptedHeader("Missing encryption config".into())
                 })?
-                .into(),
+                .try_into()?,
             volume: proto
                 .volume
                 .ok_or_else(|| crate::EraError::CorruptedHeader("Missing volume config".into()))?
@@ -43,7 +43,7 @@ impl TryFrom<proto::ArchiveConfig> for ArchiveConfig {
             block: proto
                 .block
                 .ok_or_else(|| crate::EraError::CorruptedHeader("Missing block config".into()))?
-                .into(),
+                .try_into()?,
             erasure: proto.erasure.map(TryInto::try_into).transpose()?,
             distribution: proto
                 .distribution
@@ -54,7 +54,7 @@ impl TryFrom<proto::ArchiveConfig> for ArchiveConfig {
             chunking: proto
                 .chunking
                 .ok_or_else(|| crate::EraError::CorruptedHeader("Missing chunking config".into()))?
-                .into(),
+                .try_into()?,
             packing: proto
                 .packing
                 .ok_or_else(|| crate::EraError::CorruptedHeader("Missing packing config".into()))?
@@ -76,16 +76,29 @@ impl From<CompressionConfig> for proto::CompressionConfig {
     }
 }
 
-impl From<proto::CompressionConfig> for CompressionConfig {
-    fn from(proto: proto::CompressionConfig) -> Self {
-        Self {
-            algorithm: match proto.algorithm() {
+impl TryFrom<proto::CompressionConfig> for CompressionConfig {
+    type Error = crate::EraError;
+
+    fn try_from(proto: proto::CompressionConfig) -> Result<Self, Self::Error> {
+        let alg =
+            proto::compression_config::Algorithm::try_from(proto.algorithm).map_err(|_| {
+                crate::EraError::CorruptedHeader(format!(
+                    "Unknown CompressionAlgorithm value: {}",
+                    proto.algorithm
+                ))
+            })?;
+        let parsed = Self {
+            algorithm: match alg {
                 proto::compression_config::Algorithm::None => CompressionAlgorithm::None,
                 proto::compression_config::Algorithm::Zstd => CompressionAlgorithm::Zstd,
                 proto::compression_config::Algorithm::Lz4 => CompressionAlgorithm::LZ4,
             },
             level: proto.level,
-        }
+        };
+        parsed
+            .validate()
+            .map_err(|e| crate::EraError::CorruptedHeader(e.to_string()))?;
+        Ok(parsed)
     }
 }
 
@@ -104,10 +117,18 @@ impl From<EncryptionConfig> for proto::EncryptionConfig {
     }
 }
 
-impl From<proto::EncryptionConfig> for EncryptionConfig {
-    fn from(proto: proto::EncryptionConfig) -> Self {
-        Self {
-            algorithm: match proto.algorithm() {
+impl TryFrom<proto::EncryptionConfig> for EncryptionConfig {
+    type Error = crate::EraError;
+
+    fn try_from(proto: proto::EncryptionConfig) -> Result<Self, Self::Error> {
+        let alg = proto::encryption_config::Algorithm::try_from(proto.algorithm).map_err(|_| {
+            crate::EraError::CorruptedHeader(format!(
+                "Unknown EncryptionAlgorithm value: {}",
+                proto.algorithm
+            ))
+        })?;
+        Ok(Self {
+            algorithm: match alg {
                 proto::encryption_config::Algorithm::None => EncryptionAlgorithm::None,
                 proto::encryption_config::Algorithm::Xchacha20poly1305 => {
                     EncryptionAlgorithm::XChaCha20Poly1305
@@ -115,7 +136,7 @@ impl From<proto::EncryptionConfig> for EncryptionConfig {
             },
             kdf_memory_cost: proto.kdf_memory_cost,
             kdf_time_cost: proto.kdf_time_cost,
-        }
+        })
     }
 }
 
@@ -147,11 +168,17 @@ impl From<BlockConfig> for proto::BlockConfig {
     }
 }
 
-impl From<proto::BlockConfig> for BlockConfig {
-    fn from(proto: proto::BlockConfig) -> Self {
-        Self {
+impl TryFrom<proto::BlockConfig> for BlockConfig {
+    type Error = crate::EraError;
+
+    fn try_from(proto: proto::BlockConfig) -> Result<Self, Self::Error> {
+        let parsed = Self {
             target_size: proto.target_size as usize,
-        }
+        };
+        parsed
+            .validate()
+            .map_err(|e| crate::EraError::CorruptedHeader(e.to_string()))?;
+        Ok(parsed)
     }
 }
 
@@ -167,14 +194,16 @@ impl From<ErasureCodeConfig> for proto::ErasureCodeConfig {
 impl TryFrom<proto::ErasureCodeConfig> for ErasureCodeConfig {
     type Error = crate::EraError;
     fn try_from(proto: proto::ErasureCodeConfig) -> Result<Self, Self::Error> {
-        Ok(Self {
+        let parsed = Self {
             data_shards: u8::try_from(proto.data_shards).map_err(|_| {
                 crate::EraError::InvalidConfig("data_shards out of range (max 255)".into())
             })?,
             parity_shards: u8::try_from(proto.parity_shards).map_err(|_| {
                 crate::EraError::InvalidConfig("parity_shards out of range (max 255)".into())
             })?,
-        })
+        };
+        parsed.validate()?;
+        Ok(parsed)
     }
 }
 
@@ -286,7 +315,14 @@ impl TryFrom<proto::BlockLocation> for BlockLocation {
         let volume_id = crate::types::VolumeId(uuid);
 
         let shard_layout = match proto.erasure_info {
-            None => crate::types::ShardLayout::Single,
+            None => {
+                if !proto.shard_offsets.is_empty() || !proto.shard_volumes.is_empty() {
+                    return Err(crate::EraError::Deserialization(
+                        "Single BlockLocation must not carry shard_offsets or shard_volumes".into(),
+                    ));
+                }
+                crate::types::ShardLayout::Single
+            }
             Some(ei) => {
                 const MAX_SHARDS: usize = 256;
                 if proto.shard_offsets.len() > MAX_SHARDS {
@@ -322,8 +358,18 @@ impl TryFrom<proto::BlockLocation> for BlockLocation {
                         shard_volumes.len()
                     )));
                 }
+                let info: ErasureBlockInfo = ei.try_into()?;
+                let expected_siblings =
+                    usize::from(info.data_shards) + usize::from(info.parity_shards) - 1;
+                if !proto.shard_offsets.is_empty() && proto.shard_offsets.len() != expected_siblings
+                {
+                    return Err(crate::EraError::Deserialization(format!(
+                        "shard_offsets length ({}) must be 0 or total_shards - 1 ({expected_siblings})",
+                        proto.shard_offsets.len()
+                    )));
+                }
                 crate::types::ShardLayout::Erasure {
-                    info: ei.try_into()?,
+                    info,
                     shard_offsets: proto.shard_offsets,
                     shard_volumes,
                 }
@@ -425,8 +471,16 @@ impl TryFrom<proto::MatrixDistributionConfig> for MatrixDistributionConfig {
             })?),
         };
 
+        let strategy = proto::matrix_distribution_config::Strategy::try_from(proto.strategy)
+            .map_err(|_| {
+                crate::EraError::CorruptedHeader(format!(
+                    "Unknown MatrixDistributionStrategy value: {}",
+                    proto.strategy
+                ))
+            })?;
+
         Ok(Self {
-            strategy: match proto.strategy() {
+            strategy: match strategy {
                 proto::matrix_distribution_config::Strategy::RotatingOffset => {
                     MatrixDistributionStrategy::RotatingOffset
                 }
@@ -462,13 +516,22 @@ impl From<ChunkingConfig> for proto::ChunkingConfig {
     }
 }
 
-impl From<proto::ChunkingConfig> for ChunkingConfig {
-    fn from(proto: proto::ChunkingConfig) -> Self {
-        Self {
+impl TryFrom<proto::ChunkingConfig> for ChunkingConfig {
+    type Error = crate::EraError;
+
+    fn try_from(proto: proto::ChunkingConfig) -> Result<Self, Self::Error> {
+        let level = proto::chunking_config::NormalizationLevel::try_from(proto.normalization_level)
+            .map_err(|_| {
+                crate::EraError::CorruptedHeader(format!(
+                    "Unknown Chunking NormalizationLevel value: {}",
+                    proto.normalization_level
+                ))
+            })?;
+        let parsed = Self {
             min_size: proto.min_size as usize,
             avg_size: proto.avg_size as usize,
             max_size: proto.max_size as usize,
-            normalization_level: match proto.normalization_level() {
+            normalization_level: match level {
                 proto::chunking_config::NormalizationLevel::NormalizationLevel0 => {
                     NormalizationLevel::Level0
                 }
@@ -483,7 +546,11 @@ impl From<proto::ChunkingConfig> for ChunkingConfig {
                 }
             },
             rolling_hash_seed: proto.rolling_hash_seed,
-        }
+        };
+        parsed
+            .validate()
+            .map_err(|e| crate::EraError::CorruptedHeader(e.to_string()))?;
+        Ok(parsed)
     }
 }
 
@@ -647,5 +714,108 @@ mod tests {
                 "{err:?}"
             );
         }
+    }
+
+    #[test]
+    fn erasure_code_config_rejects_zero_and_excess_total_shards() {
+        for (data_shards, parity_shards) in [(0u32, 2u32), (4, 0), (200, 56)] {
+            let err = ErasureCodeConfig::try_from(proto::ErasureCodeConfig {
+                data_shards,
+                parity_shards,
+            })
+            .expect_err("invalid ErasureCodeConfig must be rejected");
+            assert!(
+                matches!(err, crate::EraError::InvalidConfig(_)),
+                "expected InvalidConfig, got: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn archive_config_rejects_unknown_enum_discriminants_instead_of_downgrading() {
+        let valid_proto = proto::ArchiveConfig::from(ArchiveConfig::default());
+
+        let mut bad_enc = valid_proto.clone();
+        bad_enc.encryption.as_mut().unwrap().algorithm = 99;
+        assert!(
+            ArchiveConfig::try_from(bad_enc).is_err(),
+            "unknown encryption algorithm must not silently downgrade to None"
+        );
+
+        let mut bad_comp = valid_proto.clone();
+        bad_comp.compression.as_mut().unwrap().algorithm = 99;
+        assert!(
+            ArchiveConfig::try_from(bad_comp).is_err(),
+            "unknown compression algorithm must not silently downgrade to None"
+        );
+
+        let mut bad_dist = valid_proto.clone();
+        bad_dist.distribution.as_mut().unwrap().strategy = 99;
+        assert!(
+            ArchiveConfig::try_from(bad_dist).is_err(),
+            "unknown distribution strategy must not silently downgrade"
+        );
+
+        let mut bad_chunk = valid_proto;
+        bad_chunk.chunking.as_mut().unwrap().normalization_level = 99;
+        assert!(
+            ArchiveConfig::try_from(bad_chunk).is_err(),
+            "unknown normalization_level must not silently downgrade"
+        );
+    }
+
+    #[test]
+    fn block_location_rejects_single_with_shards_and_erasure_wrong_shard_count() {
+        let single_with_shards = proto::BlockLocation {
+            volume_id: vec![0x11; 16],
+            slot_index: 0,
+            physical_offset: 4224,
+            encrypted_size: 128,
+            erasure_info: None,
+            shard_offsets: vec![4224],
+            shard_volumes: vec![0],
+        };
+        assert!(
+            BlockLocation::try_from(single_with_shards).is_err(),
+            "Single BlockLocation with non-empty shard_offsets/volumes must be rejected"
+        );
+
+        let erasure_wrong_count = proto::BlockLocation {
+            volume_id: vec![0x11; 16],
+            slot_index: 0,
+            physical_offset: 4224,
+            encrypted_size: 128,
+            erasure_info: Some(proto::ErasureBlockInfo {
+                data_shards: 4,
+                parity_shards: 2,
+                shard_size: 256,
+                original_len: 1024,
+            }),
+            shard_offsets: vec![4224, 4500],
+            shard_volumes: vec![1, 2],
+        };
+        assert!(
+            BlockLocation::try_from(erasure_wrong_count).is_err(),
+            "Erasure BlockLocation with partial non-zero sibling shard count must be rejected"
+        );
+    }
+
+    #[test]
+    fn archive_config_rejects_invalid_block_and_chunking_bounds() {
+        let valid_proto = proto::ArchiveConfig::from(ArchiveConfig::default());
+
+        let mut zero_block = valid_proto.clone();
+        zero_block.block.as_mut().unwrap().target_size = 0;
+        assert!(ArchiveConfig::try_from(zero_block).is_err());
+
+        let mut inverted_chunk = valid_proto.clone();
+        let ch = inverted_chunk.chunking.as_mut().unwrap();
+        ch.min_size = 65536;
+        ch.avg_size = 4096;
+        assert!(ArchiveConfig::try_from(inverted_chunk).is_err());
+
+        let mut bad_zstd = valid_proto;
+        bad_zstd.compression.as_mut().unwrap().level = 99;
+        assert!(ArchiveConfig::try_from(bad_zstd).is_err());
     }
 }

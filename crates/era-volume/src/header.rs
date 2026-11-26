@@ -333,6 +333,12 @@ impl SuperHeader {
                     t
                 )));
             }
+            if t > u32::from(u8::MAX) {
+                return Err(era_common::EraError::InvalidConfig(format!(
+                    "Invalid threshold: {} (maximum 255)",
+                    t
+                )));
+            }
             // IS31-01: Threshold must not exceed recipient count (T-of-N requires T <= N)
             let t_usize = usize::try_from(t).map_err(|_| {
                 era_common::EraError::InvalidConfig(format!("Threshold {} overflows usize", t))
@@ -344,6 +350,18 @@ impl SuperHeader {
                     recipients.len()
                 )));
             }
+        }
+        // Validate EncryptedVolumeKey ciphertext length symmetrically with TryFrom
+        const MIN_EVK_CIPHERTEXT_SIZE: usize = 16;
+        if encrypted_volume_key.ciphertext.len() < MIN_EVK_CIPHERTEXT_SIZE
+            || encrypted_volume_key.ciphertext.len() > MAX_EVK_CIPHERTEXT_SIZE
+        {
+            return Err(era_common::EraError::InvalidConfig(format!(
+                "Invalid EVK ciphertext length: {} bytes (expected {}..={})",
+                encrypted_volume_key.ciphertext.len(),
+                MIN_EVK_CIPHERTEXT_SIZE,
+                MAX_EVK_CIPHERTEXT_SIZE
+            )));
         }
         // CB25-02: Validate each recipient slot's field bounds at construction time
         for (i, slot) in recipients.iter().enumerate() {
@@ -881,6 +899,12 @@ impl TryFrom<proto::SuperHeader> for SuperHeader {
                         proto.threshold
                     )));
                 }
+                if proto.threshold > u32::from(u8::MAX) {
+                    return Err(era_common::EraError::CorruptedHeader(format!(
+                        "Invalid threshold: {} (maximum 255)",
+                        proto.threshold
+                    )));
+                }
                 AccessPolicy::Threshold(proto.threshold)
             }
         };
@@ -1227,5 +1251,54 @@ mod tests {
             vec![0xCD; 24],
         );
         assert!(min_key.validate().is_ok(), "Exactly 24 bytes should pass");
+    }
+
+    #[test]
+    fn super_header_rejects_threshold_above_255_and_invalid_evk_at_construction() {
+        let recipients_256 = vec![mock_recipient(); MAX_RECIPIENTS];
+        let err = SuperHeader::new(
+            ArchiveId::new(),
+            recipients_256.clone(),
+            ArchiveConfig::default(),
+            [0u8; 16],
+            mock_encrypted_vk(),
+            AccessPolicy::Threshold(256),
+        )
+        .expect_err("Threshold(256) must be rejected (Shamir supports at most 255)");
+        assert!(
+            matches!(err, era_common::EraError::InvalidConfig(_)),
+            "{err:?}"
+        );
+
+        let valid_255 = SuperHeader::new(
+            ArchiveId::new(),
+            recipients_256,
+            ArchiveConfig::default(),
+            [0u8; 16],
+            mock_encrypted_vk(),
+            AccessPolicy::Threshold(255),
+        )
+        .unwrap();
+        let mut proto = proto::SuperHeader::from(valid_255);
+        proto.threshold = 256;
+        assert!(
+            SuperHeader::try_from(proto).is_err(),
+            "SuperHeader::try_from must reject threshold=256"
+        );
+
+        let empty_evk =
+            EncryptedVolumeKey::new(KeyWrapAlgorithm::XChaCha20Poly1305, [0xAA; 24], Vec::new());
+        assert!(
+            SuperHeader::new(
+                ArchiveId::new(),
+                vec![mock_recipient()],
+                ArchiveConfig::default(),
+                [0u8; 16],
+                empty_evk,
+                AccessPolicy::AnyOfN,
+            )
+            .is_err(),
+            "SuperHeader::new must reject invalid EncryptedVolumeKey length"
+        );
     }
 }

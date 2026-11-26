@@ -271,9 +271,31 @@ impl ErasureCodeConfig {
         }
     }
 
+    /// Validate that shard counts are non-zero and fit within Reed-Solomon's
+    /// 255-shard GF(2^8) maximum.
+    pub fn validate(&self) -> crate::Result<()> {
+        if self.data_shards == 0 {
+            return Err(crate::EraError::InvalidConfig(
+                "Erasure data_shards must be >= 1".into(),
+            ));
+        }
+        if self.parity_shards == 0 {
+            return Err(crate::EraError::InvalidConfig(
+                "Erasure parity_shards must be >= 1".into(),
+            ));
+        }
+        let total = self.total_shards();
+        if total > 255 {
+            return Err(crate::EraError::InvalidConfig(format!(
+                "Total erasure shards ({total}) exceeds maximum 255"
+            )));
+        }
+        Ok(())
+    }
+
     /// Total number of shards
     pub fn total_shards(&self) -> usize {
-        self.data_shards as usize + self.parity_shards as usize
+        usize::from(self.data_shards) + usize::from(self.parity_shards)
     }
 }
 

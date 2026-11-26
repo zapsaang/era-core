@@ -28,7 +28,7 @@ pub fn deserialize_proto<M: Message + Default>(data: &[u8]) -> Result<M> {
 
 /// Deserialize with a custom size limit
 pub fn deserialize_proto_with_limit<M: Message + Default>(data: &[u8], max_size: u64) -> Result<M> {
-    let max_size = max_size as usize;
+    let max_size = usize::try_from(max_size).unwrap_or(usize::MAX);
     if data.len() > max_size {
         return Err(EraError::Deserialization(format!(
             "Data size {} exceeds maximum allowed size {}",

@@ -69,6 +69,87 @@ impl ArchiveConfig {
             ..Default::default()
         }
     }
+
+    /// Validate the full archive configuration envelope across all sub-configs.
+    pub fn validate(&self) -> crate::Result<()> {
+        self.compression.validate()?;
+        self.block.validate()?;
+        self.chunking.validate()?;
+        self.packing.validate()?;
+        if let Some(ec) = self.erasure {
+            ec.validate()?;
+        }
+        Ok(())
+    }
+}
+
+impl CompressionConfig {
+    /// Validate compression algorithm/level bounds.
+    pub fn validate(&self) -> crate::Result<()> {
+        match self.algorithm {
+            CompressionAlgorithm::None => {
+                if !(0..=22).contains(&self.level) {
+                    return Err(crate::EraError::InvalidConfig(format!(
+                        "Compression level {} is out of bounds [0..=22]",
+                        self.level
+                    )));
+                }
+            }
+            CompressionAlgorithm::Zstd => {
+                if !(1..=22).contains(&self.level) {
+                    return Err(crate::EraError::InvalidConfig(format!(
+                        "Zstd compression level {} must be between 1 and 22",
+                        self.level
+                    )));
+                }
+            }
+            CompressionAlgorithm::LZ4 => {
+                if !(1..=12).contains(&self.level) {
+                    return Err(crate::EraError::InvalidConfig(format!(
+                        "LZ4 compression level {} must be between 1 and 12",
+                        self.level
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl BlockConfig {
+    /// Validate target block size.
+    pub fn validate(&self) -> crate::Result<()> {
+        if self.target_size == 0 {
+            return Err(crate::EraError::InvalidConfig(
+                "Block target_size must be >= 1".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl ChunkingConfig {
+    /// Validate FastCDC chunk size ordering and non-zero lower bound.
+    pub fn validate(&self) -> crate::Result<()> {
+        if self.min_size == 0 {
+            return Err(crate::EraError::InvalidConfig(
+                "Chunking min_size must be >= 1".into(),
+            ));
+        }
+        if self.min_size > self.avg_size {
+            return Err(crate::EraError::InvalidConfig(format!(
+                "Chunking min_size ({}) exceeds avg_size ({})",
+                self.min_size, self.avg_size
+            )));
+        }
+        if self.avg_size > self.max_size {
+            return Err(crate::EraError::InvalidConfig(format!(
+                "Chunking avg_size ({}) exceeds max_size ({})",
+                self.avg_size, self.max_size
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// Compression algorithm selection
