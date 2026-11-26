@@ -956,7 +956,6 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
- "tracing",
  "walkdir",
  "xattr",
 ]

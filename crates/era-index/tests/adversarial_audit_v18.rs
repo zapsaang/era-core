@@ -432,21 +432,8 @@ fn v18_f6e_zero_k_num_behavioral() {
 }
 
 // ═══════════════════════════════════════════════════════════════════════
-// V18-F7 (MEDIUM — Performance): finalize() blocks async (documented)
+// V18-F7 (MEDIUM — Performance): finalize() blocks async (documented limitation — requires callback pattern redesign)
 // ═══════════════════════════════════════════════════════════════════════
-
-#[allow(clippy::assertions_on_constants)]
-#[test]
-fn v18_f7_documented_as_known_limitation() {
-    // V18-F7 was analyzed during audit and documented as a known limitation.
-    // The finalize() method performs CPU-heavy work (rkyv serialization +
-    // AEAD encryption) inline on the async runtime. Fixing this requires
-    // restructuring the for_each_sorted_page callback pattern.
-    assert!(
-        true,
-        "V18-F7: Documented as known limitation — requires callback pattern redesign"
-    );
-}
 
 // ═══════════════════════════════════════════════════════════════════════
 // V18-F8 (MEDIUM — DoS): open_readonly caps bloom at 10M entries
@@ -584,20 +571,8 @@ fn v18_f9e_equal_range_accepted() {
 }
 
 // ═══════════════════════════════════════════════════════════════════════
-// V18-F10 (MEDIUM — Performance): ChunkIndex materializes all pages
+// V18-F10 (MEDIUM — Performance): ChunkIndex materializes all pages (documented limitation — requires IndexReader streaming API)
 // ═══════════════════════════════════════════════════════════════════════
-
-#[allow(clippy::assertions_on_constants)]
-#[test]
-fn v18_f10_documented_as_known_limitation() {
-    // V18-F10 was analyzed and documented as a known limitation.
-    // ChunkIndex::finalize() calls read_sorted_pages() which collects all
-    // pages into a Vec. A streaming variant would require IndexReader API changes.
-    assert!(
-        true,
-        "V18-F10: Documented as known limitation — requires IndexReader streaming API"
-    );
-}
 
 // ═══════════════════════════════════════════════════════════════════════
 // V18-F11 (MEDIUM — Robustness): Runtime sorted invariant check

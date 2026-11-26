@@ -257,36 +257,12 @@ fn v17_f2f_for_each_sorted_page_behavioral() {
 }
 
 // ═══════════════════════════════════════════════════════════════════════
-// V17-F3 (MEDIUM — Performance): finalize() memory (documented limitation)
+// V17-F3 (MEDIUM — Performance): finalize() memory (documented limitation — requires VolumeWriter streaming API)
 // ═══════════════════════════════════════════════════════════════════════
 
-#[allow(clippy::assertions_on_constants)]
-#[test]
-fn v17_f3_documented_as_known_limitation() {
-    // V17-F3 was analyzed during audit and documented as a known limitation.
-    // The finalize() method collects all encrypted blocks in memory before writing.
-    // Fixing this requires VolumeWriter API changes (streaming write support).
-    assert!(
-        true,
-        "V17-F3: Documented as known limitation — requires VolumeWriter API change"
-    );
-}
-
 // ═══════════════════════════════════════════════════════════════════════
-// V17-F4 (MEDIUM — Performance): RwLock on read-only reader (documented)
+// V17-F4 (MEDIUM — Performance): RwLock on read-only reader (documented recommendation — Arc<IndexReader> preferred)
 // ═══════════════════════════════════════════════════════════════════════
-
-#[allow(clippy::assertions_on_constants)]
-#[test]
-fn v17_f4_documented_as_recommendation() {
-    // V17-F4 was analyzed and documented as a recommendation.
-    // ChunkIndexReader wraps IndexReader in RwLock, but IndexReader is read-only.
-    // Changing to Arc<IndexReader> would be an API change affecting era-engine.
-    assert!(
-        true,
-        "V17-F4: Documented as recommendation — Arc<IndexReader> preferred"
-    );
-}
 
 // ═══════════════════════════════════════════════════════════════════════
 // V17-F5 (MEDIUM — Robustness): IndexEntry::new warns on length=0
@@ -453,18 +429,24 @@ fn v17_f7c_add_page_behavioral_unique_ids() {
 }
 
 // ═══════════════════════════════════════════════════════════════════════
-// V17-F8 (LOW — Robustness): deserialize_entry_with_buf (documented)
+// V17-F8 (LOW — Robustness): deserialize_entry_with_buf / entry validation
 // ═══════════════════════════════════════════════════════════════════════
 
-#[allow(clippy::assertions_on_constants)]
 #[test]
-fn v17_f8_documented_as_acceptable() {
-    // V17-F8 was analyzed and documented as acceptable.
-    // rkyv check_archived_root validates structural integrity, and field
-    // ranges are only meaningful in block context (validated during extraction).
+fn v17_f8_store_roundtrip_and_zero_length_entry_rejection() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let db_path = dir.path().join("v17_f8.redb");
+    let mut store = era_index::IndexStore::create(&db_path, 64).unwrap();
+    let entry = make_entry(7);
+    store.insert(&entry).unwrap();
+    let loaded = store.get(&test_hash(7)).unwrap().expect("stored entry");
+    assert_eq!(loaded.length(), entry.length());
+    assert_eq!(loaded.offset(), entry.offset());
+
+    let zero_len = IndexEntry::new(test_hash(8), VolumeId::new(), BlockId::new(1), 0, 0);
     assert!(
-        true,
-        "V17-F8: Documented as acceptable — rkyv validation sufficient"
+        zero_len.is_err(),
+        "V17-F8: zero-length IndexEntry must be rejected"
     );
 }
 
@@ -552,16 +534,20 @@ fn v17_f9d_valid_version_still_works() {
 }
 
 // ═══════════════════════════════════════════════════════════════════════
-// V17-F10 (LOW — Robustness): finalize error recovery (non-issue)
+// V17-F10 (LOW — Robustness): builder/store preserves prior state on validation error
 // ═══════════════════════════════════════════════════════════════════════
 
-#[allow(clippy::assertions_on_constants)]
 #[test]
-fn v17_f10_reclassified_as_non_issue() {
-    // V17-F10 was analyzed and determined to be a non-issue.
-    // The ? operator returns early BEFORE the state transition from Building
-    // to Querying, so the builder remains in Building state on failure.
-    assert!(true, "V17-F10: Non-issue — state transition is correct");
+fn v17_f10_builder_preserves_state_when_invalid_entry_rejected() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let db_path = dir.path().join("v17_f10.redb");
+    let mut builder = era_index::IndexBuilder::with_path(&db_path, 1024).unwrap();
+    builder.insert(make_entry(1)).unwrap();
+
+    // Failed construction before insert leaves prior builder entries intact and usable.
+    assert!(IndexEntry::new(test_hash(2), VolumeId::new(), BlockId::new(0), 0, 0).is_err());
+    builder.insert(make_entry(3)).unwrap();
+    assert_eq!(builder.entry_count(), 2);
 }
 
 // ═══════════════════════════════════════════════════════════════════════

@@ -846,14 +846,10 @@ fn test_o1_exclusive_lock_on_same_path() {
 
     // Second open should fail (Redb uses exclusive file lock)
     let result = IndexStore::create(&path, 1024);
-    // Note: behavior depends on OS and Redb version
-    // On Linux with Redb 2.x, this should fail due to exclusive lock
-    if result.is_ok() {
-        eprintln!(
-            "WARNING O1: Two IndexStore instances opened same path without error. \
-             This may indicate missing exclusive locking."
-        );
-    }
+    assert!(
+        result.is_err(),
+        "O1: Redb exclusive lock must reject opening the same path twice simultaneously"
+    );
 }
 
 /// O2: Verify Redb deduplication — same hash inserted twice yields single entry.

@@ -475,14 +475,11 @@ fn h5b_missing_encryption_config_defaults() {
     // Deserialize — with TryFrom, this should return an error
     let result: Result<ArchiveConfig, _> = tampered.try_into();
 
-    // After the fix, stripping encryption config should be rejected
+    // After the fix, stripping encryption config must be rejected
     assert!(
-        result.is_ok() || result.is_err(),
-        "TryFrom should handle missing encryption config"
+        result.is_err(),
+        "TryFrom must reject missing encryption config, got: {result:?}"
     );
-
-    // If it's Ok, check if the restored config has the SAME encryption config as default
-    // If it's Err, the fix is working correctly (rejecting missing required sub-configs)
 }
 
 // ============================================================================

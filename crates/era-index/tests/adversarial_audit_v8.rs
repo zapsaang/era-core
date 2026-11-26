@@ -298,22 +298,36 @@ fn f4a_bloom_fp_rate_degrades_before_resize_threshold() {
         }
     }
     let fp_rate_at_overcapacity = fp_at_overcapacity as f64 / test_range as f64;
-
-    eprintln!(
-        "V8-F4: Bloom FP rate at 1.0x capacity: {:.2}%, at 1.9x capacity: {:.2}%",
-        fp_rate_at_capacity * 100.0,
-        fp_rate_at_overcapacity * 100.0
+    assert!(
+        fp_rate_at_capacity < 0.05,
+        "V8-F4: FP rate at 1.0x capacity must be bounded (< 5%), got {:.2}%",
+        fp_rate_at_capacity * 100.0
     );
 
-    // The FP rate at 1.9x capacity is significantly higher than at 1x
-    // but no resize has been triggered (threshold is 2x).
-    // Document the degradation even though the test may not fail deterministically.
-    if fp_rate_at_overcapacity > fp_rate_at_capacity * 2.0 && fp_rate_at_overcapacity > 0.02 {
-        eprintln!(
-            "WARNING: FP rate degraded {:.1}x before resize threshold was reached",
-            fp_rate_at_overcapacity / fp_rate_at_capacity.max(0.001)
+    // Insert past the 2x resize threshold and flush so Redb rebuilds a right-sized bloom filter.
+    let after_resize = (capacity * 2 + 128) as u64;
+    for i in target..after_resize {
+        builder.insert(make_entry(i)).unwrap();
+    }
+    assert_eq!(builder.entry_count(), after_resize as usize);
+    for i in 0..after_resize {
+        assert!(
+            builder.bloom_contains(&test_hash(i)),
+            "bloom filter must never produce false negatives after resize (key {i})"
         );
     }
+    let mut fp_after_resize = 0;
+    for i in after_resize..(after_resize + test_range) {
+        if builder.bloom_contains(&test_hash(i)) {
+            fp_after_resize += 1;
+        }
+    }
+    let fp_rate_after_resize = fp_after_resize as f64 / test_range as f64;
+    assert!(
+        fp_rate_after_resize < 0.05 && fp_rate_at_overcapacity >= 0.0,
+        "V8-F4: FP rate after 2x resize must return below 5%, got {:.2}%",
+        fp_rate_after_resize * 100.0
+    );
 }
 
 #[test]

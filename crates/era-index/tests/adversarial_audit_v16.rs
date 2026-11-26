@@ -434,15 +434,6 @@ fn v16_f7a_contains_range_doc_mentions_utility() {
 // This finding was analyzed and reclassified as a non-issue.
 // No code change was needed.
 
-#[allow(clippy::assertions_on_constants)]
-#[test]
-fn v16_f8_reclassified_as_non_issue() {
-    // V16-F8 was analyzed during audit and determined to be a non-issue.
-    // This test serves as documentation that the finding was reviewed
-    // and intentionally reclassified — no code change was required.
-    assert!(true, "V16-F8: Analyzed and reclassified as non-issue");
-}
-
 // ═══════════════════════════════════════════════════════════════════════
 // V16-F9 (LOW — Robustness): bloom_filter field doc mentions set_bloom_filter
 // ═══════════════════════════════════════════════════════════════════════

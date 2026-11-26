@@ -411,31 +411,24 @@ async fn v9_e6b_bit_flipped_archive() {
     writer.add_file(&src_dir.join("data.txt")).await.unwrap();
     writer.finalize().await.unwrap();
 
-    // Flip a bit in the middle of the archive
+    // Flip a bit inside the encrypted payload of the first data block
     let mut archive_data = fs::read(&archive_path).unwrap();
-    let mid = archive_data.len() / 2;
-    archive_data[mid] ^= 0x01;
+    let flip_offset = usize::try_from(era_volume::DATA_REGION_START).unwrap()
+        + era_common::BlockHeader::SIZE
+        + 24;
+    archive_data[flip_offset] ^= 0x01;
     fs::write(&archive_path, &archive_data).unwrap();
 
     // Opening/extracting should fail or detect corruption
     let result = ArchiveReader::open(&archive_path, "test").await;
-    match result {
-        Ok(mut reader) => {
-            let extract_dir = temp.path().join("extracted");
-            fs::create_dir_all(&extract_dir).unwrap();
-            let extract_result = reader.extract_all(&ExtractOptions::new(&extract_dir)).await;
-            // Extraction should fail due to AEAD authentication failure
-            println!(
-                "V9-E6b: Bit-flipped archive opened but extraction: {:?}",
-                extract_result.is_err()
-            );
-        }
-        Err(e) => {
-            println!(
-                "V9-E6b: Bit-flipped archive correctly rejected on open: {}",
-                e
-            );
-        }
+    if let Ok(mut reader) = result {
+        let extract_dir = temp.path().join("extracted");
+        fs::create_dir_all(&extract_dir).unwrap();
+        let extract_result = reader.extract_all(&ExtractOptions::new(&extract_dir)).await;
+        assert!(
+            extract_result.is_err(),
+            "V9-E6b: Bit-flipped archive opened but extraction unexpectedly succeeded"
+        );
     }
 }
 

@@ -50,6 +50,34 @@ const AUDITED_TESTS: &[(&str, &str)] = &[
         "crates/era-codec/tests/adversarial_audit_v9.rs",
         "v9_d2d_lz4_malformed_input",
     ),
+    (
+        "crates/era-crypto/tests/adversarial_audit_v9.rs",
+        "v9_c6b_hybrid_kem_wrong_key_fails",
+    ),
+    (
+        "crates/era-engine/tests/adversarial_audit_v9.rs",
+        "v9_e6b_bit_flipped_archive",
+    ),
+    (
+        "crates/era-engine/tests/fourth_audit.rs",
+        "h5b_missing_encryption_config_defaults",
+    ),
+    (
+        "crates/era-index/tests/adversarial_audit_v3.rs",
+        "test_o1_exclusive_lock_on_same_path",
+    ),
+    (
+        "crates/era-index/tests/adversarial_audit_v8.rs",
+        "f4a_bloom_fp_rate_degrades_before_resize_threshold",
+    ),
+    (
+        "crates/era-crypto/tests/generate_valid_keys.rs",
+        "generate_valid_keys",
+    ),
+    (
+        "crates/era-crypto/tests/generate_valid_keys.rs",
+        "generate_valid_hybrid_keys",
+    ),
 ];
 
 /// The four matrix-distribution tests that R2-04 found to be self-proving.
@@ -96,53 +124,334 @@ enum FailureChannel {
     Behavioral,
 }
 
-/// Extract the body of a top-level fn <name> up to the next column-zero closing
-/// brace. The audited test functions are top-level items; this is a meta-gate
-/// heuristic, not a Rust parser.
-fn fn_body<'a>(source: &'a str, name: &str) -> Option<&'a str> {
-    let needle = format!("fn {name}(");
-    let start = source.find(&needle)?;
-    let rest = &source[start..];
-    let end = rest.find("\n}")?;
-    Some(&rest[..end])
+/// Consume a Rust raw string (`r"..."`, `r#"..."#`, `br#"..."#`) starting at `bytes[idx]` (`r` or `b`).
+/// Returns the byte index immediately after the closing delimiter, or `None` if not a raw string.
+fn scan_raw_string(bytes: &[u8], idx: usize) -> Option<usize> {
+    let mut cursor = idx;
+    if bytes.get(cursor) == Some(&b'b') {
+        cursor += 1;
+    }
+    if bytes.get(cursor) != Some(&b'r') {
+        return None;
+    }
+    if idx > 0 && is_identifier_byte(bytes[idx - 1]) {
+        return None;
+    }
+    cursor += 1;
+    let mut hashes = 0usize;
+    while bytes.get(cursor) == Some(&b'#') {
+        hashes += 1;
+        cursor += 1;
+    }
+    if bytes.get(cursor) != Some(&b'"') {
+        return None;
+    }
+    cursor += 1;
+    while cursor < bytes.len() {
+        if bytes[cursor] == b'"' {
+            let mut matched = 0usize;
+            while matched < hashes && bytes.get(cursor + 1 + matched) == Some(&b'#') {
+                matched += 1;
+            }
+            if matched == hashes {
+                return Some(cursor + 1 + hashes);
+            }
+        }
+        cursor += 1;
+    }
+    Some(bytes.len())
 }
 
-/// Remove line comments while preserving line structure. String literals are
-/// skipped so a literal such as "https://" does not truncate the body.
-fn strip_line_comments(body: &str) -> String {
-    let mut code = String::with_capacity(body.len());
-    let mut chars = body.chars().peekable();
-    let mut in_string = false;
+/// Consume a char or byte-char literal (`'a'`, `'\''`, `'\u{1F600}'`, `b'\n'`),
+/// without misclassifying `'a` lifetimes.
+fn scan_char_literal(s: &str, idx: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let quote_idx = if bytes.get(idx) == Some(&b'b') && bytes.get(idx + 1) == Some(&b'\'') {
+        if idx > 0 && is_identifier_byte(bytes[idx - 1]) {
+            return None;
+        }
+        idx + 1
+    } else if bytes.get(idx) == Some(&b'\'') {
+        idx
+    } else {
+        return None;
+    };
+    let rest = &s[quote_idx + 1..];
+    let mut chars = rest.char_indices();
+    let (_, first) = chars.next()?;
+    if first == '\\' {
+        let (_, esc) = chars.next()?;
+        if esc == 'x' {
+            let _ = chars.next()?;
+            let _ = chars.next()?;
+        } else if esc == 'u' {
+            let (_, open) = chars.next()?;
+            if open != '{' {
+                return None;
+            }
+            for (_, ch) in chars.by_ref() {
+                if ch == '}' {
+                    break;
+                }
+            }
+        }
+        let (close_off, close_ch) = chars.next()?;
+        if close_ch == '\'' {
+            return Some(quote_idx + 1 + close_off + 1);
+        }
+        return None;
+    }
+    if first == '\'' || first == '\n' {
+        return None;
+    }
+    let (close_off, close_ch) = chars.next()?;
+    if close_ch == '\'' {
+        return Some(quote_idx + 1 + close_off + 1);
+    }
+    None
+}
+
+fn scan_quoted_string(bytes: &[u8], quote_idx: usize) -> usize {
+    let mut cursor = quote_idx + 1;
     let mut escaped = false;
-    while let Some(character) = chars.next() {
-        if in_string {
-            code.push(character);
-            if escaped {
-                escaped = false;
-            } else if character == '\\' {
-                escaped = true;
-            } else if character == '"' {
-                in_string = false;
+    while cursor < bytes.len() {
+        let b = bytes[cursor];
+        if escaped {
+            escaped = false;
+        } else if b == b'\\' {
+            escaped = true;
+        } else if b == b'"' {
+            return cursor + 1;
+        }
+        cursor += 1;
+    }
+    bytes.len()
+}
+
+fn push_preserving_newlines(out: &mut String, slice: &str) {
+    for ch in slice.chars() {
+        if ch == '\n' {
+            out.push('\n');
+        } else {
+            out.push(' ');
+        }
+    }
+}
+
+/// Rust-aware comment stripper supporting `//`, nested `/* ... */`, char literals,
+/// quoted strings, and raw strings (`r#"..."#`). When `mask_string_bodies` is
+/// `true`, string contents are replaced with spaces (preserving newlines).
+fn strip_rust_lexical(source: &str, mask_string_bodies: bool) -> String {
+    let bytes = source.as_bytes();
+    let mut out = String::with_capacity(source.len());
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        if bytes[idx] == b'/' && bytes.get(idx + 1) == Some(&b'/') {
+            let start = idx;
+            idx += 2;
+            while idx < bytes.len() && bytes[idx] != b'\n' {
+                idx += 1;
+            }
+            push_preserving_newlines(&mut out, &source[start..idx]);
+            continue;
+        }
+        if bytes[idx] == b'/' && bytes.get(idx + 1) == Some(&b'*') {
+            let start = idx;
+            idx += 2;
+            let mut depth = 1usize;
+            while idx < bytes.len() && depth > 0 {
+                if bytes[idx] == b'/' && bytes.get(idx + 1) == Some(&b'*') {
+                    depth += 1;
+                    idx += 2;
+                } else if bytes[idx] == b'*' && bytes.get(idx + 1) == Some(&b'/') {
+                    depth -= 1;
+                    idx += 2;
+                } else {
+                    idx += 1;
+                }
+            }
+            push_preserving_newlines(&mut out, &source[start..idx]);
+            continue;
+        }
+        if let Some(end) = scan_raw_string(bytes, idx) {
+            if mask_string_bodies {
+                out.push_str("\"\"");
+                push_preserving_newlines(&mut out, &source[idx..end]);
+            } else {
+                out.push_str(&source[idx..end]);
+            }
+            idx = end;
+            continue;
+        }
+        if bytes[idx] == b'b'
+            && bytes.get(idx + 1) == Some(&b'"')
+            && (idx == 0 || !is_identifier_byte(bytes[idx - 1]))
+        {
+            let end = scan_quoted_string(bytes, idx + 1);
+            if mask_string_bodies {
+                out.push_str("\"\"");
+                push_preserving_newlines(&mut out, &source[idx + 2..end]);
+            } else {
+                out.push_str(&source[idx..end]);
+            }
+            idx = end;
+            continue;
+        }
+        if bytes[idx] == b'"' {
+            let end = scan_quoted_string(bytes, idx);
+            if mask_string_bodies {
+                out.push('"');
+                push_preserving_newlines(&mut out, &source[idx + 1..end.saturating_sub(1)]);
+                out.push('"');
+            } else {
+                out.push_str(&source[idx..end]);
+            }
+            idx = end;
+            continue;
+        }
+        if let Some(end) = scan_char_literal(source, idx) {
+            if mask_string_bodies {
+                out.push_str("' '");
+            } else {
+                out.push_str(&source[idx..end]);
+            }
+            idx = end;
+            continue;
+        }
+        let ch = source[idx..].chars().next().expect("valid utf-8 boundary");
+        out.push(ch);
+        idx += ch.len_utf8();
+    }
+    out
+}
+
+/// Extract the full body `{ ... }` of `fn <name>(...)` using balanced brace depth
+/// while ignoring braces in comments, char literals, strings, and raw strings.
+fn fn_body<'a>(source: &'a str, name: &str) -> Option<&'a str> {
+    let needle = format!("fn {name}");
+    let bytes = source.as_bytes();
+    let mut search = 0usize;
+    let body_open = loop {
+        let rel = source[search..].find(&needle)?;
+        let fn_start = search + rel;
+        let before_ok = fn_start == 0 || !is_identifier_byte(bytes[fn_start - 1]);
+        let mut after_name = fn_start + needle.len();
+        while after_name < bytes.len() && bytes[after_name].is_ascii_whitespace() {
+            after_name += 1;
+        }
+        let after_ok = matches!(bytes.get(after_name), Some(b'(' | b'<'));
+        if !(before_ok && after_ok) {
+            search = fn_start + needle.len();
+            continue;
+        }
+        // Scan signature until balanced '(' ... ')' closes, then find the body's '{'.
+        let mut cursor = after_name;
+        let mut paren_depth = 0usize;
+        let mut saw_params = false;
+        while cursor < bytes.len() {
+            if bytes[cursor] == b'/' && bytes.get(cursor + 1) == Some(&b'/') {
+                while cursor < bytes.len() && bytes[cursor] != b'\n' {
+                    cursor += 1;
+                }
+                continue;
+            }
+            if bytes[cursor] == b'/' && bytes.get(cursor + 1) == Some(&b'*') {
+                cursor += 2;
+                let mut depth = 1usize;
+                while cursor < bytes.len() && depth > 0 {
+                    if bytes[cursor] == b'/' && bytes.get(cursor + 1) == Some(&b'*') {
+                        depth += 1;
+                        cursor += 2;
+                    } else if bytes[cursor] == b'*' && bytes.get(cursor + 1) == Some(&b'/') {
+                        depth -= 1;
+                        cursor += 2;
+                    } else {
+                        cursor += 1;
+                    }
+                }
+                continue;
+            }
+            if let Some(end) = scan_raw_string(bytes, cursor) {
+                cursor = end;
+                continue;
+            }
+            if bytes[cursor] == b'"' {
+                cursor = scan_quoted_string(bytes, cursor);
+                continue;
+            }
+            if let Some(end) = scan_char_literal(source, cursor) {
+                cursor = end;
+                continue;
+            }
+            match bytes[cursor] {
+                b'(' => {
+                    paren_depth += 1;
+                    saw_params = true;
+                }
+                b')' => paren_depth = paren_depth.saturating_sub(1),
+                b'{' if saw_params && paren_depth == 0 => break,
+                b';' if saw_params && paren_depth == 0 => break,
+                _ => {}
+            }
+            cursor += 1;
+        }
+        if bytes.get(cursor) == Some(&b'{') {
+            break (fn_start, cursor);
+        }
+        search = cursor.saturating_add(1);
+    };
+
+    let (fn_start, open_brace) = body_open;
+    let mut cursor = open_brace;
+    let mut depth = 0usize;
+    while cursor < bytes.len() {
+        if bytes[cursor] == b'/' && bytes.get(cursor + 1) == Some(&b'/') {
+            while cursor < bytes.len() && bytes[cursor] != b'\n' {
+                cursor += 1;
             }
             continue;
         }
-        match character {
-            '"' => {
-                in_string = true;
-                code.push(character);
-            }
-            '/' if chars.peek() == Some(&'/') => {
-                for comment_character in chars.by_ref() {
-                    if comment_character == '\n' {
-                        code.push('\n');
-                        break;
-                    }
+        if bytes[cursor] == b'/' && bytes.get(cursor + 1) == Some(&b'*') {
+            cursor += 2;
+            let mut comment_depth = 1usize;
+            while cursor < bytes.len() && comment_depth > 0 {
+                if bytes[cursor] == b'/' && bytes.get(cursor + 1) == Some(&b'*') {
+                    comment_depth += 1;
+                    cursor += 2;
+                } else if bytes[cursor] == b'*' && bytes.get(cursor + 1) == Some(&b'/') {
+                    comment_depth -= 1;
+                    cursor += 2;
+                } else {
+                    cursor += 1;
                 }
             }
-            _ => code.push(character),
+            continue;
         }
+        if let Some(end) = scan_raw_string(bytes, cursor) {
+            cursor = end;
+            continue;
+        }
+        if bytes[cursor] == b'"' {
+            cursor = scan_quoted_string(bytes, cursor);
+            continue;
+        }
+        if let Some(end) = scan_char_literal(source, cursor) {
+            cursor = end;
+            continue;
+        }
+        match bytes[cursor] {
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(&source[fn_start..=cursor]);
+                }
+            }
+            _ => {}
+        }
+        cursor += 1;
     }
-    code
+    None
 }
 
 fn is_identifier_byte(byte: u8) -> bool {
@@ -150,68 +459,72 @@ fn is_identifier_byte(byte: u8) -> bool {
 }
 
 /// Given a slice that starts with '(', return its inner text and the number of
-/// bytes consumed, respecting nested brackets and string literals.
+/// bytes consumed, respecting nested brackets, char literals, strings, and raw strings.
 fn paren_inner(input: &str) -> Option<(&str, usize)> {
+    let bytes = input.as_bytes();
     let mut depth = 0usize;
-    let mut in_string = false;
-    let mut escaped = false;
-    for (offset, character) in input.char_indices() {
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if character == '\\' {
-                escaped = true;
-            } else if character == '"' {
-                in_string = false;
-            }
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        if let Some(end) = scan_raw_string(bytes, idx) {
+            idx = end;
             continue;
         }
-        match character {
-            '"' => in_string = true,
-            '(' => depth += 1,
-            ')' => {
+        if bytes[idx] == b'"' {
+            idx = scan_quoted_string(bytes, idx);
+            continue;
+        }
+        if let Some(end) = scan_char_literal(input, idx) {
+            idx = end;
+            continue;
+        }
+        match bytes[idx] {
+            b'(' => depth += 1,
+            b')' => {
                 if depth == 0 {
                     return None;
                 }
                 depth -= 1;
                 if depth == 0 {
-                    return Some((&input[1..offset], offset + 1));
+                    return Some((&input[1..idx], idx + 1));
                 }
             }
             _ => {}
         }
+        idx += 1;
     }
     None
 }
 
-/// Split macro arguments on top-level commas (brackets and strings respected).
+/// Split macro arguments on top-level commas (brackets, chars, strings, and raw strings respected).
 fn split_top_level_args(inner: &str) -> Vec<&str> {
+    let bytes = inner.as_bytes();
     let mut args = Vec::new();
     let mut depth = 0usize;
-    let mut in_string = false;
-    let mut escaped = false;
     let mut start = 0usize;
-    for (offset, character) in inner.char_indices() {
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if character == '\\' {
-                escaped = true;
-            } else if character == '"' {
-                in_string = false;
-            }
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        if let Some(end) = scan_raw_string(bytes, idx) {
+            idx = end;
             continue;
         }
-        match character {
-            '"' => in_string = true,
-            '(' | '[' | '{' => depth += 1,
-            ')' | ']' | '}' => depth = depth.saturating_sub(1),
-            ',' if depth == 0 => {
-                args.push(inner[start..offset].trim());
-                start = offset + 1;
+        if bytes[idx] == b'"' {
+            idx = scan_quoted_string(bytes, idx);
+            continue;
+        }
+        if let Some(end) = scan_char_literal(inner, idx) {
+            idx = end;
+            continue;
+        }
+        match bytes[idx] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                args.push(inner[start..idx].trim());
+                start = idx + 1;
             }
             _ => {}
         }
+        idx += 1;
     }
     args.push(inner[start..].trim());
     args
@@ -233,6 +546,19 @@ fn is_self_comparison(condition: &str) -> bool {
     !left.is_empty() && left == right
 }
 
+fn is_ok_or_err_tautology(condition: &str) -> bool {
+    let Some((left, right)) = condition.split_once("||") else {
+        return false;
+    };
+    let l_base = left
+        .strip_suffix(".is_ok()")
+        .or_else(|| left.strip_suffix(".is_err()"));
+    let r_base = right
+        .strip_suffix(".is_ok()")
+        .or_else(|| right.strip_suffix(".is_err()"));
+    matches!((l_base, r_base), (Some(a), Some(b)) if !a.is_empty() && a == b && left != right)
+}
+
 fn is_trivial_assertion(name: &str, inner: &str) -> bool {
     match name {
         "assert" | "debug_assert" => {
@@ -242,7 +568,9 @@ fn is_trivial_assertion(name: &str, inner: &str) -> bool {
                 .unwrap_or("")
                 .to_string();
             let condition = normalize(&condition);
-            condition == "true" || is_self_comparison(&condition)
+            condition == "true"
+                || is_self_comparison(&condition)
+                || is_ok_or_err_tautology(&condition)
         }
         "assert_eq" | "debug_assert_eq" => {
             let args = split_top_level_args(inner);
@@ -252,16 +580,39 @@ fn is_trivial_assertion(name: &str, inner: &str) -> bool {
     }
 }
 
-/// Collect assertion macro invocations as (macro name, raw arguments).
+/// Collect assertion macro invocations as (macro name, raw arguments), skipping
+/// string, raw-string, and char literals so fixture strings inside calls like
+/// `println!(...)` are never misclassified as assertions.
 fn assertion_macros(code: &str) -> Vec<(String, String)> {
     let bytes = code.as_bytes();
     let mut macros = Vec::new();
     let mut index = 0usize;
     while index < bytes.len() {
-        let Some(relative) = code[index..].find("assert") else {
-            break;
-        };
-        let start = index + relative;
+        if let Some(end) = scan_raw_string(bytes, index) {
+            index = end;
+            continue;
+        }
+        if bytes[index] == b'b'
+            && bytes.get(index + 1) == Some(&b'"')
+            && (index == 0 || !is_identifier_byte(bytes[index - 1]))
+        {
+            index = scan_quoted_string(bytes, index + 1);
+            continue;
+        }
+        if bytes[index] == b'"' {
+            index = scan_quoted_string(bytes, index);
+            continue;
+        }
+        if let Some(end) = scan_char_literal(code, index) {
+            index = end;
+            continue;
+        }
+        if !code[index..].starts_with("assert") {
+            let ch = code[index..].chars().next().expect("valid utf-8 boundary");
+            index += ch.len_utf8();
+            continue;
+        }
+        let start = index;
         index = start + "assert".len();
         if start > 0 && is_identifier_byte(bytes[start - 1]) {
             continue;
@@ -299,14 +650,15 @@ fn assertion_macros(code: &str) -> Vec<(String, String)> {
 
 /// Classify whether a test body can actually fail.
 fn classify_failure_channel(body: &str) -> FailureChannel {
-    let code = strip_line_comments(body);
+    let code = strip_rust_lexical(body, false);
     if code.trim().is_empty() {
         return FailureChannel::None;
     }
+    let masked = strip_rust_lexical(body, true);
     // Explicit failures and "expect the error" helpers are failure channels even
     // without an assertion macro.
     for marker in ["panic!", "unwrap_err", "expect_err", "catch_unwind"] {
-        if code.contains(marker) {
+        if masked.contains(marker) {
             return FailureChannel::Behavioral;
         }
     }
@@ -356,6 +708,18 @@ fn tautology_scanner_detects_missing_failure_channel() {
             classify_source(source, "sample"),
             FailureChannel::Trivial,
             "assert!(true) / assert_eq!(x, x) must be detected as trivial: {source:?}"
+        );
+    }
+
+    // Negative examples: nested block comments, raw strings, indented functions, and is_ok||is_err.
+    for source in [
+        "#[test]\nfn sample() {\n    /* /* assert!(false); */ */\n    println!(\"r#\\\"assert!(1 == 2)\\\"#\");\n}\n",
+        "    #[test]\n    fn sample() {\n        let x = fallible();\n        assert!(x.is_ok() || x.is_err());\n    }\n",
+    ] {
+        assert_ne!(
+            classify_source(source, "sample"),
+            FailureChannel::Behavioral,
+            "comment/string/tautology bypass must not classify as Behavioral: {source:?}"
         );
     }
 
@@ -625,14 +989,16 @@ mod meta_gates {
     /// Lints that must never be suppressed in production sources.
     ///
     /// `unused` is included because it is the lint group that covers
-    /// `unused_mut`/`unused_imports`; forbidding only the leaf lints would let
-    /// `#[allow(unused)]` through.
+    /// `unused_mut`/`unused_imports`; `warnings` and `clippy::all` would likewise
+    /// hide regressions under `-D warnings`. Both `allow(...)` and `expect(...)` are scanned.
     const FORBIDDEN_ALLOW_LINTS: &[&str] = &[
         "dead_code",
         "unused",
         "unused_mut",
         "unused_imports",
         "unused_variables",
+        "warnings",
+        "clippy::all",
     ];
 
     fn is_ident_byte(byte: u8) -> bool {
@@ -658,65 +1024,64 @@ mod meta_gates {
         items
     }
 
-    /// Return every allow attribute (inner, outer or nested in cfg_attr) whose
+    /// Return every allow/expect attribute (inner, outer or nested in cfg_attr) whose
     /// lint list contains a forbidden lint, with the 1-based line number.
     ///
-    /// A structural parser (balanced parentheses, top-level comma split) is used
-    /// instead of substring matching so that mixed lists, whitespace/newline
-    /// separated attributes and nested cfg_attr forms cannot bypass the gate.
+    /// Strips Rust comments and string literals before scanning so comments and
+    /// fixture strings cannot produce false positives or hide real attributes.
     fn forbidden_allow_lints(content: &str) -> Vec<(usize, String)> {
-        let bytes = content.as_bytes();
+        let stripped = super::strip_rust_lexical(content, true);
+        let bytes = stripped.as_bytes();
         let mut violations = Vec::new();
-        let mut search = 0usize;
-        while let Some(relative) = content[search..].find("allow") {
-            let start = search + relative;
-            let end_word = start + "allow".len();
-            let preceded_by_ident = start > 0 && is_ident_byte(bytes[start - 1]);
-            let mut cursor = end_word;
-            while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
-                cursor += 1;
-            }
-            if preceded_by_ident || cursor >= bytes.len() || bytes[cursor] != b'(' {
-                search = end_word;
-                continue;
-            }
-            let mut depth = 0i32;
-            let mut close = cursor;
-            while close < bytes.len() {
-                match bytes[close] {
-                    b'(' => depth += 1,
-                    b')' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            break;
+        for attr_kw in ["allow", "expect"] {
+            let mut search = 0usize;
+            while let Some(relative) = stripped[search..].find(attr_kw) {
+                let start = search + relative;
+                let end_word = start + attr_kw.len();
+                let preceded_by_ident = start > 0 && is_ident_byte(bytes[start - 1]);
+                let mut cursor = end_word;
+                while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                    cursor += 1;
+                }
+                if preceded_by_ident || cursor >= bytes.len() || bytes[cursor] != b'(' {
+                    search = end_word;
+                    continue;
+                }
+                let mut depth = 0i32;
+                let mut close = cursor;
+                while close < bytes.len() {
+                    match bytes[close] {
+                        b'(' => depth += 1,
+                        b')' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
                         }
+                        _ => {}
                     }
-                    _ => {}
+                    close += 1;
                 }
-                close += 1;
-            }
-            if close >= bytes.len() {
-                break;
-            }
-            let line = content[..start].matches('\n').count() + 1;
-            for item in split_top_level_commas(&content[cursor + 1..close]) {
-                let lint = item
-                    .split('=')
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .rsplit("::")
-                    .next()
-                    .unwrap_or("")
-                    .trim();
-                if FORBIDDEN_ALLOW_LINTS
-                    .iter()
-                    .any(|forbidden| forbidden.eq_ignore_ascii_case(lint))
-                {
-                    violations.push((line, lint.to_string()));
+                if close >= bytes.len() {
+                    break;
                 }
+                let line = stripped[..start].matches('\n').count() + 1;
+                for item in split_top_level_commas(&stripped[cursor + 1..close]) {
+                    let full_lint = item.split('=').next().unwrap_or("").trim();
+                    let normalized_full: String = full_lint
+                        .chars()
+                        .filter(|c| !c.is_ascii_whitespace())
+                        .collect();
+                    let leaf = normalized_full.rsplit("::").next().unwrap_or("");
+                    if FORBIDDEN_ALLOW_LINTS.iter().any(|forbidden| {
+                        forbidden.eq_ignore_ascii_case(&normalized_full)
+                            || (!forbidden.contains("::") && forbidden.eq_ignore_ascii_case(leaf))
+                    }) {
+                        violations.push((line, normalized_full));
+                    }
+                }
+                search = close + 1;
             }
-            search = close + 1;
         }
         violations
     }
@@ -733,6 +1098,13 @@ mod meta_gates {
             ),
             ("#[cfg_attr(test, allow(dead_code))]\nfn a() {}", 1),
             ("#![allow(unused)]\n", 1),
+            ("#[allow(warnings)]\nfn a() {}", 1),
+            ("#[allow(clippy::all)]\nfn a() {}", 1),
+            ("#[expect(dead_code)]\nfn a() {}", 1),
+            (
+                "#[expect(unused_variables, reason = \"keep\")]\nfn a() {}",
+                1,
+            ),
         ];
         for (source, expected) in rejected {
             assert_eq!(
@@ -744,6 +1116,58 @@ mod meta_gates {
 
         assert!(forbidden_allow_lints("#[allow(clippy::too_many_arguments)]").is_empty());
         assert!(forbidden_allow_lints("#[allow(deprecated)]").is_empty());
+        assert!(forbidden_allow_lints(
+            "// #[allow(dead_code)]\nfn a() { let _s = \"#[expect(unused)]\"; }"
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn all_test_files_forbid_constant_true_assertions() {
+        let root = super::repo_root();
+        let mut test_roots = Vec::new();
+        for group in ["crates", "bins"] {
+            if let Ok(entries) = std::fs::read_dir(root.join(group)) {
+                for entry in entries.flatten() {
+                    let tests_dir = entry.path().join("tests");
+                    if tests_dir.is_dir() {
+                        test_roots.push(tests_dir);
+                    }
+                }
+            }
+        }
+
+        let mut rs_files = Vec::new();
+        for test_root in test_roots {
+            collect_rs_files(&test_root, &mut rs_files);
+        }
+        rs_files.sort();
+
+        let mut violations = Vec::new();
+        for path in rs_files {
+            let rel = path
+                .strip_prefix(&root)
+                .unwrap_or(&path)
+                .display()
+                .to_string();
+            let raw = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+            let stripped = super::strip_rust_lexical(&raw, true);
+            if stripped.contains("assertions_on_constants") {
+                violations.push(format!("{rel}: suppresses clippy::assertions_on_constants"));
+            }
+            for (name, inner) in super::assertion_macros(&stripped) {
+                if super::is_trivial_assertion(&name, &inner) {
+                    violations.push(format!("{rel}: trivial {name}!({inner})"));
+                }
+            }
+        }
+
+        assert!(
+            violations.is_empty(),
+            "test files must never contain constant-true or tautological assertions:\n{}",
+            violations.join("\n")
+        );
     }
 
     fn collect_rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {

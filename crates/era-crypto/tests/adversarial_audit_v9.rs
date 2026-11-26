@@ -231,20 +231,23 @@ fn v9_c6a_hybrid_kem_roundtrip() {
 #[test]
 fn v9_c6b_hybrid_kem_wrong_key_fails() {
     let (pk, _sk1) = generate_keypair();
-    let (_pk2, sk2) = generate_keypair();
+    let (pk2, sk2) = generate_keypair();
 
-    let (ciphertext, _shared) = encapsulate(&pk).unwrap();
+    let (ciphertext, shared_enc) = encapsulate(&pk).unwrap();
 
-    let result = decapsulate(&sk2, &_pk2, &ciphertext);
+    let result = decapsulate(&sk2, &pk2, &ciphertext);
     match result {
         Ok(ss) => {
-            println!(
-                "V9-C6b: Decapsulate with wrong key produced a shared secret (implicit rejection)"
+            // ML-KEM implicit rejection yields a pseudorandom unrelated secret,
+            // never the legitimate shared secret encapsulated under `pk`.
+            assert_ne!(
+                ss.as_bytes(),
+                shared_enc.as_bytes(),
+                "V9-C6b: Wrong-key decapsulate must never recover the true shared secret"
             );
-            let _ = ss;
         }
-        Err(e) => {
-            println!("V9-C6b: Decapsulate with wrong key failed: {}", e);
+        Err(_) => {
+            // Explicit rejection also satisfies the invariant.
         }
     }
 }
