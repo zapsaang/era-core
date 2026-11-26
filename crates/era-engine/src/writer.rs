@@ -22,7 +22,10 @@ use crate::auth::{
 };
 use crate::block_iter::{BlockIterator, SessionBlockIterator};
 use bytes::Bytes;
-use checkpoint_append::{extend_data_ends_for_rotation, scan_retained_data_region, RetainedVolume};
+use checkpoint_append::{
+    extend_data_ends_for_rotation, scan_retained_create_resume_region, scan_retained_data_region,
+    RetainedVolume,
+};
 use era_common::{
     ArchiveConfig, ArchiveId, ArchiveManifest, BlockId, BlockLocation, ChunkHash,
     EncryptedMacroBlock, EraError, ErasureCodeConfig, MatrixDistributionStrategy, Result,
@@ -32,9 +35,8 @@ use era_crypto::certificate::{EraCertificate, EraKeyPair, KeyEncapsulation};
 use era_crypto::hybrid_certificate::{HybridCertificate, HybridKeyPair};
 use era_crypto::Nonce;
 use era_crypto::{
-    build_aad, compute_catalog_commitment, compute_index_commitment,
-    derive_nonce_with_volume_index, AeadContext, KdfParams, KeySession, Salt, VolumeKey,
-    XChaCha20Poly1305Context, NONCE_SIZE,
+    build_aad, compute_catalog_commitment, compute_index_commitment, AeadContext, KdfParams,
+    KeySession, Salt, VolumeKey, XChaCha20Poly1305Context, NONCE_SIZE,
 };
 use era_ingest::{Catalog, ChunkRef, ChunkerConfig, FileEntry, FileReader};
 use era_packing::{PackedBlock, PackedChunk};
@@ -52,6 +54,29 @@ use std::sync::Arc;
 use tracing::{debug, info, warn};
 use zeroize::Zeroize;
 use zeroize::Zeroizing;
+
+fn next_metadata_block_id_from_footers<'a>(footers: impl IntoIterator<Item = &'a Footer>) -> u64 {
+    let mut next_meta = crate::encryption_context::METADATA_BLOCK_ID_BASE;
+    for footer in footers {
+        if footer.has_manifest() {
+            next_meta = next_meta.max(u64::from(footer.manifest_block_id()).saturating_add(1));
+        }
+        if footer.has_index() {
+            next_meta = next_meta.max(u64::from(footer.index_block_id()).saturating_add(1));
+        }
+        if footer.has_catalog_location() {
+            next_meta = next_meta.max(
+                u64::from(footer.catalog_block_id())
+                    .saturating_add(u64::from(crate::reader::MAX_CATALOG_CHUNKS) * 2),
+            );
+        }
+        if footer.last_checkpoint_offset() > 0 || footer.last_checkpoint_block_id() > 0 {
+            next_meta =
+                next_meta.max(u64::from(footer.last_checkpoint_block_id()).saturating_add(1));
+        }
+    }
+    next_meta
+}
 
 const INTERNAL_META_PREFIX: &str = ".era/meta/";
 
@@ -590,6 +615,7 @@ impl ArchiveWriterBuilder {
         let mut recovered_session: Option<(KeySession, VolumeKey)> = None;
         let mut append_retained_end = era_volume::DATA_REGION_START;
         let mut append_data_block_count = 0u32;
+        let mut append_metadata_block_id = crate::encryption_context::METADATA_BLOCK_ID_BASE;
         let mut append_checkpoint_exists = false;
         let mut recovered_index_entries: Vec<(ChunkHash, BlockLocation)> = Vec::new();
         let mut create_resume_manager: Option<CheckpointManager> = None;
@@ -733,8 +759,8 @@ impl ArchiveWriterBuilder {
                     .await?;
                 } else {
                     // A prior StartFresh append session cleared the footer checkpoint pointer
-                    // before exiting without finalizing; authenticate the legacy checkpoint
-                    // block at the retained boundary before trimming it at finalization.
+                    // before exiting without finalizing; authenticate the legacy/metadata
+                    // checkpoint block at the retained boundary before trimming it at finalization.
                     crate::checkpoint::read_checkpoint(
                         vol0,
                         reader.session(),
@@ -743,7 +769,7 @@ impl ArchiveWriterBuilder {
                         reader.archive_id_bytes(),
                         reader.epoch_id(),
                         legacy_ckpt_offset,
-                        Some(retained.block_count),
+                        None,
                     )
                     .await?;
                 }
@@ -776,6 +802,9 @@ impl ArchiveWriterBuilder {
             .await?;
 
             existing_manifest = manifest_opt;
+            append_metadata_block_id = next_metadata_block_id_from_footers(
+                reader.volume_readers().iter().filter_map(|vr| vr.footer()),
+            );
             append_catalog = Some(catalog);
             append_footer = Some(footer);
             append_header = Some(loaded_header);
@@ -908,12 +937,11 @@ impl ArchiveWriterBuilder {
                             loaded_header.epoch_id(),
                         )
                         .await?;
-                        let retained = scan_retained_data_region(RetainedVolume {
-                            reader: &vol0_reader,
-                            footer: &ckpt_footer,
-                            manifest_committed_end: None,
-                        })
-                        .await?;
+                        let retained =
+                            scan_retained_create_resume_region(&vol0_reader, &ckpt_footer).await?;
+                        append_metadata_block_id = next_metadata_block_id_from_footers(
+                            vol0_footer.iter().chain(std::iter::once(&ckpt_footer)),
+                        );
                         drop(vol0_reader);
 
                         let vol_id = loaded_header.volume_id();
@@ -1498,29 +1526,39 @@ impl ArchiveWriterBuilder {
             chunk_index.commit_batch()?;
         }
 
-        // Load existing chunk locations from checkpoint if resuming
+        // Load existing chunk locations from checkpoint if resuming, strictly keeping
+        // entries whose backing blocks lie within the retained data horizon.
         if restore_checkpoint_state && !append_to_existing {
             if let Some(ref mgr) = checkpoint_manager {
                 chunk_index.start_batch();
+                let mut restored_chunks = 0usize;
                 for (hash, location) in mgr.written_chunks() {
-                    chunk_index.put(*hash, location.clone())?;
+                    let block_end = location
+                        .physical_offset
+                        .checked_add(era_common::BlockHeader::SIZE as u64)
+                        .and_then(|o| o.checked_add(u64::from(location.encrypted_size)));
+                    if block_end.is_some_and(|end| end <= append_retained_end) {
+                        chunk_index.put(*hash, location.clone())?;
+                        restored_chunks += 1;
+                    }
                 }
                 chunk_index.commit_batch()?;
                 info!(
-                    "Restored {} chunks from checkpoint",
+                    "Restored {} retained chunks from checkpoint ({} total recorded)",
+                    restored_chunks,
                     mgr.written_chunks().len()
                 );
             }
         }
 
-        let next_block_id = if append_to_existing || is_create_resume {
-            u64::from(append_data_block_count)
+        let (next_block_id, next_metadata_block_id) = if append_to_existing || is_create_resume {
+            (u64::from(append_data_block_count), append_metadata_block_id)
         } else {
-            0
+            (0, crate::encryption_context::METADATA_BLOCK_ID_BASE)
         };
 
         // Create encryption context with all cryptographic state
-        let encryption = EncryptionContext::with_starting_block_id(
+        let encryption = EncryptionContext::with_starting_block_ids(
             session,
             volume_key,
             nonce_context,
@@ -1528,6 +1566,7 @@ impl ArchiveWriterBuilder {
             active_header.epoch_id(),
             active_header.volume_sequence() as u32,
             next_block_id,
+            next_metadata_block_id,
         );
 
         // Create volume stage wrapping the pool
@@ -2530,12 +2569,12 @@ impl ArchiveWriter {
         let catalog_chunk_count = chunks.len();
 
         let catalog_block_ids: Vec<u64> = (0..chunks.len())
-            .map(|_| self.pipeline.reserve_block_id())
+            .map(|_| self.pipeline.reserve_metadata_block_id())
             .collect::<Result<_>>()?;
         let backup_block_ids: Option<Vec<u64>> = if self.pipeline.erasure_enabled() {
             Some(
                 (0..chunks.len())
-                    .map(|_| self.pipeline.reserve_block_id())
+                    .map(|_| self.pipeline.reserve_metadata_block_id())
                     .collect::<Result<_>>()?,
             )
         } else {
@@ -2736,7 +2775,7 @@ impl ArchiveWriter {
             let session = self.pipeline.encryption().session().try_clone()?;
             let volume_key = self.pipeline.encryption().volume_key().try_clone()?;
             let nonce_context = self.pipeline.encryption().nonce_context();
-            let index_start_block_id = self.pipeline.blocks_written();
+            let index_start_block_id = self.pipeline.metadata_block_id_cursor();
 
             let (meta_index, locations) = self
                 .pipeline
@@ -2758,7 +2797,8 @@ impl ArchiveWriter {
 
             let index_blocks_consumed =
                 u64::from(index_block_id).saturating_sub(index_start_block_id) + 1;
-            self.pipeline.advance_block_id(index_blocks_consumed)?;
+            self.pipeline
+                .advance_metadata_block_id(index_blocks_consumed)?;
 
             debug!(
                 "V2.1 index finalized: root at offset={}, size={}, block_id={}, fanout={}",
@@ -2816,7 +2856,7 @@ impl ArchiveWriter {
             .pool_mut()
             .finalized_volume_header_digests()?;
 
-        let manifest_block_id = self.pipeline.reserve_block_id()?;
+        let manifest_block_id = self.pipeline.reserve_metadata_block_id()?;
 
         let session = self.pipeline.encryption().session();
         let volume_key = self.pipeline.encryption().volume_key();
@@ -2873,7 +2913,7 @@ impl ArchiveWriter {
         // Checkpoints are now stored as typed blocks inside the .era volume.
 
         // Calculate total blocks written using our counter
-        let blocks_written = self.pipeline.blocks_written();
+        let blocks_written = self.pipeline.total_blocks_written();
 
         let stats = ArchiveStats {
             archive_id: self.archive_id,
@@ -2965,13 +3005,13 @@ fn frame_and_chunk_catalog(
 fn encrypt_manifest_block_with_ctx(
     archive_id: &[u8; 16],
     epoch_id: u32,
-    nonce_context: &[u8; 16],
+    _nonce_context: &[u8; 16],
     manifest_bytes: &[u8],
     volume_index: u32,
     block_id: u64,
     aead_ctx: &XChaCha20Poly1305Context,
 ) -> Result<EncryptedMacroBlock> {
-    let nonce = derive_nonce_with_volume_index(nonce_context, BlockId::new(block_id), volume_index);
+    let nonce = Nonce::generate();
     let aad = build_aad(
         archive_id,
         epoch_id,
@@ -2979,12 +3019,12 @@ fn encrypt_manifest_block_with_ctx(
         volume_index,
         BlockId::new(block_id),
     );
-    let ciphertext = aead_ctx.encrypt(&nonce, &aad, manifest_bytes)?;
+    let ciphertext = aead_ctx.encrypt(nonce.as_bytes(), &aad, manifest_bytes)?;
     let original_size = u32::try_from(manifest_bytes.len())
         .map_err(|_| EraError::Other("Manifest size exceeds u32::MAX".into()))?;
 
     let mut data = Vec::with_capacity(NONCE_SIZE + ciphertext.len());
-    data.extend_from_slice(&nonce);
+    data.extend_from_slice(nonce.as_bytes());
     data.extend_from_slice(&ciphertext);
 
     Ok(EncryptedMacroBlock {
@@ -4362,11 +4402,11 @@ mod tests {
             .add_bytes("data.bin", b"fanout failure")
             .await
             .unwrap();
-        let current_block_id = writer.pipeline.blocks_written();
-        let target_block_id = u64::from(u32::MAX) - 6;
+        let current_meta_id = writer.pipeline.metadata_block_id_cursor();
+        let target_block_id = u64::from(u32::MAX) - 2;
         writer
             .pipeline
-            .advance_block_id(target_block_id - current_block_id)
+            .advance_metadata_block_id(target_block_id - current_meta_id)
             .unwrap();
 
         let error = writer
@@ -4824,7 +4864,7 @@ pub mod generic {
             for (chunk_data, chunk_hash) in catalog_chunks {
                 let catalog_chunk = UniqueChunk::new(chunk_data, chunk_hash);
                 let compressor = self.create_compressor();
-                let catalog_builder = self.encryption.create_block_builder(compressor)?;
+                let catalog_builder = self.encryption.create_metadata_block_builder(compressor)?;
 
                 let catalog_block = catalog_builder
                     .pack_single_with_type(catalog_chunk, era_common::BlockType::Catalog)?;
@@ -4855,7 +4895,7 @@ pub mod generic {
             let header_digest = self.volume_writer.finalized_header_digest()?;
             let manifest_bytes = manifest.to_bytes_with_header_digests(0, &[header_digest])?;
 
-            let manifest_block_id = self.encryption.next_block_id()?;
+            let manifest_block_id = self.encryption.next_metadata_block_id()?;
             let manifest_block_id_u32 = u32::try_from(manifest_block_id)
                 .map_err(|_| EraError::Other("Manifest block ID exceeds u32::MAX".into()))?;
             let nonce_context = self.encryption.nonce_context();
@@ -4888,7 +4928,7 @@ pub mod generic {
                 .finalize_with_catalog(catalog_offset, catalog_size, catalog_block_id, 0, 0, 0)
                 .await?;
 
-            let blocks_written = self.encryption.blocks_written();
+            let blocks_written = self.encryption.total_blocks_written();
 
             let stats = ArchiveStats {
                 archive_id: self.archive_id,

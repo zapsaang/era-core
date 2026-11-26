@@ -380,7 +380,7 @@ impl<B: StorageBackend> WritePipeline<B> {
         let archive_id = self.encryption.archive_id();
         let epoch_id = self.encryption.epoch_id();
 
-        let block_id = self.encryption.next_block_id()?;
+        let block_id = self.encryption.next_metadata_block_id()?;
         mgr.commit_to_volume(
             writer,
             session,
@@ -395,17 +395,21 @@ impl<B: StorageBackend> WritePipeline<B> {
         Ok(())
     }
 
-    /// Get the number of blocks written (from encryption context).
-    pub fn blocks_written(&self) -> u64 {
-        self.encryption.blocks_written()
+    /// Get total Data + this-session Metadata blocks allocated.
+    pub fn total_blocks_written(&self) -> u64 {
+        self.encryption.total_blocks_written()
     }
 
-    pub fn advance_block_id(&self, n: u64) -> Result<()> {
-        self.encryption.advance_block_id(n)
+    pub fn reserve_metadata_block_id(&self) -> Result<u64> {
+        self.encryption.next_metadata_block_id()
     }
 
-    pub fn reserve_block_id(&self) -> Result<u64> {
-        self.encryption.next_block_id()
+    pub fn metadata_block_id_cursor(&self) -> u64 {
+        self.encryption.metadata_block_id_cursor()
+    }
+
+    pub fn advance_metadata_block_id(&self, n: u64) -> Result<()> {
+        self.encryption.advance_metadata_block_id(n)
     }
 
     /// Get the block locations written by this pipeline.

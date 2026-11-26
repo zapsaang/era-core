@@ -58,6 +58,45 @@ fn deserialize_meta_index(data: &[u8]) -> Result<MetaIndex> {
     Ok(meta)
 }
 
+/// Append metadata-namespace (`>= 2^31`) candidate block IDs for slow-path manifest recovery.
+fn append_metadata_manifest_candidates(
+    seen: &mut HashSet<u64>,
+    candidates: &mut Vec<u64>,
+    page_count_hint: u64,
+    upper_bound: u64,
+) {
+    const METADATA_BLOCK_ID_BASE: u64 = 1u64 << 31;
+    const MAX_METADATA_RECOVERY_SCAN: u64 = 2048;
+
+    let hinted = METADATA_BLOCK_ID_BASE.saturating_add(page_count_hint);
+    if seen.insert(hinted) {
+        candidates.push(hinted);
+    }
+    for delta in 1..=16u64 {
+        let above = hinted.saturating_add(delta);
+        if seen.insert(above) {
+            candidates.push(above);
+        }
+        if page_count_hint >= delta {
+            let below = hinted - delta;
+            if seen.insert(below) {
+                candidates.push(below);
+            }
+        }
+    }
+
+    let meta_upper = upper_bound
+        .max(page_count_hint.saturating_add(17))
+        .min(MAX_METADATA_RECOVERY_SCAN);
+    candidates.reserve(meta_upper as usize);
+    for offset in 0..meta_upper {
+        let id = METADATA_BLOCK_ID_BASE.saturating_add(offset);
+        if seen.insert(id) {
+            candidates.push(id);
+        }
+    }
+}
+
 /// Simplified location result — includes volume_id for multi-volume lookups
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IndexLocation {
@@ -551,6 +590,12 @@ impl IndexReader {
                     candidates.push(id);
                 }
             }
+            append_metadata_manifest_candidates(
+                &mut seen,
+                &mut candidates,
+                page_count_hint,
+                upper_bound,
+            );
 
             // V18-F3 fix: Try all manifest blocks in reverse order; keep falling back to
             // earlier blocks if a trailing manifest block is oversized, corrupt, or fails auth.

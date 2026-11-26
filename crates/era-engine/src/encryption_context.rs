@@ -11,6 +11,14 @@ use era_crypto::{KeySession, VolumeKey};
 use era_packing::SessionBlockBuilder;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// Reserved starting block ID for non-Data metadata blocks (`Checkpoint`, `Catalog`, `Index`,
+/// `Manifest`), keeping Data block IDs (`0 .. METADATA_BLOCK_ID_BASE`) strictly disjoint from
+/// metadata block IDs under deterministic nonce derivation.
+pub const METADATA_BLOCK_ID_BASE: u64 = 1u64 << 31;
+
+/// Maximum Data block index before entering the metadata block ID namespace.
+const MAX_DATA_BLOCK_INDEX: u64 = METADATA_BLOCK_ID_BASE - 1;
+
 /// Maximum block index value — block IDs are stored as u32 in volume
 /// headers and footer fields, so the counter must not exceed u32::MAX.
 /// Note: u32::MAX (4,294,967,295) is a valid block index, not a sentinel.
@@ -42,8 +50,12 @@ pub struct EncryptionContext {
     archive_id: [u8; 16],
     epoch_id: u32,
     volume_index: u32,
-    /// Block ID counter for per-block key derivation
+    /// Block ID counter for `BlockType::Data` per-block key derivation
     next_block_id: AtomicU64,
+    /// Initial metadata cursor at session start (for accurate total_blocks_written accounting)
+    initial_metadata_block_id: u64,
+    /// Block ID counter for metadata blocks (`Checkpoint`/`Catalog`/`Index*`/`Manifest`)
+    next_metadata_block_id: AtomicU64,
 }
 
 impl EncryptionContext {
@@ -61,29 +73,33 @@ impl EncryptionContext {
         epoch_id: u32,
         volume_index: u32,
     ) -> Self {
-        Self {
+        Self::with_starting_block_ids(
             session,
             volume_key,
             nonce_context,
             archive_id,
             epoch_id,
             volume_index,
-            next_block_id: AtomicU64::new(0),
-        }
+            0,
+            METADATA_BLOCK_ID_BASE,
+        )
     }
 
-    /// Create a new encryption context with a starting block ID.
+    /// Create a new encryption context with explicit starting Data and Metadata block IDs.
     ///
     /// Use this when resuming from a checkpoint or appending to an existing archive.
-    pub fn with_starting_block_id(
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_starting_block_ids(
         session: KeySession,
         volume_key: VolumeKey,
         nonce_context: [u8; 16],
         archive_id: [u8; 16],
         epoch_id: u32,
         volume_index: u32,
-        block_id: u64,
+        data_block_id: u64,
+        metadata_block_id: u64,
     ) -> Self {
+        let clamped_meta = metadata_block_id.max(METADATA_BLOCK_ID_BASE);
         Self {
             session,
             volume_key,
@@ -91,20 +107,23 @@ impl EncryptionContext {
             archive_id,
             epoch_id,
             volume_index,
-            next_block_id: AtomicU64::new(block_id),
+            next_block_id: AtomicU64::new(data_block_id),
+            initial_metadata_block_id: clamped_meta,
+            next_metadata_block_id: AtomicU64::new(clamped_meta),
         }
     }
 
-    /// Get the next block ID and increment the counter.
+    /// Get the next Data block ID and increment the counter.
     ///
-    /// This is used to ensure each block gets a unique encryption key.
+    /// Rejects crossing into [`METADATA_BLOCK_ID_BASE`] so Data block keys and nonces stay
+    /// strictly disjoint from metadata blocks.
     pub fn next_block_id(&self) -> era_common::Result<u64> {
         loop {
             let current = self.next_block_id.load(Ordering::Acquire);
-            if current > MAX_BLOCK_INDEX {
+            if current > MAX_DATA_BLOCK_INDEX {
                 return Err(EraError::IntegrityError(format!(
-                    "Block index {} exceeds maximum u32 capacity ({})",
-                    current, MAX_BLOCK_INDEX
+                    "Data block index {} reaches metadata namespace ({})",
+                    current, METADATA_BLOCK_ID_BASE
                 )));
             }
             match self.next_block_id.compare_exchange_weak(
@@ -119,28 +138,57 @@ impl EncryptionContext {
         }
     }
 
-    /// Get the current block count without incrementing.
-    ///
-    /// Useful for statistics and finalization.
-    pub fn blocks_written(&self) -> u64 {
-        self.next_block_id.load(Ordering::Acquire)
+    /// Get total Data + this-session Metadata blocks allocated.
+    pub fn total_blocks_written(&self) -> u64 {
+        let data = self.next_block_id.load(Ordering::Acquire);
+        let meta = self
+            .next_metadata_block_id
+            .load(Ordering::Acquire)
+            .saturating_sub(self.initial_metadata_block_id);
+        data.saturating_add(meta)
     }
 
-    /// Advance the block ID counter by `n` without consuming keys.
-    ///
-    /// Used when typed blocks (catalog, index, manifest) are encrypted
-    /// outside the normal pipeline but still consume logical block IDs.
-    pub fn advance_block_id(&self, n: u64) -> era_common::Result<()> {
+    /// Allocate the next monotonic metadata block ID in `[METADATA_BLOCK_ID_BASE ..= u32::MAX]`.
+    pub fn next_metadata_block_id(&self) -> era_common::Result<u64> {
         loop {
-            let current = self.next_block_id.load(Ordering::Acquire);
-            let new = current.saturating_add(n);
-            if new > MAX_BLOCK_INDEX {
+            let current = self.next_metadata_block_id.load(Ordering::Acquire);
+            if current > MAX_BLOCK_INDEX {
                 return Err(EraError::IntegrityError(format!(
-                    "Block index {} + {} exceeds maximum u32 capacity ({})",
+                    "Metadata block index {} exceeds maximum u32 capacity ({})",
+                    current, MAX_BLOCK_INDEX
+                )));
+            }
+            match self.next_metadata_block_id.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Ok(current),
+                Err(_) => continue,
+            }
+        }
+    }
+
+    /// Return the current metadata block ID cursor without incrementing.
+    pub fn metadata_block_id_cursor(&self) -> u64 {
+        self.next_metadata_block_id.load(Ordering::Acquire)
+    }
+
+    /// Advance the metadata block ID counter by `n` after writing a fanout sequence (e.g. index).
+    pub fn advance_metadata_block_id(&self, n: u64) -> era_common::Result<()> {
+        loop {
+            let current = self.next_metadata_block_id.load(Ordering::Acquire);
+            let new = current.checked_add(n).ok_or_else(|| {
+                EraError::IntegrityError("Metadata block index addition overflow".into())
+            })?;
+            if new > MAX_BLOCK_INDEX + 1 {
+                return Err(EraError::IntegrityError(format!(
+                    "Metadata block index {} + {} exceeds maximum u32 capacity ({})",
                     current, n, MAX_BLOCK_INDEX
                 )));
             }
-            match self.next_block_id.compare_exchange_weak(
+            match self.next_metadata_block_id.compare_exchange_weak(
                 current,
                 new,
                 Ordering::AcqRel,
@@ -179,20 +227,30 @@ impl EncryptionContext {
         self.volume_index = volume_index;
     }
 
-    /// Create a SessionBlockBuilder configured with this context's keys.
-    ///
-    /// Returns an error if the block index would exceed u32::MAX,
-    /// since block IDs are stored as u32 in volume headers/footers.
+    /// Create a SessionBlockBuilder configured with this context's Data block ID counter.
     pub fn create_block_builder<'a>(
         &'a self,
         compressor: Box<dyn Compressor>,
     ) -> era_common::Result<SessionBlockBuilder<'a>> {
         let block_id = self.next_block_id()?;
-        if block_id > MAX_BLOCK_INDEX {
-            return Err(EraError::IntegrityError(
-                "Block index exceeds maximum u32 capacity".into(),
-            ));
-        }
+        Ok(SessionBlockBuilder::new(
+            &self.session,
+            &self.volume_key,
+            self.nonce_context,
+            self.archive_id,
+            self.epoch_id,
+            self.volume_index,
+            compressor,
+        )
+        .with_starting_block_id(block_id))
+    }
+
+    /// Create a SessionBlockBuilder configured with the metadata block ID counter (`>= 2^31`).
+    pub fn create_metadata_block_builder<'a>(
+        &'a self,
+        compressor: Box<dyn Compressor>,
+    ) -> era_common::Result<SessionBlockBuilder<'a>> {
+        let block_id = self.next_metadata_block_id()?;
         Ok(SessionBlockBuilder::new(
             &self.session,
             &self.volume_key,
@@ -254,7 +312,7 @@ mod tests {
         assert_eq!(ctx.next_block_id().unwrap(), 0);
         assert_eq!(ctx.next_block_id().unwrap(), 1);
         assert_eq!(ctx.next_block_id().unwrap(), 2);
-        assert_eq!(ctx.blocks_written(), 3);
+        assert_eq!(ctx.total_blocks_written(), 3);
     }
 
     #[test]
@@ -265,7 +323,7 @@ mod tests {
         let volume_key = session.generate_and_wrap_volume_key().unwrap().0;
         let nonce_context = salt.as_bytes()[..16].try_into().unwrap();
 
-        let ctx = EncryptionContext::with_starting_block_id(
+        let ctx = EncryptionContext::with_starting_block_ids(
             session,
             volume_key,
             nonce_context,
@@ -273,31 +331,36 @@ mod tests {
             2,
             0,
             100,
+            METADATA_BLOCK_ID_BASE,
         );
         assert_eq!(ctx.next_block_id().unwrap(), 100);
         assert_eq!(ctx.next_block_id().unwrap(), 101);
     }
 
     #[test]
-    fn test_next_block_id_rejects_overflow_after_u32_max() {
+    fn test_next_block_id_rejects_overflow_into_metadata_namespace_and_u32_max() {
         let salt = Salt::generate();
         let params = KdfParams::default();
         let session = KeySession::new(b"test_password", &salt, &params).unwrap();
         let volume_key = session.generate_and_wrap_volume_key().unwrap().0;
         let nonce_context = salt.as_bytes()[..16].try_into().unwrap();
 
-        let ctx = EncryptionContext::with_starting_block_id(
+        let ctx = EncryptionContext::with_starting_block_ids(
             session,
             volume_key,
             nonce_context,
             [0x33; 16],
             3,
             0,
+            MAX_DATA_BLOCK_INDEX,
             MAX_BLOCK_INDEX,
         );
 
-        assert_eq!(ctx.next_block_id().unwrap(), MAX_BLOCK_INDEX);
+        assert_eq!(ctx.next_block_id().unwrap(), MAX_DATA_BLOCK_INDEX);
         assert!(ctx.next_block_id().is_err());
+
+        assert_eq!(ctx.next_metadata_block_id().unwrap(), MAX_BLOCK_INDEX);
+        assert!(ctx.next_metadata_block_id().is_err());
     }
 
     #[test]

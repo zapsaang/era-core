@@ -1076,9 +1076,32 @@ pub async fn read_checkpoint<R: era_storage::StorageReader>(
     let max_footer_seq = u64::from(volume_reader.block_count()).min(max_possible_blocks);
 
     let scanned_seq = (scan_offset == checkpoint_offset).then_some(scanned_seq);
-    let mut candidates = legacy_checkpoint_candidates(scanned_seq, max_footer_seq);
-    if !candidates.contains(&0) {
-        candidates.push(0);
+    let metadata = metadata_checkpoint_candidates(volume_reader.footer());
+    let legacy = legacy_checkpoint_candidates(scanned_seq, max_footer_seq);
+    let mut seen = std::collections::HashSet::with_capacity(
+        legacy
+            .len()
+            .saturating_add(metadata.len())
+            .min(MAX_LEGACY_CHECKPOINT_CANDIDATES),
+    );
+    let mut candidates = Vec::with_capacity(
+        legacy
+            .len()
+            .saturating_add(metadata.len())
+            .min(MAX_LEGACY_CHECKPOINT_CANDIDATES),
+    );
+    if let Some(seq) = scanned_seq {
+        if seen.insert(seq) {
+            candidates.push(seq);
+        }
+    }
+    for id in metadata.into_iter().chain(legacy).chain(std::iter::once(0)) {
+        if candidates.len() >= MAX_LEGACY_CHECKPOINT_CANDIDATES {
+            break;
+        }
+        if seen.insert(id) {
+            candidates.push(id);
+        }
     }
 
     for seq_id in candidates {
@@ -1150,6 +1173,51 @@ fn legacy_checkpoint_candidates(scanned_seq: Option<u64>, max_footer_seq: u64) -
         }
         seq -= 1;
     }
+    candidates
+}
+
+fn metadata_checkpoint_candidates(footer: Option<&era_volume::Footer>) -> Vec<u64> {
+    const MAX_METADATA_CANDIDATES: usize = 2048;
+    const DEFAULT_METADATA_PROBE: u64 = 256;
+
+    let base = crate::encryption_context::METADATA_BLOCK_ID_BASE;
+    let mut candidates = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    if let Some(f) = footer {
+        let max_meta = [
+            u64::from(f.last_checkpoint_block_id()),
+            u64::from(f.catalog_block_id()),
+            u64::from(f.index_block_id()),
+            u64::from(f.manifest_block_id()),
+        ]
+        .into_iter()
+        .filter(|&id| id >= base)
+        .max();
+
+        if let Some(mut cursor) = max_meta {
+            while candidates.len() < MAX_METADATA_CANDIDATES {
+                if seen.insert(cursor) {
+                    candidates.push(cursor);
+                }
+                if cursor <= base {
+                    break;
+                }
+                cursor -= 1;
+            }
+        }
+    }
+
+    for offset in 0..DEFAULT_METADATA_PROBE {
+        if candidates.len() >= MAX_METADATA_CANDIDATES {
+            break;
+        }
+        let id = base.saturating_add(offset);
+        if seen.insert(id) {
+            candidates.push(id);
+        }
+    }
+
     candidates
 }
 

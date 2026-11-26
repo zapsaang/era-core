@@ -307,9 +307,9 @@ pub struct PackingConfig {
 ///
 /// The packer allocates one bin state per k unit, and the value can arrive from
 /// an untrusted archive header (append) or CLI/config input, so it must be
-/// bounded before any allocation. 4096 bins is far above any sane configuration
-/// (default 8, compact preset 32).
-pub const MAX_PACKING_K_FACTOR: usize = 4096;
+/// bounded before any allocation. Aligned with `StagingPool::MAX_STAGING_BINS`
+/// (`1024`, default 8, compact preset 32).
+pub const MAX_PACKING_K_FACTOR: usize = 1024;
 
 impl PackingConfig {
     /// Validate the packing configuration envelope.

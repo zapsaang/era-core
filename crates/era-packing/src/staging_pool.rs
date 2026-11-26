@@ -43,7 +43,7 @@ use era_common::UniqueChunk;
 use tracing::trace;
 
 /// Maximum number of active staging bins (`k`) permitted to bound memory allocations.
-pub const MAX_STAGING_BINS: usize = 1024;
+pub const MAX_STAGING_BINS: usize = era_common::MAX_PACKING_K_FACTOR;
 /// Maximum target block size (256 MiB) permitted in a staging pool.
 pub const MAX_STAGING_TARGET_SIZE: usize = 256 * 1024 * 1024;
 /// Maximum chunks packed into one bin (mirrors `u16` `BlockChunkIndex` entry cap).
