@@ -23,6 +23,8 @@ use std::io::{self, Cursor, Read, Write};
 
 const PACKED_MAGIC: &[u8; 4] = b"PACK";
 const PACKED_VERSION: u8 = 1;
+const MAX_PACKED_ENTRIES: usize = 65_536;
+const MAX_PACKED_DATA_SIZE: usize = 256 * 1024 * 1024;
 
 /// Packed chunk header
 ///
@@ -144,8 +146,29 @@ impl PackedChunk {
 
     /// Add a file to the pack
     pub fn add_file(&mut self, file_data: &[u8]) -> io::Result<()> {
-        let offset = self.data.len() as u64;
-        let size = file_data.len() as u64;
+        if self.entries.len() >= MAX_PACKED_ENTRIES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("PackedChunk entry limit exceeded (max {MAX_PACKED_ENTRIES})"),
+            ));
+        }
+        let new_data_len = self
+            .data
+            .len()
+            .checked_add(file_data.len())
+            .filter(|&len| len <= MAX_PACKED_DATA_SIZE)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("PackedChunk total data size exceeds maximum {MAX_PACKED_DATA_SIZE}"),
+                )
+            })?;
+        let offset = u64::try_from(self.data.len()).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "PackedChunk offset overflow")
+        })?;
+        let size = u64::try_from(file_data.len()).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "PackedChunk size overflow")
+        })?;
 
         // Compute BLAKE3 checksum
         let checksum = blake3::hash(file_data);
@@ -158,8 +181,9 @@ impl PackedChunk {
         self.data.extend_from_slice(file_data);
 
         // Update header
-        self.header.entry_count = self.entries.len() as u32;
-        self.header.total_data_size = self.data.len() as u64;
+        self.header.entry_count = u32::try_from(self.entries.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "entry_count exceeds u32"))?;
+        self.header.total_data_size = new_data_len as u64;
 
         Ok(())
     }
@@ -167,8 +191,15 @@ impl PackedChunk {
     /// Serialize the entire packed chunk
     pub fn serialize(&self) -> io::Result<Vec<u8>> {
         let header_size = std::mem::size_of::<PackedHeader>();
-        let entries_size = self.entries.len() * std::mem::size_of::<PackedEntry>();
-        let total_size = header_size + entries_size + self.data.len();
+        let entries_size = self
+            .entries
+            .len()
+            .checked_mul(std::mem::size_of::<PackedEntry>())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "entries size overflow"))?;
+        let total_size = header_size
+            .checked_add(entries_size)
+            .and_then(|s| s.checked_add(self.data.len()))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "total size overflow"))?;
 
         let mut buf = Vec::with_capacity(total_size);
 
@@ -199,34 +230,69 @@ impl PackedChunk {
         let entry_count = header.entry_count;
         let total_data_size = header.total_data_size;
 
+        let entry_count_usize = usize::try_from(entry_count)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "entry_count exceeds usize"))?;
         // Validate bounds before allocation
-        if entry_count > 65536 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("entry_count {} exceeds maximum of 65536", entry_count),
-            ));
-        }
-        let remaining = data.len().saturating_sub(cursor.position() as usize);
-        if total_data_size as usize > remaining {
+        if entry_count_usize > MAX_PACKED_ENTRIES {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
-                    "total_data_size {} exceeds remaining data length {}",
-                    total_data_size, remaining
+                    "entry_count {} exceeds maximum of {}",
+                    entry_count, MAX_PACKED_ENTRIES
+                ),
+            ));
+        }
+        let entries_size = entry_count_usize
+            .checked_mul(std::mem::size_of::<PackedEntry>())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "entries_size overflow"))?;
+        let total_data_usize = usize::try_from(total_data_size).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "total_data_size exceeds usize")
+        })?;
+        if total_data_usize > MAX_PACKED_DATA_SIZE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "total_data_size {} exceeds maximum {}",
+                    total_data_size, MAX_PACKED_DATA_SIZE
+                ),
+            ));
+        }
+        let required_remaining = entries_size
+            .checked_add(total_data_usize)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "payload length overflow"))?;
+        let remaining = data.len().saturating_sub(cursor.position() as usize);
+        if required_remaining > remaining {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "declared entries + data ({required_remaining}) exceeds remaining data length {remaining}"
                 ),
             ));
         }
 
         // Read entries
-        let mut entries = Vec::with_capacity(entry_count as usize);
-        for _ in 0..entry_count {
+        let mut entries = Vec::with_capacity(entry_count_usize);
+        for _ in 0..entry_count_usize {
             let mut entry_bytes = [0u8; std::mem::size_of::<PackedEntry>()];
             cursor.read_exact(&mut entry_bytes)?;
-            entries.push(PackedEntry::from_bytes(&entry_bytes)?);
+            let entry = PackedEntry::from_bytes(&entry_bytes)?;
+            let end = entry.offset.checked_add(entry.size).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Packed entry offset+size overflow",
+                )
+            })?;
+            if end > total_data_size {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Packed entry exceeds declared total_data_size",
+                ));
+            }
+            entries.push(entry);
         }
 
         // Read data
-        let mut file_data = vec![0u8; total_data_size as usize];
+        let mut file_data = vec![0u8; total_data_usize];
         cursor.read_exact(&mut file_data)?;
 
         Ok(Self {
@@ -249,8 +315,14 @@ impl PackedChunk {
         // Copy packed fields to avoid unaligned access
         let offset = entry.offset;
         let size = entry.size;
-        let start = offset as usize;
-        let end = start + size as usize;
+        let start = usize::try_from(offset).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "Packed offset exceeds usize")
+        })?;
+        let size_usize = usize::try_from(size)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Packed size exceeds usize"))?;
+        let end = start.checked_add(size_usize).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "Packed offset + size overflow")
+        })?;
 
         if end > self.data.len() {
             return Err(io::Error::new(
@@ -426,5 +498,27 @@ mod tests {
 
         assert!(result.is_err());
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn test_packed_chunk_rejects_excess_entries_and_offset_overflow() {
+        let mut packed = PackedChunk::new();
+        for _ in 0..65_536 {
+            packed.add_file(b"").unwrap();
+        }
+        assert!(
+            packed.add_file(b"").is_err(),
+            "add_file must reject >65536 entries symmetrically with deserialize"
+        );
+
+        let forged = PackedChunk {
+            header: PackedHeader::new(1, 4),
+            entries: vec![PackedEntry::new(u64::MAX - 5, 10, [0u8; 32])],
+            data: vec![1, 2, 3, 4],
+        };
+        assert!(
+            forged.extract_file(0).is_err(),
+            "extract_file must reject offset+size overflow without panicking"
+        );
     }
 }

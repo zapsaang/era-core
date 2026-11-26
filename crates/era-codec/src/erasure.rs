@@ -18,8 +18,11 @@ pub const DEFAULT_DATA_SHARDS: usize = 4;
 /// Default number of parity shards  
 pub const DEFAULT_PARITY_SHARDS: usize = 2;
 
-/// Maximum supported shards (data + parity)
+/// Maximum shards supported per Reed-Solomon block (data + parity)
 pub const MAX_TOTAL_SHARDS: usize = 255;
+
+/// Maximum individual shard payload size (16 MiB) matching volume layer cap
+pub const MAX_RS_SHARD_SIZE: usize = 16 * 1024 * 1024;
 
 /// Configuration for Reed-Solomon erasure coding
 ///
@@ -45,39 +48,51 @@ impl Default for ErasureConfig {
 }
 
 impl ErasureConfig {
-    /// Create a new erasure configuration
-    pub fn new(data_shards: usize, parity_shards: usize) -> Result<Self> {
-        if data_shards == 0 {
+    /// Validate erasure shard configuration against overflow and RS limits.
+    pub fn validate(&self) -> Result<()> {
+        if self.data_shards == 0 {
             return Err(EraError::InvalidConfig("data_shards must be > 0".into()));
         }
-        if parity_shards == 0 {
+        if self.parity_shards == 0 {
             return Err(EraError::InvalidConfig("parity_shards must be > 0".into()));
         }
-        if data_shards + parity_shards > MAX_TOTAL_SHARDS {
+        let total = self
+            .data_shards
+            .checked_add(self.parity_shards)
+            .ok_or_else(|| {
+                EraError::InvalidConfig("data_shards + parity_shards overflows usize".into())
+            })?;
+        if total > MAX_TOTAL_SHARDS {
             return Err(EraError::InvalidConfig(format!(
-                "total shards ({}) exceeds maximum ({})",
-                data_shards + parity_shards,
-                MAX_TOTAL_SHARDS
+                "total shards ({total}) exceeds maximum ({MAX_TOTAL_SHARD_CAP})",
+                MAX_TOTAL_SHARD_CAP = MAX_TOTAL_SHARDS
             )));
         }
-        Ok(Self {
+        Ok(())
+    }
+
+    /// Create a new erasure configuration
+    pub fn new(data_shards: usize, parity_shards: usize) -> Result<Self> {
+        let cfg = Self {
             data_shards,
             parity_shards,
-        })
+        };
+        cfg.validate()?;
+        Ok(cfg)
     }
 
     /// Total number of shards (data + parity)
     pub fn total_shards(&self) -> usize {
-        self.data_shards + self.parity_shards
+        self.data_shards.saturating_add(self.parity_shards)
     }
 
     /// Calculate the shard size for given data length
     /// Shards are padded to equal size, and must be a multiple of 2
     pub fn shard_size(&self, data_len: usize) -> usize {
-        // Each shard contains data_len / data_shards bytes (rounded up)
-        let base_size = data_len.div_ceil(self.data_shards);
+        let shards = self.data_shards.max(1);
+        let base_size = data_len.div_ceil(shards);
         // Round up to multiple of 2 (required by reed-solomon-simd)
-        (base_size + 1) & !1
+        base_size.saturating_add(1) & !1
     }
 }
 
@@ -89,6 +104,7 @@ pub struct ErasureCoder {
 impl ErasureCoder {
     /// Create a new erasure coder with the given configuration
     pub fn new(config: ErasureConfig) -> Result<Self> {
+        config.validate()?;
         Ok(Self { config })
     }
 
@@ -108,11 +124,18 @@ impl ErasureCoder {
     /// - First `data_shards` entries are data shards
     /// - Last `parity_shards` entries are parity shards
     pub fn encode(&self, data: &[u8]) -> Result<Vec<Vec<u8>>> {
+        self.config.validate()?;
         if data.is_empty() {
             return Err(EraError::InvalidConfig("Cannot encode empty data".into()));
         }
 
         let shard_size = self.config.shard_size(data.len());
+        if shard_size == 0 || shard_size > MAX_RS_SHARD_SIZE {
+            return Err(EraError::ErasureError(format!(
+                "Computed shard size {} is out of bounds (1..={})",
+                shard_size, MAX_RS_SHARD_SIZE
+            )));
+        }
 
         // Create encoder for this operation
         let mut encoder = reed_solomon_simd::ReedSolomonEncoder::new(
@@ -125,8 +148,11 @@ impl ErasureCoder {
         // Prepare data shards (split and pad)
         let mut data_shards: Vec<Vec<u8>> = Vec::with_capacity(self.config.data_shards);
         for i in 0..self.config.data_shards {
-            let start = i * shard_size;
-            let end = ((i + 1) * shard_size).min(data.len());
+            let start = i.saturating_mul(shard_size);
+            let end = i
+                .saturating_add(1)
+                .saturating_mul(shard_size)
+                .min(data.len());
 
             let mut shard = if start < data.len() {
                 data[start..end].to_vec()
@@ -163,12 +189,11 @@ impl ErasureCoder {
     /// Encode existing shards into parity shards
     ///
     /// The input `shards` will be treated as the data shards.
-    /// If fewer than `data_shards` are provided, they will be padded with zeros?
-    /// No, the caller should provide exactly `data_shards` or we should handle it.
     /// For standard usage, we expect `data_shards` inputs.
     ///
     /// Returns a vector containing the original data shards (padded if necessary) followed by parity shards.
     pub fn encode_shards(&self, shards: &[Vec<u8>]) -> Result<Vec<Vec<u8>>> {
+        self.config.validate()?;
         if shards.is_empty() {
             return Err(EraError::InvalidConfig("Cannot encode empty shards".into()));
         }
@@ -182,8 +207,24 @@ impl ErasureCoder {
 
         // 1. Determine shard size (max length of input shards, aligned to 2 bytes)
         let max_len = shards.iter().map(|s| s.len()).max().unwrap_or(0);
+        if max_len > MAX_RS_SHARD_SIZE {
+            return Err(EraError::ErasureError(format!(
+                "Input shard length {} exceeds maximum {}",
+                max_len, MAX_RS_SHARD_SIZE
+            )));
+        }
         // Round up to multiple of 2 (required by reed-solomon-simd)
-        let shard_size = if max_len == 0 { 2 } else { (max_len + 1) & !1 };
+        let shard_size = if max_len == 0 {
+            2
+        } else {
+            max_len.saturating_add(1) & !1
+        };
+        if shard_size > MAX_RS_SHARD_SIZE {
+            return Err(EraError::ErasureError(format!(
+                "Aligned shard length {} exceeds maximum {}",
+                shard_size, MAX_RS_SHARD_SIZE
+            )));
+        }
 
         // 2. Prepare data shards (pad to consistent size)
         let mut data_shards = Vec::with_capacity(self.config.data_shards);
@@ -237,6 +278,7 @@ impl ErasureCoder {
     ///
     /// Returns the original data if recovery is possible.
     pub fn decode(&self, shards: &[Option<Vec<u8>>], original_len: usize) -> Result<Vec<u8>> {
+        self.config.validate()?;
         if shards.len() != self.config.total_shards() {
             return Err(EraError::InvalidConfig(format!(
                 "Expected {} shards, got {}",
@@ -250,6 +292,40 @@ impl ErasureCoder {
             return Err(EraError::ErasureError(format!(
                 "Not enough shards for recovery: have {}, need {}",
                 available_count, self.config.data_shards
+            )));
+        }
+
+        let shard_size = shards
+            .iter()
+            .find_map(|s| s.as_ref())
+            .map(|s| s.len())
+            .ok_or_else(|| EraError::ErasureError("No shards available".into()))?;
+        if shard_size == 0 || !shard_size.is_multiple_of(2) || shard_size > MAX_RS_SHARD_SIZE {
+            return Err(EraError::ErasureError(format!(
+                "Invalid shard size {shard_size} (must be non-zero, even, and <= {MAX_RS_SHARD_SIZE})"
+            )));
+        }
+        for (idx, shard) in shards.iter().enumerate() {
+            if let Some(data) = shard {
+                if data.len() != shard_size {
+                    return Err(EraError::ErasureError(format!(
+                        "Shard {} length {} does not match shard_size {}",
+                        idx,
+                        data.len(),
+                        shard_size
+                    )));
+                }
+            }
+        }
+        let max_original = self
+            .config
+            .data_shards
+            .checked_mul(shard_size)
+            .ok_or_else(|| EraError::ErasureError("Decoded data size overflow".into()))?;
+        if original_len > max_original {
+            return Err(EraError::ErasureError(format!(
+                "original_len {} exceeds maximum reconstructable payload {} ({} * {})",
+                original_len, max_original, self.config.data_shards, shard_size
             )));
         }
 
@@ -267,13 +343,6 @@ impl ErasureCoder {
             result.truncate(original_len);
             return Ok(result);
         }
-
-        // Need to recover missing shards
-        let shard_size = shards
-            .iter()
-            .find_map(|s| s.as_ref())
-            .map(|s| s.len())
-            .ok_or_else(|| EraError::ErasureError("No shards available".into()))?;
 
         // Create decoder for this operation
         let mut decoder = reed_solomon_simd::ReedSolomonDecoder::new(
@@ -332,6 +401,12 @@ impl ErasureCoder {
         shards: &[Option<Vec<u8>>],
         shard_size: usize,
     ) -> Result<Vec<Vec<u8>>> {
+        self.config.validate()?;
+        if shard_size == 0 || !shard_size.is_multiple_of(2) || shard_size > MAX_RS_SHARD_SIZE {
+            return Err(EraError::ErasureError(format!(
+                "Invalid shard size {shard_size} (must be non-zero, even, and <= {MAX_RS_SHARD_SIZE})"
+            )));
+        }
         if shards.len() != self.config.total_shards() {
             return Err(EraError::InvalidConfig(format!(
                 "Expected {} shards, got {}",
@@ -659,5 +734,34 @@ mod tests {
 
         let recovered = coder.decode(&shard_options, original.len()).unwrap();
         assert_eq!(recovered, original);
+    }
+
+    #[test]
+    fn test_erasure_bounds_overflow_div_zero_and_oom_guards() {
+        assert!(
+            ErasureConfig::new(usize::MAX, 1).is_err(),
+            "ErasureConfig::new(usize::MAX, 1) must fail cleanly instead of overflowing"
+        );
+
+        let invalid_cfg = ErasureConfig {
+            data_shards: 0,
+            parity_shards: 0,
+        };
+        assert!(
+            ErasureCoder::new(invalid_cfg).is_err(),
+            "ErasureCoder::new must validate direct struct literals and reject data_shards=0"
+        );
+
+        let coder = ErasureCoder::default_config().unwrap();
+        let valid_shards = coder.encode(b"hello erasure").unwrap();
+        let all_shards: Vec<Option<Vec<u8>>> = valid_shards.into_iter().map(Some).collect();
+        assert!(
+            coder.decode(&all_shards, usize::MAX).is_err(),
+            "decode with huge original_len must fail before allocating"
+        );
+        assert!(
+            coder.recover_data_shards(&all_shards, usize::MAX).is_err(),
+            "recover_data_shards with huge shard_size must fail before allocating"
+        );
     }
 }

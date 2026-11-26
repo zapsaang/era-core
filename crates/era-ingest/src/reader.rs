@@ -1,7 +1,7 @@
 //! File reading utilities.
 
 use crate::chunker::{Chunker, ChunkerConfig, StreamingChunker};
-use crate::entry::FileEntry;
+use crate::entry::{FileEntry, FileType};
 use bytes::Bytes;
 use era_common::{ChunkHash, EraError, Result, UniqueChunk};
 use futures::stream::{Stream, StreamExt};
@@ -148,14 +148,15 @@ impl DirectoryScanner {
         // Basic metadata from FileEntry::from_path
         let mut entry = FileEntry::from_path(path, &self.options.root).map_err(EraError::Io)?;
 
-        // Extract XAttrs if enabled
-        if self.options.extract_xattrs {
-            entry.xattrs = self.extract_xattrs(path);
-        }
+        // Skip xattrs/ACLs for symlinks: getfacl/xattr follow symlink targets on some platforms.
+        if entry.file_type != FileType::Symlink {
+            if self.options.extract_xattrs {
+                entry.xattrs = self.extract_xattrs(path);
+            }
 
-        // Extract ACLs if enabled
-        if self.options.extract_acls {
-            entry.acl = self.extract_acls(path);
+            if self.options.extract_acls {
+                entry.acl = self.extract_acls(path);
+            }
         }
 
         // Special handling for directories:
@@ -258,14 +259,39 @@ impl FileReader {
     ///
     /// Note: Hashing is offloaded to a blocking thread to avoid blocking
     /// the async runtime with CPU-intensive work.
-    pub async fn read_file(&self, path: &Path) -> Result<UniqueChunk> {
+    async fn open_regular_file(path: &Path) -> Result<(File, u64)> {
+        let pre_meta = tokio::fs::metadata(path).await.map_err(EraError::Io)?;
+        if !pre_meta.is_file() {
+            return Err(EraError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("not a regular file: {}", path.display()),
+            )));
+        }
         let file = File::open(path).await.map_err(EraError::Io)?;
         let metadata = file.metadata().await.map_err(EraError::Io)?;
-        let size = metadata.len() as usize;
+        if !metadata.is_file() {
+            return Err(EraError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("not a regular file: {}", path.display()),
+            )));
+        }
+        Ok((file, metadata.len()))
+    }
 
+    async fn read_opened_bytes(&self, file: File, file_len: u64) -> Result<Vec<u8>> {
+        const MAX_INITIAL_READ_CAP: usize = 16 * 1024 * 1024;
+        let cap = usize::try_from(file_len)
+            .unwrap_or(self.buffer_size)
+            .min(MAX_INITIAL_READ_CAP);
         let mut reader = BufReader::with_capacity(self.buffer_size, file);
-        let mut data = Vec::with_capacity(size);
+        let mut data = Vec::with_capacity(cap);
         reader.read_to_end(&mut data).await.map_err(EraError::Io)?;
+        Ok(data)
+    }
+
+    pub async fn read_file(&self, path: &Path) -> Result<UniqueChunk> {
+        let (file, file_len) = Self::open_regular_file(path).await?;
+        let data = self.read_opened_bytes(file, file_len).await?;
 
         // Offload CPU-bound hashing to blocking thread
         let chunk = tokio::task::spawn_blocking(move || {
@@ -287,14 +313,17 @@ impl FileReader {
         path: &Path,
     ) -> Result<std::pin::Pin<Box<dyn Stream<Item = Result<UniqueChunk>> + Send>>> {
         self.chunker_config.validate()?;
-        let file = File::open(path).await.map_err(EraError::Io)?;
-        let metadata = file.metadata().await.map_err(EraError::Io)?;
+        let (file, file_len) = Self::open_regular_file(path).await?;
         let single_chunk_limit = CDC_THRESHOLD.min(self.chunker_config.max_size);
-        if !self.use_cdc
-            || usize::try_from(metadata.len()).is_ok_and(|size| size <= single_chunk_limit)
-        {
-            // Small file: read as single chunk
-            let chunk = self.read_file(path).await?;
+        if !self.use_cdc || usize::try_from(file_len).is_ok_and(|size| size <= single_chunk_limit) {
+            // Small file: read from the already-opened handle (no double-open TOCTOU).
+            let data = self.read_opened_bytes(file, file_len).await?;
+            let chunk = tokio::task::spawn_blocking(move || {
+                let hash = era_crypto::hash(&data);
+                UniqueChunk::new(Bytes::from(data), hash)
+            })
+            .await
+            .map_err(|e| EraError::AsyncError(format!("Hash task failed: {}", e)))?;
             return Ok(Box::pin(futures::stream::once(async move {
                 Ok::<UniqueChunk, EraError>(chunk)
             })));
@@ -348,14 +377,8 @@ impl FileReader {
 
     /// Read file contents into memory
     pub async fn read_bytes(&self, path: &Path) -> Result<Bytes> {
-        let file = File::open(path).await.map_err(EraError::Io)?;
-        let metadata = file.metadata().await.map_err(EraError::Io)?;
-        let size = metadata.len() as usize;
-
-        let mut reader = BufReader::with_capacity(self.buffer_size, file);
-        let mut data = Vec::with_capacity(size);
-        reader.read_to_end(&mut data).await.map_err(EraError::Io)?;
-
+        let (file, file_len) = Self::open_regular_file(path).await?;
+        let data = self.read_opened_bytes(file, file_len).await?;
         Ok(Bytes::from(data))
     }
 }
@@ -459,5 +482,45 @@ mod scanner_tests {
         assert!(!entries
             .iter()
             .any(|e| e.path.to_string_lossy().ends_with("ignored.log")));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_entry_rejects_special_files_and_reader_rejects_non_regular() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let null_path = Path::new("/dev/null");
+        assert!(
+            FileEntry::from_path(null_path, Path::new("/dev")).is_err(),
+            "special device files must not be misclassified as Symlink"
+        );
+        let reader = FileReader::new();
+        assert!(
+            reader.read_file_chunked_stream(null_path).await.is_err(),
+            "FileReader must reject non-regular files like /dev/null"
+        );
+
+        let temp = TempDir::new().unwrap();
+        let secret = temp.path().join("target_file");
+        std::fs::write(&secret, b"secret").unwrap();
+        std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let link = temp.path().join("sym");
+        std::os::unix::fs::symlink(&secret, &link).unwrap();
+
+        let scanner = DirectoryScanner::new(ScanOptions {
+            root: temp.path().to_path_buf(),
+            include_patterns: vec![],
+            exclude_patterns: vec![],
+            extract_xattrs: true,
+            extract_acls: true,
+        })
+        .unwrap();
+        let sym_entry = scanner
+            .scan()
+            .filter_map(|r| r.ok())
+            .find(|e| e.path == Path::new("sym"))
+            .expect("symlink entry");
+        assert!(sym_entry.acl.is_none());
+        assert!(sym_entry.xattrs.is_empty());
     }
 }

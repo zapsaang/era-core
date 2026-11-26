@@ -63,7 +63,11 @@ impl Compressor for ZstdCompressor {
             if n == 0 {
                 break;
             }
-            if output.len() + n > MAX_DECOMPRESSED_SIZE {
+            if output
+                .len()
+                .checked_add(n)
+                .is_none_or(|total| total > MAX_DECOMPRESSED_SIZE)
+            {
                 return Err(EraError::decompression(format!(
                     "Decompressed output exceeds maximum allowed size of {} bytes",
                     MAX_DECOMPRESSED_SIZE
@@ -144,6 +148,20 @@ impl Compressor for LZ4Compressor {
                 declared_size, MAX_DECOMPRESSED_SIZE
             )));
         }
+        let payload_len = data.len() - 4;
+        // Each LZ4 block byte can amplify output at most ~255x; reject impossible declared sizes
+        // before lz4_flex pre-allocates Vec::with_capacity(declared_size).
+        let max_possible = if payload_len == 0 {
+            0
+        } else {
+            payload_len.saturating_mul(255).saturating_add(256)
+        };
+        if declared_size > max_possible {
+            return Err(EraError::decompression(format!(
+                "LZ4 declared size {} exceeds maximum possible expansion bound {} for {} payload bytes",
+                declared_size, max_possible, payload_len
+            )));
+        }
         match lz4_flex::decompress_size_prepended(data) {
             Ok(decompressed) => Ok(Bytes::from(decompressed)),
             Err(e) => Err(EraError::decompression(format!(
@@ -214,5 +232,20 @@ mod tests {
         let decompressed = decompress(&compressed).unwrap();
 
         assert_eq!(data.as_slice(), decompressed.as_ref());
+    }
+
+    #[test]
+    fn test_lz4_rejects_amplification_bomb_before_allocating() {
+        let compressor = LZ4Compressor::default();
+        // 4-byte LE header claiming 256 MiB uncompressed output from a 1-byte LZ4 payload
+        let bomb = [0x00u8, 0x00, 0x00, 0x10, 0xFF];
+        let err = compressor.decompress(&bomb).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("amplification")
+                || msg.contains("maximum possible")
+                || msg.contains("bound"),
+            "expected pre-allocation amplification guard error, got: {msg}"
+        );
     }
 }

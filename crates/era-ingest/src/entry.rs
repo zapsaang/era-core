@@ -177,12 +177,18 @@ impl FileEntry {
         let metadata = std::fs::symlink_metadata(path)?;
         let relative_path = path.strip_prefix(relative_to).unwrap_or(path).to_path_buf();
 
-        let file_type = if metadata.is_file() {
+        let ft = metadata.file_type();
+        let file_type = if ft.is_file() {
             FileType::File
-        } else if metadata.is_dir() {
+        } else if ft.is_dir() {
             FileType::Directory
-        } else {
+        } else if ft.is_symlink() {
             FileType::Symlink
+        } else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("unsupported special file type: {}", path.display()),
+            ));
         };
 
         #[cfg(unix)]

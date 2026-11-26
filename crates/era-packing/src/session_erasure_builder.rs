@@ -130,7 +130,9 @@ impl<'a> SessionErasureBlockBuilder<'a> {
         block_id: era_common::BlockId,
         data: &[u8],
     ) -> Result<ErasureShardedBlock> {
-        let original_len = data.len() as u32;
+        let original_len = u32::try_from(data.len()).map_err(|_| {
+            era_common::EraError::InvalidConfig("erasure payload exceeds u32".into())
+        })?;
 
         // Encode with Reed-Solomon
         let shards = self.coder.encode(data)?;

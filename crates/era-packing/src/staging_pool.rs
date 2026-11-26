@@ -42,6 +42,13 @@
 use era_common::UniqueChunk;
 use tracing::trace;
 
+/// Maximum number of active staging bins (`k`) permitted to bound memory allocations.
+pub const MAX_STAGING_BINS: usize = 1024;
+/// Maximum target block size (256 MiB) permitted in a staging pool.
+pub const MAX_STAGING_TARGET_SIZE: usize = 256 * 1024 * 1024;
+/// Maximum chunks packed into one bin (mirrors `u16` `BlockChunkIndex` entry cap).
+const MAX_BIN_CHUNKS: usize = u16::MAX as usize;
+
 /// A staging pool that implements k-Bounded Best-Fit bin packing
 ///
 /// This structure maintains k active bins (staging buffers) and uses
@@ -88,15 +95,15 @@ impl StagingPool {
     /// - k=8: Balanced (recommended default)
     /// - k=16: Best space efficiency, higher memory usage
     pub fn new(k: usize, target_size: usize) -> era_common::Result<Self> {
-        if k == 0 {
-            return Err(era_common::EraError::InvalidConfig(
-                "k must be at least 1".into(),
-            ));
+        if k == 0 || k > MAX_STAGING_BINS {
+            return Err(era_common::EraError::InvalidConfig(format!(
+                "k must be between 1 and {MAX_STAGING_BINS}"
+            )));
         }
-        if target_size == 0 {
-            return Err(era_common::EraError::InvalidConfig(
-                "target_size must be positive".into(),
-            ));
+        if target_size == 0 || target_size > MAX_STAGING_TARGET_SIZE {
+            return Err(era_common::EraError::InvalidConfig(format!(
+                "target_size must be between 1 and {MAX_STAGING_TARGET_SIZE}"
+            )));
         }
 
         let bins = (0..k)
@@ -120,11 +127,7 @@ impl StagingPool {
     /// Lower values = more aggressive flushing, less optimal packing
     /// Higher values = better packing, but more memory usage
     pub fn with_flush_threshold(mut self, percent: usize) -> Self {
-        assert!(
-            percent > 0 && percent <= 100,
-            "flush_threshold must be between 1 and 100"
-        );
-        self.flush_threshold_percent = percent;
+        self.flush_threshold_percent = percent.clamp(1, 100);
         self
     }
 
@@ -152,13 +155,20 @@ impl StagingPool {
             return Some(self.pack_single(chunk));
         }
 
-        // Best-Fit: find the bin with minimum remaining space that can fit the chunk
+        // Best-Fit: find the bin with minimum remaining space that can still fit the chunk
+        // within both byte target_size and the u16 BlockChunkIndex entry cap.
         let best_fit_bin = self
             .bins
             .iter()
             .enumerate()
-            .filter(|(_, bin)| bin.current_size + chunk_size <= self.target_size)
-            .min_by_key(|(_, bin)| self.target_size - bin.current_size - chunk_size)
+            .filter(|(_, bin)| {
+                bin.chunks.len() < MAX_BIN_CHUNKS
+                    && bin
+                        .current_size
+                        .checked_add(chunk_size)
+                        .is_some_and(|total| total <= self.target_size)
+            })
+            .min_by_key(|(_, bin)| self.target_size - (bin.current_size + chunk_size))
             .map(|(idx, _)| idx);
 
         if let Some(idx) = best_fit_bin {
@@ -174,15 +184,17 @@ impl StagingPool {
             bin.chunks.push(chunk);
             bin.current_size += chunk_size;
 
-            // Check if we should flush this bin
-            let flush_threshold = (self.target_size * self.flush_threshold_percent) / 100;
-            if bin.current_size >= flush_threshold {
+            // Check if we should flush this bin (u128 avoids overflow on large target_size)
+            let flush_threshold =
+                ((self.target_size as u128 * self.flush_threshold_percent as u128) / 100) as usize;
+            if bin.current_size >= flush_threshold || bin.chunks.len() >= MAX_BIN_CHUNKS {
                 trace!(
-                    "Bin {} reached {}% capacity ({}/{}), flushing",
+                    "Bin {} reached {}% capacity ({}/{}) or max chunks ({}), flushing",
                     idx,
                     self.flush_threshold_percent,
                     bin.current_size,
-                    self.target_size
+                    self.target_size,
+                    bin.chunks.len()
                 );
                 Some(self.flush_bin(idx))
             } else {
@@ -461,5 +473,32 @@ mod tests {
         let stats = pool.stats();
         assert!(stats.total_chunks > 0);
         assert!(stats.total_buffered_size > 0);
+    }
+
+    #[test]
+    fn test_staging_pool_rejects_unbounded_k_and_caps_bin_chunks() {
+        assert!(
+            StagingPool::new(1_000_000, 4 * 1024 * 1024).is_err(),
+            "StagingPool::new must reject excessive bin count k"
+        );
+
+        let mut pool = StagingPool::new(1, 1024 * 1024)
+            .unwrap()
+            .with_flush_threshold(100);
+        let mut flushed = Vec::new();
+        for i in 0..70_000u32 {
+            let chunk = UniqueChunk::new(
+                Bytes::from_static(b"x"),
+                ChunkHash::from_bytes([u8::try_from(i % 251).unwrap(); 32]),
+            );
+            if let Some(block) = pool.push(chunk) {
+                flushed.push(block);
+            }
+        }
+        flushed.extend(pool.flush_all());
+        assert!(
+            flushed.iter().all(|b| b.chunks.len() <= u16::MAX as usize),
+            "every packed block must stay within u16::MAX chunks"
+        );
     }
 }

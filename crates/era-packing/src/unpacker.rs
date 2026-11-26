@@ -110,11 +110,14 @@ impl UnpackedBlock {
 
     /// Get a chunk by its index position
     pub fn get_chunk(&self, idx: usize) -> Option<Bytes> {
-        self.index.entries.get(idx).map(|entry| {
-            let start = entry.offset as usize;
-            let end = start + entry.length as usize;
-            self.data.slice(start..end)
-        })
+        let entry = self.index.entries.get(idx)?;
+        let start = usize::try_from(entry.offset).ok()?;
+        let len = usize::try_from(entry.length).ok()?;
+        let end = start.checked_add(len)?;
+        if end > self.data.len() {
+            return None;
+        }
+        Some(self.data.slice(start..end))
     }
 }
 
@@ -365,5 +368,37 @@ mod tests {
         let result = unpacker.unpack(&encrypted);
 
         assert!(result.is_err(), "Truncated block should fail");
+    }
+
+    #[test]
+    fn test_unpacked_block_get_chunk_rejects_oob_without_panic() {
+        use era_common::{BlockChunkIndex, ChunkHash, ChunkIndexEntry};
+        let unpacked = UnpackedBlock {
+            block_id: BlockId::new(0),
+            index: BlockChunkIndex {
+                count: 2,
+                entries: vec![
+                    ChunkIndexEntry {
+                        hash: ChunkHash::from_bytes([1u8; 32]),
+                        offset: 100,
+                        length: 10,
+                    },
+                    ChunkIndexEntry {
+                        hash: ChunkHash::from_bytes([2u8; 32]),
+                        offset: u32::MAX - 2,
+                        length: 10,
+                    },
+                ],
+            },
+            data: Bytes::from_static(b"small"),
+        };
+        assert!(
+            unpacked.get_chunk(0).is_none(),
+            "out-of-bounds offset must return None instead of panicking"
+        );
+        assert!(
+            unpacked.get_chunk(1).is_none(),
+            "overflowing offset+length must return None instead of panicking"
+        );
     }
 }

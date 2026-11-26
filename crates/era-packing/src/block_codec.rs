@@ -79,14 +79,19 @@ pub fn decrypt_and_decompress_for_type(
         return Err(EraError::decompression("Block too small"));
     }
 
-    let index_len = u32::from_le_bytes([
+    let index_len_u32 = u32::from_le_bytes([
         decompressed[0],
         decompressed[1],
         decompressed[2],
         decompressed[3],
-    ]) as usize;
+    ]);
+    let index_len = usize::try_from(index_len_u32)
+        .map_err(|_| EraError::decompression("Index length exceeds usize"))?;
+    let data_start = 4usize
+        .checked_add(index_len)
+        .ok_or_else(|| EraError::decompression("Index length overflow"))?;
 
-    if index_len > decompressed.len() {
+    if data_start > decompressed.len() {
         return Err(EraError::decompression(format!(
             "index_len {} exceeds decompressed data length {}",
             index_len,
@@ -94,16 +99,11 @@ pub fn decrypt_and_decompress_for_type(
         )));
     }
 
-    if decompressed.len() < 4 + index_len {
-        return Err(EraError::decompression("Index length exceeds block size"));
-    }
-
     // Parse index (Protobuf)
-    let index_bytes = &decompressed[4..4 + index_len];
+    let index_bytes = &decompressed[4..data_start];
     let proto_index: era_common::proto::BlockChunkIndex =
         era_common::deserialize_proto(index_bytes)?;
     let index: BlockChunkIndex = proto_index.try_into()?;
-    let data_start = 4 + index_len;
 
     // Extract data (zero-copy slice)
     let data = decompressed.slice(data_start..);
@@ -125,8 +125,13 @@ pub fn extract_chunk_by_hash(
 ) -> Result<Option<Bytes>> {
     for entry in &index.entries {
         if &entry.hash == chunk_hash {
-            let start = entry.offset as usize;
-            let end = start + entry.length as usize;
+            let start = usize::try_from(entry.offset)
+                .map_err(|_| EraError::decompression("Chunk offset exceeds usize"))?;
+            let len = usize::try_from(entry.length)
+                .map_err(|_| EraError::decompression("Chunk length exceeds usize"))?;
+            let end = start
+                .checked_add(len)
+                .ok_or_else(|| EraError::decompression("Chunk offset + length overflow"))?;
 
             if end > data.len() {
                 return Err(EraError::decompression("Chunk offset exceeds data size"));
@@ -150,8 +155,13 @@ pub fn extract_all_chunks(index: &BlockChunkIndex, data: &Bytes) -> Result<era_c
     let mut chunks = era_common::ChunkVec::new();
 
     for entry in &index.entries {
-        let start = entry.offset as usize;
-        let end = start + entry.length as usize;
+        let start = usize::try_from(entry.offset)
+            .map_err(|_| EraError::decompression("Chunk offset exceeds usize"))?;
+        let len = usize::try_from(entry.length)
+            .map_err(|_| EraError::decompression("Chunk length exceeds usize"))?;
+        let end = start
+            .checked_add(len)
+            .ok_or_else(|| EraError::decompression("Chunk offset + length overflow"))?;
 
         if end > data.len() {
             return Err(EraError::decompression("Chunk offset exceeds data size"));

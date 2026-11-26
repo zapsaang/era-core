@@ -3,7 +3,7 @@
 use bytes::{BufMut, BytesMut};
 use era_codec::Compressor;
 use era_common::{
-    BlockChunkIndex, BlockId, ChunkIndexEntry, EncryptedMacroBlock, Result, UniqueChunk,
+    BlockChunkIndex, BlockId, ChunkIndexEntry, EncryptedMacroBlock, EraError, Result, UniqueChunk,
 };
 use era_crypto::DerivedKey;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -73,7 +73,10 @@ impl MacroBlockBuilder {
 
     /// Pack multiple chunks into a single MacroBlock
     pub fn pack_chunks(&self, chunks: Vec<UniqueChunk>) -> Result<EncryptedMacroBlock> {
-        let block_id = BlockId::new(self.next_block_id.fetch_add(1, Ordering::SeqCst));
+        let block_id_seq = self.next_block_id.fetch_add(1, Ordering::SeqCst);
+        let block_id = BlockId::new(block_id_seq);
+        let chunk_count = u16::try_from(chunks.len())
+            .map_err(|_| EraError::InvalidConfig("chunk count exceeds u16".into()))?;
 
         // Build chunk index
         let mut index_entries = Vec::with_capacity(chunks.len());
@@ -82,31 +85,41 @@ impl MacroBlockBuilder {
         for chunk in &chunks {
             let entry = ChunkIndexEntry {
                 hash: chunk.hash,
-                offset: data.len() as u32,
-                length: chunk.data.len() as u32,
+                offset: u32::try_from(data.len())
+                    .map_err(|_| EraError::InvalidConfig("chunk offset exceeds u32".into()))?,
+                length: u32::try_from(chunk.data.len())
+                    .map_err(|_| EraError::InvalidConfig("chunk length exceeds u32".into()))?,
             };
             index_entries.push(entry);
             data.put_slice(&chunk.data);
         }
 
         let chunk_index = BlockChunkIndex {
-            count: chunks.len() as u16,
+            count: chunk_count,
             entries: index_entries,
         };
 
         // Serialize: [index_length(4) | index_data | chunk_data]
         let proto_index: era_common::proto::BlockChunkIndex = chunk_index.into();
         let index_bytes = era_common::serialize_proto(&proto_index)?;
-        let original_size = 4 + index_bytes.len() + data.len();
+        let index_len = u32::try_from(index_bytes.len())
+            .map_err(|_| EraError::InvalidConfig("chunk index exceeds u32".into()))?;
+        let original_size = 4usize
+            .checked_add(index_bytes.len())
+            .and_then(|s| s.checked_add(data.len()))
+            .ok_or_else(|| EraError::InvalidConfig("MacroBlock plaintext size overflow".into()))?;
+        let original_size_u32 = u32::try_from(original_size)
+            .map_err(|_| EraError::InvalidConfig("MacroBlock plaintext exceeds u32".into()))?;
 
         let mut full_data = BytesMut::with_capacity(original_size);
-        full_data.put_u32_le(index_bytes.len() as u32);
+        full_data.put_u32_le(index_len);
         full_data.put_slice(&index_bytes);
         full_data.put_slice(&data);
 
         // Compress
         let compressed = self.compressor.compress(&full_data)?;
-        let compressed_size = compressed.len();
+        let compressed_size = u32::try_from(compressed.len())
+            .map_err(|_| EraError::InvalidConfig("compressed block exceeds u32".into()))?;
 
         // Encrypt with nonce context for safety
         let encrypted = era_crypto::encrypt_with_context(
@@ -122,9 +135,9 @@ impl MacroBlockBuilder {
         Ok(EncryptedMacroBlock {
             block_id,
             data: encrypted,
-            original_size: original_size as u32,
-            compressed_size: compressed_size as u32,
-            chunk_count: chunks.len() as u16,
+            original_size: original_size_u32,
+            compressed_size,
+            chunk_count,
         })
     }
 

@@ -187,12 +187,8 @@ impl<R: AsyncRead + Unpin> StreamingChunker<R> {
     /// so an arbitrary [`ChunkerConfig::max_size`] cannot turn construction into
     /// an out-of-memory abort.
     pub fn new(reader: R, config: ChunkerConfig) -> Self {
-        // Buffer needs to be large enough to:
-        // 1. Hold at least one max_size chunk
-        // 2. Have room for the next read while processing
-        // Use 3x max_size for optimal performance
         let buffer_size = if config.validate().is_ok() {
-            config.max_size.saturating_mul(3)
+            config.max_size.saturating_mul(3).max(config.max_size)
         } else {
             0
         };
@@ -207,30 +203,24 @@ impl<R: AsyncRead + Unpin> StreamingChunker<R> {
         }
     }
 
-    /// Ensure buffer has enough data to process a chunk
-    /// Returns true if there's data available, false if EOF with no data
+    /// Fill buffer until either EOF or at least `config.max_size` unread bytes are available.
+    ///
+    /// Buffering a full `max_size` lookahead window guarantees that short `AsyncRead` reads
+    /// and internal buffer boundaries never perturb FastCDC cut points relative to `Chunker::chunk_all`.
     async fn ensure_data(&mut self) -> std::io::Result<bool> {
-        // OPTIMIZATION: If buffer is empty, reset pointers (zero cost)
-        if self.position == self.valid_len {
-            self.position = 0;
-            self.valid_len = 0;
-        }
-
-        // If we've consumed most of the buffer, compact it
-        // OPTIMIZED: Delay compaction until 75% instead of 50% to reduce frequency
-        // Analysis showed copy_within is extremely fast (>150 GiB/s), so this
-        // optimization has minimal performance impact, but improves code clarity
-        if self.position > (self.buffer.len() * 3) / 4 {
-            let remaining = self.valid_len - self.position;
-            if remaining > 0 {
-                self.buffer.copy_within(self.position..self.valid_len, 0);
+        loop {
+            let available = self.valid_len - self.position;
+            if self.eof || available >= self.config.max_size {
+                return Ok(available > 0);
             }
-            self.position = 0;
-            self.valid_len = remaining;
-        }
-
-        // Fill buffer if we have space and haven't hit EOF
-        if self.valid_len < self.buffer.len() && !self.eof {
+            if available == 0 {
+                self.position = 0;
+                self.valid_len = 0;
+            } else if self.buffer.len() - self.valid_len < self.config.max_size - available {
+                self.buffer.copy_within(self.position..self.valid_len, 0);
+                self.position = 0;
+                self.valid_len = available;
+            }
             let n = self.reader.read(&mut self.buffer[self.valid_len..]).await?;
             if n == 0 {
                 self.eof = true;
@@ -238,9 +228,6 @@ impl<R: AsyncRead + Unpin> StreamingChunker<R> {
                 self.valid_len += n;
             }
         }
-
-        // Return true if we have any data to process
-        Ok(self.position < self.valid_len)
     }
 
     /// Get the next chunk using FastCDC algorithm
@@ -472,6 +459,61 @@ mod tests {
             // Verify hash is correct
             let expected_hash = era_crypto::hash(&chunk.data);
             assert_eq!(chunk.hash, expected_hash);
+        }
+    }
+
+    struct ShortReader<'a> {
+        data: &'a [u8],
+        step: usize,
+        pos: usize,
+    }
+
+    impl tokio::io::AsyncRead for ShortReader<'_> {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            let rem = self.data.len() - self.pos;
+            let n = rem.min(self.step).min(buf.remaining());
+            buf.put_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn test_streaming_chunker_short_read_and_tail_parity() {
+        let config = ChunkerConfig::new(256, 1024, 4096);
+        let reference = Chunker::new(config.clone()).unwrap();
+        let data: Vec<u8> = (0..(4096 * 9 + 137))
+            .map(|i| ((i * 73 + 19) % 251) as u8)
+            .collect();
+        let expected = reference.chunk_all(&data);
+
+        for step in [1usize, 37, 509, 2500] {
+            let reader = ShortReader {
+                data: &data,
+                step,
+                pos: 0,
+            };
+            let mut streaming = StreamingChunker::new(reader, config.clone());
+            let mut actual = Vec::new();
+            while let Some(chunk) = streaming.next_chunk().await.unwrap() {
+                actual.push(chunk);
+            }
+            assert_eq!(
+                actual.len(),
+                expected.len(),
+                "StreamingChunker chunk count diverged for read step={step}"
+            );
+            for (idx, (a, e)) in actual.iter().zip(expected.iter()).enumerate() {
+                assert_eq!(
+                    a.hash, e.hash,
+                    "StreamingChunker chunk {idx} hash diverged for step={step}"
+                );
+                assert_eq!(a.data, e.data);
+            }
         }
     }
 }
