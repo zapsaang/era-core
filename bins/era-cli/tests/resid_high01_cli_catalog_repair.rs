@@ -78,7 +78,7 @@ fn resid_high01_cli_repairs_damaged_primary_catalog_on_volume_zero() {
     let dry_run_assert = era_cmd()
         .args(["repair", archive.to_str().unwrap(), "--password", PASSWORD])
         .assert()
-        .success();
+        .code(2);
     let dry_run_out = format!(
         "{}\n{}",
         String::from_utf8_lossy(&dry_run_assert.get_output().stdout),

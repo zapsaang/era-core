@@ -13,15 +13,133 @@ use era_engine::{
 };
 use indicatif::{HumanBytes, HumanDuration, ProgressStyle};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 use tracing::{error, info, warn};
 use zeroize::Zeroizing;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepairOutcome {
+    Complete,
+    DryRunPending,
+}
+
+fn reject_symlink_path(path: &Path, label: &str) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            anyhow::bail!(
+                "Refusing to write {label} through symbolic link '{}'",
+                path.display()
+            );
+        }
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => {
+            Err(err).with_context(|| format!("Failed to inspect {label} path '{}'", path.display()))
+        }
+    }
+}
+
+fn collect_raw_archive_volume_paths(
+    output: &Path,
+    expected_volumes: Option<usize>,
+) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    let min_volumes = expected_volumes.unwrap_or(1).max(1);
+    let vol0 = era_engine::volume_path(output, 0);
+    if output != vol0 {
+        paths.push(output.to_path_buf());
+    }
+    for seq_idx in 0..min_volumes {
+        let Ok(seq) = u16::try_from(seq_idx) else {
+            break;
+        };
+        paths.push(era_engine::volume_path(output, seq));
+    }
+    if let Ok(start_seq) = u16::try_from(min_volumes) {
+        for seq in start_seq..=u16::MAX {
+            let vol_path = era_engine::volume_path(output, seq);
+            if std::fs::symlink_metadata(&vol_path).is_ok() {
+                paths.push(vol_path);
+            } else {
+                break;
+            }
+        }
+    }
+    paths
+}
+
+fn write_file_atomic_no_follow(
+    target: &Path,
+    contents: &[u8],
+    unix_mode: Option<u32>,
+    label: &str,
+) -> Result<()> {
+    use std::fs::OpenOptions;
+    use std::io::Write;
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    reject_symlink_path(target, label)?;
+
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = target
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .ok_or_else(|| anyhow::anyhow!("Invalid {label} path '{}'", target.display()))?;
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{file_name}.era-tmp.{}.{seq}", std::process::id()));
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        if let Some(mode) = unix_mode {
+            opts.mode(mode);
+        }
+    }
+
+    let mut file = opts
+        .open(&tmp_path)
+        .with_context(|| format!("Failed to stage {label} at {}", tmp_path.display()))?;
+
+    let write_res = (|| -> Result<()> {
+        #[cfg(unix)]
+        if let Some(mode) = unix_mode {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(mode))
+                .with_context(|| format!("Failed to set permissions on {}", tmp_path.display()))?;
+        }
+        file.write_all(contents)
+            .with_context(|| format!("Failed to write {label} to {}", tmp_path.display()))?;
+        file.sync_all()
+            .with_context(|| format!("Failed to sync {label} at {}", tmp_path.display()))?;
+        Ok(())
+    })();
+
+    drop(file);
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    reject_symlink_path(target, label)?;
+    if let Err(err) = std::fs::rename(&tmp_path, target) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err)
+            .with_context(|| format!("Failed to commit {label} to {}", target.display()));
+    }
+    Ok(())
+}
 
 /// Get password from user with a professional prompt
 ///
 /// If password is provided via CLI argument, use it directly (for scripting).
 /// Otherwise, prompt the user with a styled password input.
-fn prompt_for_passwords() -> Result<Vec<String>> {
+fn prompt_for_passwords() -> Result<Vec<Zeroizing<String>>> {
     let mut passwords = Vec::new();
     loop {
         let prompt = if passwords.is_empty() {
@@ -29,11 +147,13 @@ fn prompt_for_passwords() -> Result<Vec<String>> {
         } else {
             "Enter additional decryption password (empty to finish)"
         };
-        let pw = Password::with_theme(&ColorfulTheme::default())
-            .with_prompt(prompt)
-            .allow_empty_password(true)
-            .interact()
-            .context("Failed to read password")?;
+        let pw = Zeroizing::new(
+            Password::with_theme(&ColorfulTheme::default())
+                .with_prompt(prompt)
+                .allow_empty_password(true)
+                .interact()
+                .context("Failed to read password")?,
+        );
         if pw.is_empty() {
             break;
         }
@@ -50,32 +170,41 @@ fn prompt_for_passwords() -> Result<Vec<String>> {
 fn get_passwords_with_confirmation(
     passwords: &[String],
     shares: Option<usize>,
-) -> Result<Vec<String>> {
+) -> Result<Vec<Zeroizing<String>>> {
     if !passwords.is_empty() {
-        return Ok(passwords.to_vec());
+        return Ok(passwords
+            .iter()
+            .map(|p| Zeroizing::new(p.clone()))
+            .collect());
     }
     if let Some(n) = shares {
         let mut result = Vec::with_capacity(n);
-        let p = Password::with_theme(&ColorfulTheme::default())
-            .with_prompt("Enter encryption password 1/".to_string() + &n.to_string())
-            .with_confirmation("Confirm password", "Passwords do not match")
-            .interact()
-            .context("Failed to read password")?;
+        let p = Zeroizing::new(
+            Password::with_theme(&ColorfulTheme::default())
+                .with_prompt("Enter encryption password 1/".to_string() + &n.to_string())
+                .with_confirmation("Confirm password", "Passwords do not match")
+                .interact()
+                .context("Failed to read password")?,
+        );
         result.push(p);
         for i in 1..n {
-            let p = Password::with_theme(&ColorfulTheme::default())
-                .with_prompt(format!("Enter encryption password {}/{}", i + 1, n))
-                .interact()
-                .context("Failed to read password")?;
+            let p = Zeroizing::new(
+                Password::with_theme(&ColorfulTheme::default())
+                    .with_prompt(format!("Enter encryption password {}/{}", i + 1, n))
+                    .interact()
+                    .context("Failed to read password")?,
+            );
             result.push(p);
         }
         Ok(result)
     } else {
-        let p = Password::with_theme(&ColorfulTheme::default())
-            .with_prompt("Enter encryption password")
-            .with_confirmation("Confirm password", "Passwords do not match")
-            .interact()
-            .context("Failed to read password")?;
+        let p = Zeroizing::new(
+            Password::with_theme(&ColorfulTheme::default())
+                .with_prompt("Enter encryption password")
+                .with_confirmation("Confirm password", "Passwords do not match")
+                .interact()
+                .context("Failed to read password")?,
+        );
         Ok(vec![p])
     }
 }
@@ -208,8 +337,8 @@ fn load_hybrid_certificates(paths: &[PathBuf]) -> Result<Vec<era_crypto::HybridC
 
 /// Build auth providers from passwords and/or key paths.
 /// Prompts for password interactively if neither is provided.
-fn build_auth_providers(
-    passwords: &[String],
+fn build_auth_providers<S: AsRef<str>>(
+    passwords: &[S],
     key_paths: &[PathBuf],
     key_passphrase: Option<&str>,
 ) -> Result<Vec<Box<dyn era_engine::auth::AuthProvider>>> {
@@ -217,7 +346,7 @@ fn build_auth_providers(
 
     if !key_paths.is_empty() {
         let resolved =
-            resolve_key_passphrase(key_passphrase, passwords.first().map(|s| s.as_str()));
+            resolve_key_passphrase(key_passphrase, passwords.first().map(|s| s.as_ref()));
         let keypairs = load_private_keys(key_paths, resolved.as_ref().map(|z| z.as_str()))?;
         for kp in keypairs {
             match kp {
@@ -233,31 +362,31 @@ fn build_auth_providers(
         }
     }
 
-    if passwords.len() > 1 {
+    if !passwords.is_empty() {
         for p in passwords {
-            providers.push(Box::new(era_engine::auth::PasswordProvider::new(p.clone())));
+            providers.push(Box::new(era_engine::auth::PasswordProvider::new(
+                p.as_ref().to_string(),
+            )));
         }
-    } else if !passwords.is_empty() {
-        providers.push(Box::new(era_engine::auth::PasswordProvider::new(
-            passwords[0].clone(),
-        )));
     } else if key_paths.is_empty() {
         let pws = prompt_for_passwords()?;
         for pw in pws {
-            providers.push(Box::new(era_engine::auth::PasswordProvider::new(pw)));
+            providers.push(Box::new(era_engine::auth::PasswordProvider::new(
+                pw.as_str().to_string(),
+            )));
         }
     }
 
     Ok(providers)
 }
 
-fn check_threshold_duplicates(
-    passwords: &[String],
+fn check_threshold_duplicates<S: AsRef<str>>(
+    passwords: &[S],
     hybrid_certs: &[era_crypto::HybridCertificate],
 ) -> Result<()> {
     let mut seen_passwords = std::collections::HashSet::new();
     for pw in passwords {
-        if !seen_passwords.insert(pw.clone()) {
+        if !seen_passwords.insert(pw.as_ref()) {
             anyhow::bail!("Duplicate password detected in threshold credentials");
         }
     }
@@ -770,6 +899,7 @@ pub async fn create(args: CreateArgs<'_>) -> Result<()> {
     )?;
 
     config.distribution.strategy = MatrixDistributionStrategy::RotatingOffset;
+    config.validate().context("Invalid archive configuration")?;
     era_engine::validate_max_volume_size(max_volume_size.unwrap_or(config.volume.max_size))?;
 
     // Load certificates
@@ -789,11 +919,14 @@ pub async fn create(args: CreateArgs<'_>) -> Result<()> {
         anyhow::bail!("--certificate and --hybrid-certificate cannot be mixed");
     }
 
-    let passwords =
+    let passwords: Vec<Zeroizing<String>> =
         if passwords.is_empty() && certificate.is_none() && hybrid_certificates.is_empty() {
             get_passwords_with_confirmation(passwords, shares)?
         } else {
-            passwords.to_vec()
+            passwords
+                .iter()
+                .map(|p| Zeroizing::new(p.clone()))
+                .collect()
         };
 
     validate_threshold_args(
@@ -828,7 +961,7 @@ pub async fn create(args: CreateArgs<'_>) -> Result<()> {
         (Some(cert), 0, 1, None) => {
             info!("Multi-recipient mode: certificate + password");
             builder = builder.auth_mode(AuthMode::Hybrid {
-                password: Zeroizing::new(passwords[0].clone()),
+                password: passwords[0].clone(),
                 certificate: cert,
             });
         }
@@ -838,7 +971,7 @@ pub async fn create(args: CreateArgs<'_>) -> Result<()> {
         }
         (None, 1, 1, None) => {
             builder = builder.auth_mode(AuthMode::HybridKemWithPassword {
-                password: Zeroizing::new(passwords[0].clone()),
+                password: passwords[0].clone(),
                 certificate: hybrid_certificates[0].clone(),
             });
         }
@@ -846,12 +979,12 @@ pub async fn create(args: CreateArgs<'_>) -> Result<()> {
             builder = builder.hybrid_certificate(hybrid_certificates[0].clone());
         }
         (None, 0, 1, None) => {
-            builder = builder.password(&passwords[0]);
+            builder = builder.password(passwords[0].as_str());
         }
         (None, 0, n, Some(_)) if n >= 1 => {
-            builder = builder.password(&passwords[0]);
+            builder = builder.password(passwords[0].as_str());
             for pw in &passwords[1..] {
-                builder = builder.add_password(pw);
+                builder = builder.add_password(pw.as_str());
             }
         }
         (None, n, 0, Some(_)) if n >= 1 => {
@@ -891,18 +1024,30 @@ pub async fn create(args: CreateArgs<'_>) -> Result<()> {
         builder = builder.volume_count(v);
     }
 
+    let raw_volume_paths = collect_raw_archive_volume_paths(output, resolved_volume_count);
+    for vol_path in &raw_volume_paths {
+        reject_symlink_path(vol_path, "archive output")?;
+    }
     let excluded_paths = era_engine::collect_archive_volume_paths(output, resolved_volume_count);
+    for vol_path in &excluded_paths {
+        reject_symlink_path(vol_path, "archive output")?;
+    }
     let preexisting_volumes: std::collections::HashSet<PathBuf> = excluded_paths
         .iter()
-        .filter(|p| p.exists())
+        .filter(|p| std::fs::symlink_metadata(p).is_ok())
         .cloned()
         .collect();
+    let raw_preexisting_count = raw_volume_paths
+        .iter()
+        .filter(|p| std::fs::symlink_metadata(p).is_ok())
+        .count();
     // DATA SAFETY: create used to truncate an existing archive in place with no
     // prompt, backup or atomic replace. Refuse by default; --force is explicit.
-    if !preexisting_volumes.is_empty() && !force {
+    if (!preexisting_volumes.is_empty() || raw_preexisting_count > 0) && !force {
+        let existing_count = preexisting_volumes.len().max(raw_preexisting_count);
         anyhow::bail!(
             "Archive output already exists ({} volume file(s) for {}); refusing to overwrite it. Use --force to replace it or choose a different --output.",
-            preexisting_volumes.len(),
+            existing_count,
             output.display()
         );
     }
@@ -1280,7 +1425,7 @@ pub async fn repair(
     key_passphrase: Option<&str>,
     force: bool,
     verbose: bool,
-) -> Result<()> {
+) -> Result<RepairOutcome> {
     info!("Analyzing archive: {}", archive.display());
     info!("");
 
@@ -1361,7 +1506,7 @@ pub async fn repair(
         let (missing_volume_sequences, expected_vs_found) = match &verify_stats.archive_health {
             ArchiveHealthStatus::Healthy => {
                 info!("✅ Archive is intact. No repair needed.");
-                return Ok(());
+                return Ok(RepairOutcome::Complete);
             }
             ArchiveHealthStatus::Degraded {
                 expected_volumes,
@@ -1466,10 +1611,11 @@ pub async fn repair(
                 if repair_stats.fully_repaired() {
                     if force {
                         info!("✅ Archive successfully repaired!");
+                        return Ok(RepairOutcome::Complete);
                     } else {
                         info!("✅ Repair is possible. Run with --force to apply repairs.");
+                        return Ok(RepairOutcome::DryRunPending);
                     }
-                    return Ok(());
                 } else {
                     info!(
                         "⚠️  Partial repair: {} blocks could not be recovered.",
@@ -1530,7 +1676,7 @@ pub async fn repair(
         info!("The archive writer will automatically detect and resume from the checkpoint.");
         info!("");
         info!("To discard the checkpoint and start fresh, use --force flag.");
-        return Ok(());
+        return Ok(RepairOutcome::DryRunPending);
     }
 
     info!("Discarding checkpoint due to --force flag...");
@@ -1563,7 +1709,7 @@ pub async fn repair(
 
     info!("✅ Checkpoint discarded. You can now create a new archive.");
 
-    Ok(())
+    Ok(RepairOutcome::Complete)
 }
 
 /// Parameters for repacking an ERA archive with new settings
@@ -1617,6 +1763,10 @@ pub async fn repack(args: RepackArgs<'_>) -> Result<()> {
         block_target_size,
     } = args;
 
+    if dest_password.iter().any(|password| password.is_empty()) {
+        anyhow::bail!("Destination password must not be empty");
+    }
+
     let mut config = if compact {
         info!("Using compact preset (Zstd-19, 16MB blocks, k=32)");
         ArchiveConfig::compact_preset()
@@ -1650,6 +1800,7 @@ pub async fn repack(args: RepackArgs<'_>) -> Result<()> {
     )?;
 
     config.distribution.strategy = MatrixDistributionStrategy::RotatingOffset;
+    config.validate().context("Invalid repack configuration")?;
     era_engine::validate_max_volume_size(max_volume_size.unwrap_or(config.volume.max_size))?;
 
     info!(
@@ -1660,11 +1811,15 @@ pub async fn repack(args: RepackArgs<'_>) -> Result<()> {
 
     let start_time = Instant::now();
 
-    let effective_passwords: Vec<String> = if passwords.is_empty() && key_paths.is_empty() {
-        prompt_for_passwords()?
-    } else {
-        passwords.to_vec()
-    };
+    let effective_passwords: Vec<Zeroizing<String>> =
+        if passwords.is_empty() && key_paths.is_empty() {
+            prompt_for_passwords()?
+        } else {
+            passwords
+                .iter()
+                .map(|p| Zeroizing::new(p.clone()))
+                .collect()
+        };
 
     let source_providers = build_auth_providers(&effective_passwords, key_paths, key_passphrase)?;
     let reader = ArchiveReader::open_with_providers(input, source_providers)
@@ -1748,7 +1903,7 @@ pub async fn repack(args: RepackArgs<'_>) -> Result<()> {
                             "Source archive requires exactly one password for repack. Use explicit destination auth options."
                         );
                     }
-                    writer_builder = writer_builder.password(&effective_passwords[0]);
+                    writer_builder = writer_builder.password(effective_passwords[0].as_str());
                 } else if legacy_slots.len() == 1
                     && password_slots.is_empty()
                     && hybrid_slots.is_empty()
@@ -1829,9 +1984,9 @@ pub async fn repack(args: RepackArgs<'_>) -> Result<()> {
                             effective_passwords.len()
                         );
                     }
-                    writer_builder = writer_builder.password(&effective_passwords[0]);
+                    writer_builder = writer_builder.password(effective_passwords[0].as_str());
                     for pw in &effective_passwords[1..] {
-                        writer_builder = writer_builder.add_password(pw);
+                        writer_builder = writer_builder.add_password(pw.as_str());
                     }
                     writer_builder =
                         writer_builder.access_policy(era_engine::AccessPolicy::Threshold(t));
@@ -1871,8 +2026,11 @@ pub async fn repack(args: RepackArgs<'_>) -> Result<()> {
             _ => anyhow::bail!("Unsupported source access policy for repack"),
         }
     } else {
-        let dest_pw_source = if !dest_password.is_empty() {
-            dest_password.to_vec()
+        let dest_pw_source: Vec<Zeroizing<String>> = if !dest_password.is_empty() {
+            dest_password
+                .iter()
+                .map(|p| Zeroizing::new(p.clone()))
+                .collect()
         } else if dest_certificate.is_some() || !dest_hybrid_certs.is_empty() {
             Vec::new()
         } else if !effective_passwords.is_empty() {
@@ -1903,7 +2061,7 @@ pub async fn repack(args: RepackArgs<'_>) -> Result<()> {
         ) {
             (Some(cert), 0, 1, None) => {
                 writer_builder = writer_builder.auth_mode(era_engine::AuthMode::Hybrid {
-                    password: Zeroizing::new(dest_pw_source[0].clone()),
+                    password: dest_pw_source[0].clone(),
                     certificate: cert,
                 });
             }
@@ -1913,7 +2071,7 @@ pub async fn repack(args: RepackArgs<'_>) -> Result<()> {
             (None, 1, 1, None) => {
                 writer_builder =
                     writer_builder.auth_mode(era_engine::AuthMode::HybridKemWithPassword {
-                        password: Zeroizing::new(dest_pw_source[0].clone()),
+                        password: dest_pw_source[0].clone(),
                         certificate: dest_hybrid_certs[0].clone(),
                     });
             }
@@ -1921,12 +2079,12 @@ pub async fn repack(args: RepackArgs<'_>) -> Result<()> {
                 writer_builder = writer_builder.hybrid_certificate(dest_hybrid_certs[0].clone());
             }
             (None, 0, 1, None) => {
-                writer_builder = writer_builder.password(&dest_pw_source[0]);
+                writer_builder = writer_builder.password(dest_pw_source[0].as_str());
             }
             (None, 0, n, Some(_)) if n >= 1 => {
-                writer_builder = writer_builder.password(&dest_pw_source[0]);
+                writer_builder = writer_builder.password(dest_pw_source[0].as_str());
                 for pw in &dest_pw_source[1..] {
-                    writer_builder = writer_builder.add_password(pw);
+                    writer_builder = writer_builder.add_password(pw.as_str());
                 }
             }
             (None, n, 0, Some(_)) if n >= 1 => {
@@ -2000,7 +2158,13 @@ pub async fn keygen(
 
     let pub_path = PathBuf::from(format!("{}.pub", priv_path.display()));
 
-    if (priv_path.exists() || pub_path.exists()) && !force {
+    reject_symlink_path(&priv_path, "private key")?;
+    reject_symlink_path(&pub_path, "public key")?;
+
+    if (std::fs::symlink_metadata(&priv_path).is_ok()
+        || std::fs::symlink_metadata(&pub_path).is_ok())
+        && !force
+    {
         let overwrite = prompt_for_confirm("File already exists. Overwrite?")?;
         if !overwrite {
             bail!("Key generation aborted");
@@ -2039,7 +2203,7 @@ pub async fn keygen(
         );
     }
 
-    let (priv_pem, pub_pem) = if key_type == "hybrid" {
+    let (priv_pem, pub_pem): (Zeroizing<String>, String) = if key_type == "hybrid" {
         let keypair = era_crypto::HybridKeyPair::generate();
         let pub_pem = era_crypto::export_hybrid_public_key_as_pem(&keypair.certificate())?;
         let priv_pem = match &passphrase {
@@ -2048,7 +2212,7 @@ pub async fn keygen(
             }
             None => era_crypto::pem_support::export_hybrid_private_key_as_pem(&keypair)?,
         };
-        (priv_pem, pub_pem)
+        (Zeroizing::new(priv_pem), pub_pem)
     } else {
         let keypair = era_crypto::EraKeyPair::generate()?;
         let pub_pem = era_crypto::export_public_key_as_pem(&keypair.certificate())?;
@@ -2056,35 +2220,12 @@ pub async fn keygen(
             Some(p) => era_crypto::pem_support::export_private_key_as_encrypted_pem(&keypair, p)?,
             None => era_crypto::pem_support::export_private_key_as_pem(&keypair)?,
         };
-        (priv_pem, pub_pem)
+        (Zeroizing::new(priv_pem), pub_pem)
     };
 
-    // Write private key with owner-only permissions (critical for unencrypted PEM)
-    #[cfg(unix)]
-    {
-        use std::fs::OpenOptions;
-        use std::io::Write;
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&priv_path)
-            .with_context(|| format!("Failed to open private key {}", priv_path.display()))?;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("Failed to set permissions on {}", priv_path.display()))?;
-        file.write_all(priv_pem.as_bytes())
-            .with_context(|| format!("Failed to write private key to {}", priv_path.display()))?;
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(&priv_path, priv_pem)
-            .with_context(|| format!("Failed to write private key to {}", priv_path.display()))?;
-    }
-
-    std::fs::write(&pub_path, pub_pem)
-        .with_context(|| format!("Failed to write public key to {}", pub_path.display()))?;
+    // Write private key atomically with owner-only permissions (0600) and without following symlinks.
+    write_file_atomic_no_follow(&priv_path, priv_pem.as_bytes(), Some(0o600), "private key")?;
+    write_file_atomic_no_follow(&pub_path, pub_pem.as_bytes(), None, "public key")?;
 
     println!(
         "Generated {} keypair:",

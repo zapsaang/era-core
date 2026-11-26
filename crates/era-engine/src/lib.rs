@@ -68,7 +68,7 @@ pub use era_crypto::KeySession;
 pub use era_crypto::certificate::{EraCertificate, EraKeyPair, KeyEncapsulation};
 pub use era_crypto::hybrid_certificate::{HybridCertificate, HybridKeyPair};
 pub use era_volume::AccessPolicy;
-pub use era_volume::{RecipientSlot, RecipientType};
+pub use era_volume::{volume_path, RecipientSlot, RecipientType};
 pub use reader::{ArchiveHealthStatus, ArchiveReader, ExtractOptions, ExtractStats, VerifyStats};
 pub use recovery::{
     RecoverableWriter, RecoveryManager, RecoveryOptions, RecoveryStatus, RecoveryStrategy,

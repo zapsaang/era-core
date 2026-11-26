@@ -645,7 +645,7 @@ mod repair_corruption_scenarios {
         era_cmd()
             .args(["repair", archive.to_str().unwrap(), "--password", "pwd"])
             .assert()
-            .success();
+            .code(2);
 
         // Archive should be unchanged
         let after_bytes = fs::read(&archive).unwrap();

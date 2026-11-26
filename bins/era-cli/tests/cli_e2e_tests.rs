@@ -1028,7 +1028,7 @@ mod repair_chain_tests {
         era_cmd()
             .args(["repair", archive.to_str().unwrap(), "--password", "pwd"])
             .assert()
-            .success();
+            .code(2);
 
         let after_bytes = fs::read(&archive).unwrap();
         assert_eq!(

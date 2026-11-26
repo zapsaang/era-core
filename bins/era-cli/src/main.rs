@@ -521,7 +521,17 @@ enum Commands {
 }
 
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn main() -> std::process::ExitCode {
+    match run().await {
+        Ok(code) => code,
+        Err(err) => {
+            eprintln!("Error: {err:?}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run() -> anyhow::Result<std::process::ExitCode> {
     // Initialize tracing subscriber first
     let cli = Cli::parse();
 
@@ -598,7 +608,8 @@ async fn main() -> anyhow::Result<()> {
                 skip_symlinks,
                 force,
             })
-            .await
+            .await?;
+            Ok(std::process::ExitCode::SUCCESS)
         }
 
         Commands::Extract {
@@ -623,7 +634,8 @@ async fn main() -> anyhow::Result<()> {
                 force,
                 max_output_bytes,
             )
-            .await
+            .await?;
+            Ok(std::process::ExitCode::SUCCESS)
         }
 
         Commands::List {
@@ -632,14 +644,20 @@ async fn main() -> anyhow::Result<()> {
             key,
             key_passphrase,
             long,
-        } => commands::list(&archive, &password, &key, key_passphrase.as_deref(), long).await,
+        } => {
+            commands::list(&archive, &password, &key, key_passphrase.as_deref(), long).await?;
+            Ok(std::process::ExitCode::SUCCESS)
+        }
 
         Commands::Info {
             archive,
             password,
             key,
             key_passphrase,
-        } => commands::info(&archive, &password, &key, key_passphrase.as_deref()).await,
+        } => {
+            commands::info(&archive, &password, &key, key_passphrase.as_deref()).await?;
+            Ok(std::process::ExitCode::SUCCESS)
+        }
 
         Commands::Verify {
             archive,
@@ -655,7 +673,8 @@ async fn main() -> anyhow::Result<()> {
                 key_passphrase.as_deref(),
                 verbose,
             )
-            .await
+            .await?;
+            Ok(std::process::ExitCode::SUCCESS)
         }
 
         Commands::Repair {
@@ -666,7 +685,7 @@ async fn main() -> anyhow::Result<()> {
             force,
             verbose,
         } => {
-            commands::repair(
+            let outcome = commands::repair(
                 &archive,
                 &password,
                 &key,
@@ -674,7 +693,11 @@ async fn main() -> anyhow::Result<()> {
                 force,
                 verbose,
             )
-            .await
+            .await?;
+            Ok(match outcome {
+                commands::RepairOutcome::Complete => std::process::ExitCode::SUCCESS,
+                commands::RepairOutcome::DryRunPending => std::process::ExitCode::from(2),
+            })
         }
 
         Commands::Repack {
@@ -723,7 +746,8 @@ async fn main() -> anyhow::Result<()> {
                 flush_threshold,
                 block_target_size,
             })
-            .await
+            .await?;
+            Ok(std::process::ExitCode::SUCCESS)
         }
 
         Commands::Keygen {
@@ -731,6 +755,9 @@ async fn main() -> anyhow::Result<()> {
             output,
             force,
             no_passphrase,
-        } => commands::keygen(key_type.as_str(), output.as_deref(), force, no_passphrase).await,
+        } => {
+            commands::keygen(key_type.as_str(), output.as_deref(), force, no_passphrase).await?;
+            Ok(std::process::ExitCode::SUCCESS)
+        }
     }
 }

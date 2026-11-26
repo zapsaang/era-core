@@ -3392,7 +3392,7 @@ mod repair_tests {
         era_cmd()
             .args(["repair", archive.to_str().unwrap(), "--password", "pwd"])
             .assert()
-            .success();
+            .code(2);
 
         let size_after = fs::metadata(&archive).unwrap().len();
         assert_eq!(

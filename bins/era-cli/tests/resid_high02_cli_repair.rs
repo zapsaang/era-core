@@ -174,7 +174,7 @@ fn resid_high02_cli_detects_and_repairs_corrupted_backup_header() {
     let dry_run = era_cmd()
         .args(["repair", archive.to_str().unwrap(), "--password", PASSWORD])
         .assert()
-        .success();
+        .code(2);
     let dry_out = format!(
         "{}\n{}",
         String::from_utf8_lossy(&dry_run.get_output().stdout),

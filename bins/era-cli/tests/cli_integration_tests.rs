@@ -3036,7 +3036,7 @@ fn test_repair_dry_run_does_not_modify() {
     era_cmd()
         .args(["repair", archive.to_str().unwrap(), "--password", "pwd"])
         .assert()
-        .success();
+        .code(2);
 
     // Dry run (no --force) should not crash; mtime check is unreliable across platforms
     let _mtime_after = fs::metadata(&archive).unwrap().modified().unwrap();
