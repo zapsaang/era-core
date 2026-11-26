@@ -687,6 +687,45 @@ mod tests {
         if !check_mlock_available() {
             return;
         }
+        let page_sz = page_size();
+        let mask = !(page_sz - 1);
+
+        // Part A: deterministic refcount and munlock lifecycle on an exclusively
+        // owned interior OS page (immune to concurrent test threads sharing heap pages).
+        let backing = vec![0u8; page_sz * 3];
+        let base_addr = backing.as_ptr() as usize;
+        let owned_page = (base_addr + page_sz - 1) & mask;
+        assert!(owned_page >= base_addr && owned_page + page_sz <= base_addr + backing.len());
+
+        let ptr_a = owned_page as *const u8;
+        let ptr_b = (owned_page + 64) as *const u8;
+        assert_eq!(page_lock_refcount(ptr_a), 0);
+        let unlocks_before = page_unlock_count(ptr_a);
+
+        lock_range(ptr_a, 32).unwrap();
+        assert_eq!(page_lock_refcount(ptr_a), 1);
+
+        lock_range(ptr_b, 32).unwrap();
+        assert_eq!(page_lock_refcount(ptr_a), 2);
+
+        unlock_range(ptr_a, 32).unwrap();
+        assert_eq!(page_lock_refcount(ptr_a), 1);
+        assert_eq!(
+            page_unlock_count(ptr_a),
+            unlocks_before,
+            "releasing first owner on an exclusively owned page must not call os_munlock"
+        );
+
+        unlock_range(ptr_b, 32).unwrap();
+        assert_eq!(page_lock_refcount(ptr_a), 0);
+        assert_eq!(
+            page_unlock_count(ptr_a),
+            unlocks_before + 1,
+            "releasing final owner on an exclusively owned page must call os_munlock once"
+        );
+        drop(backing);
+
+        // Part B: end-to-end SecureBuffer Drop preservation with co-located heap buffers.
         let strict = SecureMemoryConfig {
             enable_mlock: true,
             enable_guard_pages: false,
@@ -694,27 +733,31 @@ mod tests {
         };
         let mut buffers = Vec::new();
         let mut page_mask_map: HashMap<usize, Vec<usize>> = HashMap::new();
-        let mask = !(page_size() - 1);
         let mut shared_pair: Option<(usize, usize)> = None;
 
-        for idx in 0..256 {
+        for idx in 0..512 {
             let buf = SecureBuffer::<32>::with_config(strict).unwrap();
-            let page = (buf.data.as_ptr() as usize) & mask;
+            let start = buf.data.as_ptr() as usize;
+            let end = start + buf.data.len() - 1;
+            let start_page = start & mask;
+            let end_page = end & mask;
             buffers.push(buf);
-            let entry = page_mask_map.entry(page).or_default();
-            entry.push(idx);
-            if entry.len() >= 2 {
-                shared_pair = Some((entry[0], entry[1]));
-                break;
+            if start_page == end_page {
+                let entry = page_mask_map.entry(start_page).or_default();
+                entry.push(idx);
+                if entry.len() >= 2 {
+                    shared_pair = Some((entry[0], entry[1]));
+                    break;
+                }
             }
         }
 
-        let (idx_a, idx_b) = shared_pair.expect("allocator must co-locate small buffers on a page");
+        let (idx_a, idx_b) =
+            shared_pair.expect("allocator must co-locate small single-page buffers");
         let addr_b = buffers[idx_b].data.as_ptr();
-        let initial_refs = page_lock_refcount(addr_b);
-        assert!(initial_refs >= 2);
+        assert!(page_lock_refcount(addr_b) >= 2);
 
-        // Drop all buffers except idx_b, checking idx_a specifically does not drop refcount to 0
+        // Drop all buffers except keep_b, checking drop_a does not trigger os_munlock.
         let keep_b = buffers.swap_remove(idx_b);
         let adjust_a = if idx_a < buffers.len() { idx_a } else { idx_b };
         let drop_a = buffers.swap_remove(adjust_a);
@@ -722,20 +765,22 @@ mod tests {
 
         let unlocks_before_drop_a = page_unlock_count(addr_keep);
         drop(drop_a);
-        // Only one holder dropped, and keep_b is still on the same page.
         assert!(page_lock_refcount(addr_keep) >= 1);
         assert!(keep_b.is_locked());
-        let unlocks_after_drop_a = page_unlock_count(addr_keep);
         assert_eq!(
-            unlocks_after_drop_a, unlocks_before_drop_a,
+            page_unlock_count(addr_keep),
+            unlocks_before_drop_a,
             "dropping one shared-page SecureBuffer must not call os_munlock while a sibling remains live"
         );
 
         drop(buffers);
-        assert_eq!(page_lock_refcount(addr_keep), 1);
-        assert_eq!(page_unlock_count(addr_keep), unlocks_before_drop_a);
+        assert!(page_lock_refcount(addr_keep) >= 1);
+        assert!(keep_b.is_locked());
+        assert_eq!(
+            page_unlock_count(addr_keep),
+            unlocks_before_drop_a,
+            "dropping co-located buffers while keep_b stays live must not unlock keep_b's page"
+        );
         drop(keep_b);
-        assert_eq!(page_lock_refcount(addr_keep), 0);
-        assert_eq!(page_unlock_count(addr_keep), unlocks_before_drop_a + 1);
     }
 }
