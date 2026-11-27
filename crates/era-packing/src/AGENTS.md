@@ -7,16 +7,16 @@ k-Bounded Best-Fit MacroBlock packing with resilient AEAD unpacking. L3.
 | File | Lines | Purpose |
 |------|-------|---------|
 | `lib.rs` | 56 | Facade. Re-exports: MacroBlockBuilder, SessionBlockBuilder, StagingPool, ResilientBlockUnpacker, BlockContext |
-| `builder.rs` | 370 | `MacroBlockBuilder`; `nonce_context` MUST be unique per archive |
+| `builder.rs` | 383 | `MacroBlockBuilder`; `nonce_context` MUST be unique per archive |
 | `session_builder.rs` | 828 | `SessionBlockBuilder` — session-aware construction |
-| `session_erasure_builder.rs` | 604 | Combined session + erasure builder |
-| `erasure_builder.rs` | 231 | Erasure-aware builder |
-| `unpacker.rs` | 369 | `ResilientBlockUnpacker` |
+| `session_erasure_builder.rs` | 606 | Combined session + erasure builder |
+| `erasure_builder.rs` | 233 | Erasure-aware builder |
+| `unpacker.rs` | 404 | `ResilientBlockUnpacker` |
 | `erasure_unpacker.rs` | 328 | Erasure-aware unpacker |
-| `staging_pool.rs` | 465 | k-Bounded Best-Fit staging pool |
-| `packed_chunk.rs` | 430 | Packed chunk types |
+| `staging_pool.rs` | 504 | k-Bounded Best-Fit staging pool |
+| `packed_chunk.rs` | 524 | Packed chunk types |
 | `resilient_aead.rs` | 415 | 4-tier corruption detection (see SECURITY; security contract, do not weaken) |
-| `block_codec.rs` | 233 | Block encoding helpers |
+| `block_codec.rs` | 243 | Block encoding helpers |
 | `stripe.rs` | 80 | Stripe layout math |
 | `test_helpers.rs` | 43 | #[cfg(test)] cross-crate fixtures: test_key/test_session/TEST_NONCE_CONTEXT — used by era-crypto tests |
 | `integration_performance_tests.rs` | 664 | FLAG: test file living in src/; #[cfg(test)]-gated (verified) — anomaly, keep gating |

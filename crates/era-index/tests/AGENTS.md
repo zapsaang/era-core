@@ -1,6 +1,6 @@
 # era-index tests
 
-27 test files: adversarial audit waves plus canonical persistence, compliance, recovery, and spec suites.
+29 test files: adversarial audit waves plus canonical persistence, compliance, recovery, hardening, and spec suites.
 
 ## Groups
 
@@ -9,6 +9,7 @@
 - `audit_redb_compliance.rs` (667 LOC) — redb 3.1.1 ACID compliance expectations
 - `cold_recovery_test.rs` (248 LOC) — recovery-from-volume contract checks
 - `v2_architecture_spec.rs` (456 LOC) — architecture contract checks
+- `r1_index_hardening_tests.rs` (211 LOC) & `find13_serialized_size_regression.rs` — paginated finalization (>2M cap), aligned MetaIndex/Bloom bounds, and canonical commitment checks
 
 ## Run
 

@@ -1,15 +1,15 @@
 # Engine Integration Tests
 
-73 Rust test files (~30.5k LOC) plus this `AGENTS.md` in the era-engine integration/audit surface. 279+ adversarial security audit tests. Per convention, files are grouped by role rather than enumerated individually.
+79 Rust test files (~34.6k LOC across files + sub-modules) plus this `AGENTS.md` in the era-engine integration/audit surface. 279+ adversarial security audit tests plus Round 1/Round 2 hardening and hygiene-gate suites. Per convention, files are grouped by role rather than enumerated individually.
 
 ## Audit Suites (numbered rounds)
 
 | File | Lines | Focus |
 |------|------:|-------|
-| `competitor_audit.rs` | 1369 | Core crypto, nonce safety, AEAD correctness |
-| `second_audit.rs` | 1311 | Key wrapping, Shamir secret sharing, multi-party access |
-| `third_audit.rs` | 1572 | Memory zeroization, TryFrom bounds, source patterns |
-| `fourth_audit.rs` | 1649 | Context-bound AAD, path traversal, allocation limits, VK resilience |
+| `competitor_audit.rs` | 1381 | Core crypto, nonce safety, AEAD correctness |
+| `second_audit.rs` | 1344 | Key wrapping, Shamir secret sharing, multi-party access |
+| `third_audit.rs` | 1606 | Memory zeroization, TryFrom bounds, source patterns |
+| `fourth_audit.rs` | 1662 | Context-bound AAD, path traversal, allocation limits, VK resilience |
 
 ## Adversarial Waves
 
@@ -18,25 +18,31 @@
 
 ## Matrix Cluster
 
-- `matrix_distribution_tests.rs` (709), `matrix_repair_scan_tests.rs` (614), `matrix_validation_test.rs` (244), `matrix_repro_panic.rs` (53) — shard matrix distribution, repair scans, validation, panic repro
+- `matrix_distribution_tests.rs` (705), `matrix_repair_scan_tests.rs` (933), `matrix_validation_test.rs` (244), `matrix_repro_panic.rs` (53) — shard matrix distribution, repair scans, validation, panic repro
 
 ## Multi-Volume
 
-- `multi_volume_tests.rs` (1106), `volume_adjustment_test.rs`, `volume_expansion_test.rs` — volume rotation, size adjustment, expansion
+- `multi_volume_tests.rs` (1509), `volume_adjustment_test.rs` (183), `volume_expansion_test.rs` (79) — volume rotation, size adjustment, expansion
 
 ## Repair / Recovery
 
-- `single_volume_repair_scan_tests.rs` (501), `cold_recovery_bulletproof.rs` (322), `fault_tolerance_test.rs`, `simple_fault_test.rs`, `find04_catalog_recovery.rs` — RS repair scans, cold recovery, EC Catalog backup recovery, failure-mode handling
+- `single_volume_repair_scan_tests.rs` (501), `cold_recovery_bulletproof.rs` (322), `fault_tolerance_test.rs` (182), `simple_fault_test.rs` (107), `find04_catalog_recovery.rs` (210) — RS repair scans, cold recovery, EC Catalog backup recovery, failure-mode handling
+
+## Round 1, Round 2 & Hygiene Gates
+
+- `r1_checkpoint_recovery_tests.rs` (482), `r1_write_pipeline_tests.rs` (513), `r1_extraction_security_tests.rs` (386), `r1_read_verify_repair_tests.rs` (706) — Round 1 write/resume/extraction/commitment/repair security regression suites
+- `r2_differential_fixes_tests.rs` (444), `r2_debt_remediation_tests.rs` (325) — Round 2 append/resume nonce isolation, multi-checkpoint resume, corrupt shard header repair, multi-volume non-EC append, bounded Redb cache, KDF offloading
+- `hygiene_guards_test.rs` (1228) — CI/README invariants, whole-workspace zero constant-true assertions, zero production `dead_code`/`unused*`/`warnings`/`clippy::all` suppression
 
 ## Resilience / Auth / Core Topics
 
 - `integration_tests.rs` (946), `engine_gap_tests.rs` (951) — roundtrips and pipeline gap coverage
-- `envelope_adversarial.rs` (589), `key_session_tests.rs` (406), `security_tests.rs` (336), `certificate_auth_tests.rs` (633) — envelope lifecycle, KeySession invariants, auth paths
-- `virtual_striping_tests.rs` (386), `deep_verification_test.rs` (281), `dedup_pending_tests.rs` (278) — striping resilience, verification, dedup
-- `batch_api_tests.rs` (255), `append_committed_end_invariant.rs` (256), `manifest_roundtrip.rs` (249), `small_file_packing_tests.rs` (240) — batch API, append invariants, manifest, packing
-- `root_cause_analysis_test.rs` (215), `overhaul_integration.rs` (192), `checkpoint_block_id_test.rs` (169), `self_inclusion_test.rs` (160) — diagnosis and resume continuity
+- `envelope_adversarial.rs` (589), `key_session_tests.rs` (406), `security_tests.rs` (340), `certificate_auth_tests.rs` (753) — envelope lifecycle, KeySession invariants, auth paths
+- `virtual_striping_tests.rs` (386), `deep_verification_test.rs` (298), `dedup_pending_tests.rs` (278) — striping resilience, verification, dedup
+- `batch_api_tests.rs` (255), `append_committed_end_invariant.rs` (367), `manifest_roundtrip.rs` (426), `small_file_packing_tests.rs` (240) — batch API, append invariants, manifest, packing
+- `root_cause_analysis_test.rs` (236), `overhaul_integration.rs` (192), `checkpoint_block_id_test.rs` (169), `self_inclusion_test.rs` (206) — diagnosis and resume continuity
 - `archive_health_status_test.rs` (129), `distributed_storage_tests.rs` (115), `zero_drift_append_tests.rs` (111), `catalog_debug_test.rs` (112), `concurrency_torture.rs` (93) — health reporting, storage backends, append drift, concurrency
-- `native_recursion_test.rs` (57), `mandatory_defaults.rs` (52), `shard_analysis_test.rs` (50), `preflight_manifest_dedup_test.rs` (48) — recursion, config defaults, shard analysis, preflight dedup
+- `native_recursion_test.rs` (57), `mandatory_defaults.rs` (112), `shard_analysis_test.rs` (253), `preflight_manifest_dedup_test.rs` (48) — recursion, config defaults, shard analysis, preflight dedup
 
 ## Running Tests
 

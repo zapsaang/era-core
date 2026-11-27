@@ -30,7 +30,7 @@ CLI binary (`era` command) for encrypted archival storage. L5 — top of stack, 
 ## SURFACES
 
 - `src/AGENTS.md` — source-tree map: main.rs, commands.rs, progress.rs, examples
-- `tests/AGENTS.md` — CLI integration test surface (10 test files + harness)
+- `tests/AGENTS.md` — CLI integration test surface (19 test files + harness)
 - `examples/` — batch_files_demo, guard_pages_demo
 
 ## VALIDATION

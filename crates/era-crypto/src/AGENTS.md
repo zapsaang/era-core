@@ -7,21 +7,21 @@ Security primitives — all cryptographic operations and secure memory for the 3
 | File | Lines | Purpose |
 |------|-------|---------|
 | `lib.rs` | 70 | Crate facade. Re-exports AEAD, KDF, certificate, hybrid KEM, PEM support, secure-memory, timestamp, and key-session entrypoints. |
-| `key_session.rs` | 684 | `KeySession`: MK/IK/VK envelope state. HKDF derivation, VK wrap/unwrap, per-block key derivation, Shamir split/reconstruct. IK never persisted. |
+| `key_session.rs` | 713 | `KeySession`: MK/IK/VK envelope state. HKDF derivation, VK wrap/unwrap, per-block key derivation, Shamir split/reconstruct. IK never persisted. |
 | `aead.rs` | 668 | `AeadCipher` XChaCha20-Poly1305. Nonces are derived deterministically (BLAKE3 `ERA-NONCE-V2` over nonce_context/block_id/volume_index); `nonce_context` MUST be unique per archive — hard rule. |
 | `aead_context.rs` | 478 | Context-bound AEAD: AAD = archive_id ‖ epoch_id ‖ block_type ‖ volume_index ‖ block_id. |
-| `certificate.rs` | 680 | Legacy X25519 certificate key exchange. PEM I/O, key encapsulation/decapsulation, timestamp validation. |
-| `hybrid_kem.rs` | 406 | Hybrid KEM encapsulation/decapsulation combining X25519 and ML-KEM-768. |
-| `hybrid_certificate.rs` | 209 | Post-quantum hybrid certificate (X25519 + ML-KEM-768) with PEM I/O. |
-| `pem_support.rs` | 883 | PEM loading/export for X25519 and hybrid keypairs. |
-| `secure_memory.rs` | 491 | `SecureBuffer<N>`: mlock + Zeroize on Drop. Core dump prevention (prctl/ptrace). ONLY unsafe site in workspace src. |
-| `kdf.rs` | 365 | HKDF derivation and Argon2id password → MK. Configurable memory/time cost. |
-| `key.rs` | 98 | Key type definitions and conversions. |
+| `certificate.rs` | 720 | Legacy X25519 certificate key exchange. PEM I/O, key encapsulation/decapsulation, timestamp validation. |
+| `hybrid_kem.rs` | 428 | Hybrid KEM encapsulation/decapsulation combining X25519 and ML-KEM-768. |
+| `hybrid_certificate.rs` | 256 | Post-quantum hybrid certificate (X25519 + ML-KEM-768) with PEM I/O. |
+| `pem_support.rs` | 1026 | PEM loading/export for X25519 and hybrid keypairs. |
+| `secure_memory.rs` | 786 | `SecureBuffer<N>`: mlock + Zeroize on Drop. Page-level refcounted mlock, core dump prevention (prctl/ptrace). ONLY unsafe site in workspace src. |
+| `kdf.rs` | 368 | HKDF derivation and Argon2id password → MK. Configurable memory/time cost. |
+| `key.rs` | 113 | Key type definitions and conversions. |
 | `hash.rs` | 98 | BLAKE3 content hashing, 256-bit output. |
 | `hkdf_utils.rs` | 95 | HKDF-SHA256 helpers shared across wrap paths. |
-| `commitment.rs` | 172 | Cryptographic commitments over key material. |
+| `commitment.rs` | 182 | Cryptographic commitments over key material and MetaIndex digests. |
 | `security_check.rs` | 113 | Runtime security invariant checks. |
-| `timestamp.rs` | 217 | Timestamp generation/validation for certificate paths. |
+| `timestamp.rs` | 221 | Timestamp generation/validation for certificate paths. |
 
 ## KEY LIFECYCLE
 

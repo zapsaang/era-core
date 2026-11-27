@@ -1,10 +1,10 @@
 # ERA-CORE KNOWLEDGE BASE
 
-**Generated:** 2026-11-23
-**Commit:** f930fbd
+**Generated:** 2026-11-26
+**Commit:** e42245c
 **Branch:** feat_fly
 
-Post-quantum encrypted archival storage engine in Rust. 3-layer envelope encryption, FastCDC chunking, Reed-Solomon erasure coding, Shamir's secret sharing. 148.4k LOC (55.9k src), 274 .rs files, 10 workspace members.
+Post-quantum encrypted archival storage engine in Rust. 3-layer envelope encryption, FastCDC chunking, Reed-Solomon erasure coding, Shamir's secret sharing. 159.6k LOC (62.3k src), 283 .rs files, 10 workspace members.
 
 ## STRUCTURE
 
@@ -12,7 +12,7 @@ Post-quantum encrypted archival storage engine in Rust. 3-layer envelope encrypt
 era-core/
 ├── bins/era-cli/        CLI (create/extract/list/info/verify/repair/repack/keygen) + tests/common harness
 ├── crates/
-│   ├── era-engine/      L4: archive orchestration, async pipeline (writer.rs 4618 LOC is the god object)
+│   ├── era-engine/      L4: archive orchestration, async pipeline (writer.rs 5082 LOC is the god object)
 │   ├── era-packing/     L3: k-Bounded Best-Fit MacroBlock packing
 │   ├── era-ingest/      L3: FastCDC chunking (16KB-64KB-256KB), DirectoryScanner
 │   ├── era-index/       L3: V2.1 embedded dedup (Bloom + L1/L2, redb ACID)
@@ -38,22 +38,22 @@ L0: era-crypto, era-common
 
 ## CODE MAP
 
-Refs = production-source reference lines at `c12c976`: `git grep -w <symbol> HEAD -- 'crates/*/src/*.rs' 'crates/*/src/**/*.rs' 'bins/era-cli/src/*.rs' 'bins/era-cli/src/**/*.rs'` (separate tests/benches excluded).
+Refs = production-source reference lines at `e42245c`: `git grep -w <symbol> HEAD -- 'crates/*/src/*.rs' 'crates/*/src/**/*.rs' 'bins/era-cli/src/*.rs' 'bins/era-cli/src/**/*.rs'` (separate tests/benches excluded).
 
 | Symbol | File | Refs | Role |
 |--------|------|-----:|------|
-| `EraError` | `crates/era-common/src/error.rs` | 1199 | workspace error enum (~49 variants), most cross-cut type |
-| `ChunkHash` | `crates/era-common/src/types/ids.rs` | 255 | BLAKE3 content address |
-| `KeySession` | `crates/era-crypto/src/key_session.rs` | 104 | MK/IK/VK envelope state |
-| `SuperHeader` | `crates/era-volume/src/header.rs` | 105 | on-disk header v8.2, dynamic `recipients: Vec<RecipientSlot>` |
-| `VolumeReader` | `crates/era-volume/src/reader.rs` | 91 | async volume read, MAX_SHARD_SIZE validation |
-| `Catalog` | `crates/era-ingest/src/entry.rs` | 147 | file inventory + chunk refs |
-| `ArchiveManifest` | `crates/era-common/src/types/manifest.rs` | 67 | v8.2 manifest: epochs, committed horizons |
-| `ArchiveWriter` | `crates/era-engine/src/writer.rs` | 68 | create pipeline orchestrator |
-| `VolumePool` | `crates/era-volume/src/volume_pool.rs` | 55 | volume rotation + matrix shard distribution |
-| `ArchiveReader` | `crates/era-engine/src/reader.rs` | 75 | extract pipeline orchestrator |
-| `StorageBackend` | `crates/era-storage/src/traits.rs` | 35 | async I/O abstraction (Local/Memory; S3 planned) |
-| `IndexReader` | `crates/era-index/src/reader.rs` | 26 | Bloom + L1/L2 lookup + cold recovery |
+| `EraError` | `crates/era-common/src/error.rs` | 1497 | workspace error enum (~49 variants), most cross-cut type |
+| `ChunkHash` | `crates/era-common/src/types/ids.rs` | 275 | BLAKE3 content address |
+| `KeySession` | `crates/era-crypto/src/key_session.rs` | 113 | MK/IK/VK envelope state |
+| `SuperHeader` | `crates/era-volume/src/header.rs` | 129 | on-disk header v8.2, dynamic `recipients: Vec<RecipientSlot>` |
+| `VolumeReader` | `crates/era-volume/src/reader.rs` | 102 | async volume read, MAX_SHARD_SIZE validation |
+| `Catalog` | `crates/era-ingest/src/entry.rs` | 150 | file inventory + chunk refs |
+| `ArchiveManifest` | `crates/era-common/src/types/manifest.rs` | 68 | v8.2 manifest: epochs, committed horizons |
+| `ArchiveWriter` | `crates/era-engine/src/writer.rs` | 71 | create pipeline orchestrator |
+| `VolumePool` | `crates/era-volume/src/volume_pool.rs` | 60 | volume rotation + matrix shard distribution |
+| `ArchiveReader` | `crates/era-engine/src/reader.rs` | 77 | extract pipeline orchestrator |
+| `StorageBackend` | `crates/era-storage/src/traits.rs` | 40 | async I/O abstraction (Local/Memory; S3 planned) |
+| `IndexReader` | `crates/era-index/src/reader.rs` | 30 | Bloom + L1/L2 lookup + cold recovery |
 
 ## ANTI-PATTERNS (enforced by audit suites + clippy `-D warnings`)
 
@@ -136,7 +136,7 @@ cd fuzz && cargo +nightly fuzz run fuzz_footer_parse -- -max_total_time=60
 - Only `unsafe` in workspace src: `crates/era-crypto/src/secure_memory.rs` (mlock/prctl).
 - No `[workspace.lints]`, no clippy.toml/rustfmt.toml/deny.toml — enforcement is CI's `-D warnings` only. `rust-toolchain.toml` tracks `stable` matching `.github/workflows/ci.yml`.
 - `doc_gen/` is archival; last content update 2026-09-24 (`c25b7da` regenerated the AGENTS knowledge base).
-- CI is reproducibility-pinned: cargo build/lint/test commands use `--locked`, test jobs set `ulimit -n 1024`, and every job has `timeout-minutes`. `crates/era-engine/tests/hygiene_guards_test.rs` enforces the CI/README invariants and the no-tautological-test invariant.
+- CI is reproducibility-pinned: cargo build/lint/test commands use `--locked`, test jobs set `ulimit -n 1024`, and every job has `timeout-minutes`. `crates/era-engine/tests/hygiene_guards_test.rs` enforces the CI/README invariants, zero constant-true/tautological assertions across test suites, and zero `allow`/`expect` suppression of `dead_code`/`unused*`/`warnings`/`clippy::all` in production `src/`.
 
 ## Project Review Rules
 

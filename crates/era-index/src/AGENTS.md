@@ -6,10 +6,10 @@ V2.1 embedded deduplication index. L3. Depends on era-common, era-crypto, era-st
 
 | File | LOC | Role |
 |------|----:|------|
-| `lib.rs` | 652 | Crate facade. Anomaly: inlines `IndexEntry`/`IndexPage`/`MetaIndex`/`PagePointer` type definitions instead of re-exporting from builder/reader. Flag if moving them. |
-| `reader.rs` | 1288 | IndexReader — Bloom + L1 MetaIndex + L2 page lookup, legacy fallback, cold recovery from volume (`recover_from_volume`) |
-| `store.rs` | 809 | Persists index as encrypted typed blocks in-volume |
-| `builder.rs` | 603 | IndexBuilder — constructs index from chunk hashes |
+| `lib.rs` | 751 | Crate facade. Canonical index commitments (`canonical_meta_index_commitment_bytes`) plus `IndexEntry`/`IndexPage`/`MetaIndex`/`PagePointer` definitions. |
+| `reader.rs` | 1483 | IndexReader — Bloom + L1 MetaIndex + L2 page lookup, legacy fallback, cold recovery from volume (`recover_from_volume`) |
+| `store.rs` | 1003 | Persists index as encrypted typed blocks in-volume (streaming paginated `for_each_sorted_page`) |
+| `builder.rs` | 681 | IndexBuilder — constructs index from chunk hashes, exact point lookup (`get`) |
 | `chunk_index.rs` | 367 | ChunkIndex — redb-backed orchestrator across builder/reader/store |
 | `bloom_serde.rs` | 238 | Bloom filter serialization (rkyv zero-copy) |
 | `schema.rs` | 13 | Database schema (redb tables) |

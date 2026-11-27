@@ -4,14 +4,14 @@ Large integration surface for format parsing, footer/header recovery, atomicity,
 
 ## Groups
 
-16 test files. Audit numbering is workspace-global; v28 was skipped, so there is no `adversarial_audit_v28.rs` here.
+18 test files. Audit numbering is workspace-global; v28 was skipped, so there is no `adversarial_audit_v28.rs` here.
 
-- Security/regression audits (7): `adversarial_audit_v2.rs` 288, `adversarial_audit_v26.rs` 916, `adversarial_audit_v27.rs` 782, `adversarial_audit_v29.rs` 456, `adversarial_audit_v30.rs` 682, `competitor_vulnerability_audit.rs` 584, `coverage_gap_audit.rs` 744
+- Security/regression audits (8): `adversarial_audit_v2.rs` 288, `adversarial_audit_v26.rs` 916, `adversarial_audit_v27.rs` 783, `adversarial_audit_v29.rs` 456, `adversarial_audit_v30.rs` 682, `competitor_vulnerability_audit.rs` 584, `coverage_gap_audit.rs` 744, `find03_header_recovery.rs` 151
 - Parser and recovery edge cases (3): `header_adversarial.rs` 338, `floating_footer.rs` 81, `resilient_footer_reconstruction.rs` 170
-- Write/finalization guarantees (3): `atomicity_failure_full.rs` 183, `atomicity_stress.rs` 111, `property_tests.rs` 512
+- Write/finalization guarantees (4): `append_finalize_atomicity_tests.rs` 744, `atomicity_failure_full.rs` 225, `atomicity_stress.rs` 111, `property_tests.rs` 503
 - Stress, traffic-shape, and perf checks (3): `security_dos_tests.rs` 333, `traffic_analysis.rs` 183, `performance.rs` 85
 
-`property_tests.rs` is the only proptest suite in the workspace; its `property_tests.proptest-regressions` file is checked in with 2 saved seeds.
+`property_tests.rs` is the only proptest suite in the workspace (with saved seeds in `property_tests.proptest-regressions`).
 
 ## Run
 

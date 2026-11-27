@@ -7,10 +7,10 @@ Async storage backend abstraction. L1. Only dep: era-common.
 | File | LOC | Purpose |
 |------|-----|---------|
 | `lib.rs` | 16 | facade, re-exports |
-| `traits.rs` | 87 | `StorageBackend`/`StorageReader`/`StorageWriter` async traits |
-| `local.rs` | 306 | filesystem backend |
-| `memory.rs` | 310 | in-memory backend (tests) |
-| `config.rs` | 313 | backend config types |
+| `traits.rs` | 123 | `StorageBackend`/`StorageReader`/`StorageWriter` async traits (incl. `staged_path`) |
+| `local.rs` | 717 | filesystem backend (`pread`, `O_NOFOLLOW`/`O_NONBLOCK`, staged atomic replace) |
+| `memory.rs` | 523 | in-memory backend (tests) |
+| `config.rs` | 337 | backend config types |
 
 ## NOTES
 
@@ -20,7 +20,7 @@ Async storage backend abstraction. L1. Only dep: era-common.
 
 ## TEST
 
-Single test: `tests/pwrite_test.rs` (77 LOC, write/read compliance).
+Tests: `tests/pwrite_test.rs` (69 LOC, write/read compliance) and `tests/local_backend_hardening.rs` (350 LOC, `pread` race-freedom, `O_NOFOLLOW`/`O_NONBLOCK`, staged atomic replace).
 
 ```bash
 cargo test -p era-storage
