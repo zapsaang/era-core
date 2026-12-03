@@ -11,9 +11,6 @@ pub mod types;
 // Include generated Protobuf modules
 pub mod proto {
     include!(concat!(env!("OUT_DIR"), "/era.common.rs"));
-    pub mod test {
-        include!(concat!(env!("OUT_DIR"), "/era.test.rs"));
-    }
 }
 
 pub use config::*;

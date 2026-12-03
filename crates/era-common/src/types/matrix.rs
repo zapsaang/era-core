@@ -31,6 +31,7 @@ pub enum MatrixDistributionStrategy {
 
 /// Configuration for matrix distribution.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct MatrixDistributionConfig {
     /// Distribution strategy
     pub strategy: MatrixDistributionStrategy,
@@ -46,6 +47,31 @@ impl Default for MatrixDistributionConfig {
             min_volumes: 1,
             target_volumes: 6, // Optimal for 4+2 erasure
         }
+    }
+}
+
+impl MatrixDistributionConfig {
+    /// Validate matrix distribution volume bounds.
+    pub fn validate(&self) -> crate::Result<()> {
+        if self.min_volumes == 0 {
+            return Err(crate::EraError::InvalidConfig(
+                "Matrix distribution min_volumes must be >= 1".into(),
+            ));
+        }
+        if self.target_volumes == 0 || self.target_volumes > usize::from(u16::MAX) {
+            return Err(crate::EraError::InvalidConfig(format!(
+                "Matrix distribution target_volumes ({}) must be in 1..={}",
+                self.target_volumes,
+                u16::MAX
+            )));
+        }
+        if self.min_volumes > self.target_volumes {
+            return Err(crate::EraError::InvalidConfig(format!(
+                "Matrix distribution min_volumes ({}) exceeds target_volumes ({})",
+                self.min_volumes, self.target_volumes
+            )));
+        }
+        Ok(())
     }
 }
 

@@ -78,9 +78,6 @@ pub enum EraError {
     #[error("Corrupted footer: {0}")]
     CorruptedFooter(String),
 
-    #[error("Checksum mismatch: expected {expected}, got {actual}")]
-    ChecksumMismatch { expected: String, actual: String },
-
     // Volume Errors
     #[error("Volume full: {volume_id}")]
     VolumeFull { volume_id: String },
@@ -89,18 +86,11 @@ pub enum EraError {
     VolumeNotFound { volume_id: String },
 
     // Block Errors
-    #[error("Block not found: {block_id}")]
-    BlockNotFound { block_id: String },
-
     #[error("Block too large: {size} bytes (max: {max_size})")]
     BlockTooLarge { size: usize, max_size: usize },
 
     #[error("Shard too large: {size} bytes (max: {max_size})")]
     ShardTooLarge { size: usize, max_size: usize },
-
-    // Chunk Errors
-    #[error("Chunk not found: {hash}")]
-    ChunkNotFound { hash: String },
 
     // Configuration Errors
     #[error("Invalid configuration: {0}")]
@@ -116,30 +106,13 @@ pub enum EraError {
     #[error("Index error: {0}")]
     IndexError(String),
 
-    #[error("Index not found: {0}")]
-    IndexNotFound(String),
-
-    #[error("Index corruption: {0}")]
-    IndexCorruption(String),
-
     // Concurrency Errors
-    #[error("Lock poisoned: {0}")]
-    LockPoisoned(String),
-
     #[error("Channel closed: {0}")]
     ChannelClosed(String),
 
     // Async operation error
     #[error("Async operation error: {0}")]
     AsyncError(String),
-
-    // Post-Quantum Cryptography error
-    #[error("PQC operation error: {0}")]
-    PostQuantumError(String),
-
-    // Write-Ahead Log error
-    #[error("WAL error: {0}")]
-    WalError(String),
 
     // Security Errors
     #[error("Security violation: {0}")]
@@ -167,37 +140,6 @@ pub enum EraError {
         available: u64,
         message: String,
     },
-
-    #[error("Manifest load error: {0}")]
-    ManifestLoadError(String),
-
-    #[error("Footer inconsistency: field={field}, expected={expected}, actual={actual}")]
-    FooterInconsistency {
-        field: String,
-        expected: String,
-        actual: String,
-    },
-
-    #[error("All {kind} copies corrupted across {volume_count} volumes")]
-    AllTypedBlockCopiesCorrupted {
-        kind: String,
-        volume_count: usize,
-        warnings: Vec<String>,
-    },
-
-    #[error("Typed block not found: {0}")]
-    TypedBlockNotFound(String),
-
-    #[error("Repair verification failed for {kind} on volume {volume_idx}: expected_crc={expected_crc}, actual_crc={actual_crc}")]
-    RepairVerificationFailed {
-        kind: String,
-        volume_idx: usize,
-        expected_crc: u32,
-        actual_crc: u32,
-    },
-
-    #[error("Unsupported archive format: {0}")]
-    UnsupportedFormat(String),
 
     // Generic Errors
     #[error("{0}")]
@@ -245,16 +187,6 @@ impl EraError {
         Self::AsyncError(msg.into())
     }
 
-    /// Create a new PQC error
-    pub fn pqc_error(msg: impl Into<String>) -> Self {
-        Self::PostQuantumError(msg.into())
-    }
-
-    /// Create a new WAL error
-    pub fn wal_error(msg: impl Into<String>) -> Self {
-        Self::WalError(msg.into())
-    }
-
     /// Create a new security violation error
     pub fn security(msg: impl Into<String>) -> Self {
         Self::Security(msg.into())
@@ -284,55 +216,5 @@ impl EraError {
             available,
             message: message.into(),
         }
-    }
-
-    pub fn manifest_load_error(msg: impl Into<String>) -> Self {
-        Self::ManifestLoadError(msg.into())
-    }
-
-    pub fn footer_inconsistency(
-        field: impl Into<String>,
-        expected: impl Into<String>,
-        actual: impl Into<String>,
-    ) -> Self {
-        Self::FooterInconsistency {
-            field: field.into(),
-            expected: expected.into(),
-            actual: actual.into(),
-        }
-    }
-
-    pub fn all_typed_block_copies_corrupted(
-        kind: impl Into<String>,
-        volume_count: usize,
-        warnings: Vec<String>,
-    ) -> Self {
-        Self::AllTypedBlockCopiesCorrupted {
-            kind: kind.into(),
-            volume_count,
-            warnings,
-        }
-    }
-
-    pub fn typed_block_not_found(msg: impl Into<String>) -> Self {
-        Self::TypedBlockNotFound(msg.into())
-    }
-
-    pub fn repair_verification_failed(
-        kind: impl Into<String>,
-        volume_idx: usize,
-        expected_crc: u32,
-        actual_crc: u32,
-    ) -> Self {
-        Self::RepairVerificationFailed {
-            kind: kind.into(),
-            volume_idx,
-            expected_crc,
-            actual_crc,
-        }
-    }
-
-    pub fn unsupported_format(msg: impl Into<String>) -> Self {
-        Self::UnsupportedFormat(msg.into())
     }
 }

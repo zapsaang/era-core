@@ -12,10 +12,20 @@ pub const MAX_KDF_TIME_COST: u32 = 64;
 pub const MAX_KDF_PARALLELISM: u32 = 16;
 /// Minimum Argon2id memory cost per lane (KiB) required by the KDF spec (`m_cost >= 8 * p_cost`).
 pub const MIN_KDF_MEMORY_PER_LANE_KIB: u32 = 8;
+/// Maximum MacroBlock target size (252 MiB) leaving 4 MiB headroom under codec's 256 MiB limit.
+pub const MAX_BLOCK_TARGET_SIZE: usize = 252 * 1024 * 1024;
+/// Minimum volume size (bytes) required to store headers and footers (aligned with `era_volume::MIN_VOLUME_SIZE`).
+pub const MIN_VOLUME_CONFIG_SIZE: u64 = 20_608;
+/// Maximum FastCDC minimum chunk size (64 MiB).
+pub const MAX_CHUNK_MIN_SIZE: usize = 64 * 1024 * 1024;
+/// Maximum FastCDC average chunk size (256 MiB).
+pub const MAX_CHUNK_AVG_SIZE: usize = 256 * 1024 * 1024;
+/// Maximum FastCDC maximum chunk size (1 GiB, fits within `u32`).
+pub const MAX_CHUNK_MAX_SIZE: usize = 1024 * 1024 * 1024;
 
 /// Main archive configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct ArchiveConfig {
     /// Compression configuration
     pub compression: CompressionConfig,
@@ -82,12 +92,15 @@ impl ArchiveConfig {
     /// Validate the full archive configuration envelope across all sub-configs.
     pub fn validate(&self) -> crate::Result<()> {
         self.compression.validate()?;
+        self.encryption.validate()?;
+        self.volume.validate()?;
         self.block.validate()?;
         self.chunking.validate()?;
         self.packing.validate()?;
         if let Some(ec) = self.erasure {
             ec.validate()?;
         }
+        self.distribution.validate()?;
         Ok(())
     }
 }
@@ -133,17 +146,41 @@ impl BlockConfig {
                 "Block target_size must be >= 1".into(),
             ));
         }
+        if self.target_size > MAX_BLOCK_TARGET_SIZE {
+            return Err(crate::EraError::InvalidConfig(format!(
+                "Block target_size {} exceeds maximum {MAX_BLOCK_TARGET_SIZE}",
+                self.target_size
+            )));
+        }
         Ok(())
     }
 }
 
 impl ChunkingConfig {
-    /// Validate FastCDC chunk size ordering and non-zero lower bound.
+    /// Validate FastCDC chunk size ordering and bounds.
     pub fn validate(&self) -> crate::Result<()> {
         if self.min_size == 0 {
             return Err(crate::EraError::InvalidConfig(
                 "Chunking min_size must be >= 1".into(),
             ));
+        }
+        if self.min_size > MAX_CHUNK_MIN_SIZE {
+            return Err(crate::EraError::InvalidConfig(format!(
+                "Chunking min_size ({}) exceeds maximum ({MAX_CHUNK_MIN_SIZE})",
+                self.min_size
+            )));
+        }
+        if self.avg_size > MAX_CHUNK_AVG_SIZE {
+            return Err(crate::EraError::InvalidConfig(format!(
+                "Chunking avg_size ({}) exceeds maximum ({MAX_CHUNK_AVG_SIZE})",
+                self.avg_size
+            )));
+        }
+        if self.max_size > MAX_CHUNK_MAX_SIZE {
+            return Err(crate::EraError::InvalidConfig(format!(
+                "Chunking max_size ({}) exceeds maximum ({MAX_CHUNK_MAX_SIZE})",
+                self.max_size
+            )));
         }
         if self.min_size > self.avg_size {
             return Err(crate::EraError::InvalidConfig(format!(
@@ -155,6 +192,44 @@ impl ChunkingConfig {
             return Err(crate::EraError::InvalidConfig(format!(
                 "Chunking avg_size ({}) exceeds max_size ({})",
                 self.avg_size, self.max_size
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl EncryptionConfig {
+    /// Validate encryption algorithm and Argon2id KDF cost envelope.
+    pub fn validate(&self) -> crate::Result<()> {
+        if self.algorithm == EncryptionAlgorithm::None {
+            return Err(crate::EraError::InvalidConfig(
+                "EncryptionAlgorithm::None is not supported; use XChaCha20Poly1305".into(),
+            ));
+        }
+        let min_memory_kib = MIN_KDF_MEMORY_PER_LANE_KIB.saturating_mul(4);
+        if !(min_memory_kib..=MAX_KDF_MEMORY_COST_KIB).contains(&self.kdf_memory_cost) {
+            return Err(crate::EraError::InvalidConfig(format!(
+                "Encryption kdf_memory_cost {} KiB must be between {min_memory_kib} and {MAX_KDF_MEMORY_COST_KIB} KiB",
+                self.kdf_memory_cost
+            )));
+        }
+        if !(1..=MAX_KDF_TIME_COST).contains(&self.kdf_time_cost) {
+            return Err(crate::EraError::InvalidConfig(format!(
+                "Encryption kdf_time_cost {} must be between 1 and {MAX_KDF_TIME_COST}",
+                self.kdf_time_cost
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl VolumeConfig {
+    /// Validate volume configuration bounds.
+    pub fn validate(&self) -> crate::Result<()> {
+        if self.max_size < MIN_VOLUME_CONFIG_SIZE {
+            return Err(crate::EraError::InvalidConfig(format!(
+                "Volume max_size ({}) is below minimum {MIN_VOLUME_CONFIG_SIZE}",
+                self.max_size
             )));
         }
         Ok(())
@@ -175,7 +250,7 @@ pub enum CompressionAlgorithm {
 
 /// Compression configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct CompressionConfig {
     /// Algorithm to use
     pub algorithm: CompressionAlgorithm,
@@ -204,7 +279,7 @@ pub enum EncryptionAlgorithm {
 
 /// Encryption configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct EncryptionConfig {
     /// Algorithm to use
     pub algorithm: EncryptionAlgorithm,
@@ -226,7 +301,7 @@ impl Default for EncryptionConfig {
 
 /// Volume configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct VolumeConfig {
     /// Maximum volume size in bytes (default: 1GB)
     pub max_size: u64,
@@ -248,7 +323,7 @@ impl Default for VolumeConfig {
 
 /// Block configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct BlockConfig {
     /// Target block size in bytes (default: 4MB)
     pub target_size: usize,
@@ -264,7 +339,7 @@ impl Default for BlockConfig {
 
 /// Chunking configuration for FastCDC
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct ChunkingConfig {
     /// Minimum chunk size in bytes
     pub min_size: usize,
@@ -302,7 +377,7 @@ impl Default for ChunkingConfig {
 
 /// Packing configuration for k-Bounded Best-Fit
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct PackingConfig {
     /// Number of active bins (k-factor)
     /// Higher k = better packing efficiency, higher memory usage
@@ -354,5 +429,115 @@ impl Default for PackingConfig {
             k_factor: 8,         // Balanced default
             flush_threshold: 95, // Flush at 95% full
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn archive_config_rejects_unknown_fields_on_all_sections() {
+        let top_level_unknown = r#"{"access":{"policy":"threshold","threshold":2}}"#;
+        assert!(
+            serde_json::from_str::<ArchiveConfig>(top_level_unknown).is_err(),
+            "unknown top-level config field must be rejected"
+        );
+
+        for (case, payload) in [
+            ("compression", r#"{"compression":{"lvl":9}}"#),
+            ("encryption", r#"{"encryption":{"kdf_mem":1024}}"#),
+            ("volume", r#"{"volume":{"unknown_flag":true}}"#),
+            ("block", r#"{"block":{"unknown_size":4096}}"#),
+            ("chunking", r#"{"chunking":{"unknown_chunk":1024}}"#),
+            ("packing", r#"{"packing":{"k_factr":16}}"#),
+            (
+                "erasure",
+                r#"{"erasure":{"data_shards":4,"parity_shards":2,"extra":1}}"#,
+            ),
+            (
+                "distribution",
+                r#"{"distribution":{"target_volumes":6,"extra":1}}"#,
+            ),
+        ] {
+            assert!(
+                serde_json::from_str::<ArchiveConfig>(payload).is_err(),
+                "unknown nested field in {case} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn archive_config_validates_encryption_volume_block_chunking_and_distribution_bounds() {
+        let mut none_enc = ArchiveConfig::default();
+        none_enc.encryption.algorithm = EncryptionAlgorithm::None;
+        assert!(
+            none_enc.validate().is_err(),
+            "EncryptionAlgorithm::None must be rejected"
+        );
+
+        let mut zero_kdf_mem = ArchiveConfig::default();
+        zero_kdf_mem.encryption.kdf_memory_cost = 0;
+        assert!(
+            zero_kdf_mem.validate().is_err(),
+            "kdf_memory_cost = 0 must be rejected"
+        );
+
+        let mut huge_kdf_mem = ArchiveConfig::default();
+        huge_kdf_mem.encryption.kdf_memory_cost = MAX_KDF_MEMORY_COST_KIB + 1;
+        assert!(
+            huge_kdf_mem.validate().is_err(),
+            "kdf_memory_cost above MAX must be rejected"
+        );
+
+        let mut zero_kdf_time = ArchiveConfig::default();
+        zero_kdf_time.encryption.kdf_time_cost = 0;
+        assert!(
+            zero_kdf_time.validate().is_err(),
+            "kdf_time_cost = 0 must be rejected"
+        );
+
+        let mut huge_kdf_time = ArchiveConfig::default();
+        huge_kdf_time.encryption.kdf_time_cost = MAX_KDF_TIME_COST + 1;
+        assert!(
+            huge_kdf_time.validate().is_err(),
+            "kdf_time_cost above MAX must be rejected"
+        );
+
+        let mut tiny_vol = ArchiveConfig::default();
+        tiny_vol.volume.max_size = 128;
+        assert!(
+            tiny_vol.validate().is_err(),
+            "volume.max_size below header/footer minimum must be rejected"
+        );
+
+        let mut oversized_block = ArchiveConfig::default();
+        oversized_block.block.target_size = 256 * 1024 * 1024 + 1;
+        assert!(
+            oversized_block.validate().is_err(),
+            "block.target_size above codec limit must be rejected"
+        );
+
+        let mut oversized_chunk = ArchiveConfig::default();
+        oversized_chunk.chunking.max_size = usize::try_from(u32::MAX).unwrap() + 1;
+        assert!(
+            oversized_chunk.validate().is_err(),
+            "chunking.max_size exceeding proto u32 limit must be rejected"
+        );
+
+        let mut zero_dist = ArchiveConfig::default();
+        zero_dist.distribution.target_volumes = 0;
+        assert!(
+            zero_dist.validate().is_err(),
+            "distribution.target_volumes = 0 must be rejected"
+        );
+
+        let mut inverted_dist = ArchiveConfig::default();
+        inverted_dist.distribution.min_volumes = 8;
+        inverted_dist.distribution.target_volumes = 4;
+        assert!(
+            inverted_dist.validate().is_err(),
+            "distribution.min_volumes > target_volumes must be rejected"
+        );
     }
 }

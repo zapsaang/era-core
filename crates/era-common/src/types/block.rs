@@ -135,6 +135,49 @@ pub struct ErasureBlockInfo {
     pub original_len: u32,
 }
 
+impl ErasureBlockInfo {
+    /// Maximum Reed-Solomon total shard count in GF(2^8).
+    pub const MAX_TOTAL_SHARDS: usize = 255;
+    /// Maximum supported shard payload size (16 MiB).
+    pub const MAX_SHARD_SIZE_BYTES: u32 = 16 * 1024 * 1024;
+
+    /// Validate erasure block geometry and length bounds.
+    pub fn validate(&self) -> crate::Result<()> {
+        if self.data_shards == 0 {
+            return Err(crate::EraError::InvalidConfig(
+                "ErasureBlockInfo data_shards must be at least 1".into(),
+            ));
+        }
+        if self.parity_shards == 0 {
+            return Err(crate::EraError::InvalidConfig(
+                "ErasureBlockInfo parity_shards must be at least 1".into(),
+            ));
+        }
+        let total_shards = usize::from(self.data_shards) + usize::from(self.parity_shards);
+        if total_shards > Self::MAX_TOTAL_SHARDS {
+            return Err(crate::EraError::InvalidConfig(format!(
+                "ErasureBlockInfo total shards ({total_shards}) exceeds maximum {}",
+                Self::MAX_TOTAL_SHARDS
+            )));
+        }
+        if self.shard_size == 0 || self.shard_size > Self::MAX_SHARD_SIZE_BYTES {
+            return Err(crate::EraError::InvalidConfig(format!(
+                "ErasureBlockInfo shard_size {} is out of bounds [1..={}]",
+                self.shard_size,
+                Self::MAX_SHARD_SIZE_BYTES
+            )));
+        }
+        let max_original_len = u64::from(self.shard_size) * u64::from(self.data_shards);
+        if u64::from(self.original_len) > max_original_len {
+            return Err(crate::EraError::InvalidConfig(format!(
+                "ErasureBlockInfo original_len {} exceeds shard_size * data_shards ({max_original_len})",
+                self.original_len
+            )));
+        }
+        Ok(())
+    }
+}
+
 impl BlockLocation {
     /// Create a non-erasure block location.
     pub fn single(
@@ -154,7 +197,7 @@ impl BlockLocation {
 
     /// Create an erasure-coded block location with explicit shard locations.
     ///
-    /// Returns an error if `shard_offsets.len() != shard_volumes.len()`.
+    /// Returns an error if `info` is invalid or shard layout counts mismatch.
     pub fn erasure(
         volume_id: VolumeId,
         slot_index: u32,
@@ -164,11 +207,19 @@ impl BlockLocation {
         shard_offsets: Vec<u64>,
         shard_volumes: Vec<u16>,
     ) -> crate::Result<Self> {
+        info.validate()?;
         if shard_offsets.len() != shard_volumes.len() {
             return Err(crate::EraError::InvalidConfig(format!(
                 "shard_offsets length ({}) must equal shard_volumes length ({})",
                 shard_offsets.len(),
                 shard_volumes.len()
+            )));
+        }
+        let expected_siblings = usize::from(info.data_shards) + usize::from(info.parity_shards) - 1;
+        if !shard_offsets.is_empty() && shard_offsets.len() != expected_siblings {
+            return Err(crate::EraError::InvalidConfig(format!(
+                "shard_offsets length ({}) must be 0 or total_shards - 1 ({expected_siblings})",
+                shard_offsets.len()
             )));
         }
         Ok(Self {
@@ -246,6 +297,7 @@ pub struct BlockChunkIndex {
 
 /// Configuration for erasure coding
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ErasureCodeConfig {
     /// Number of data shards
     pub data_shards: u8,
@@ -610,10 +662,5 @@ impl BlockHeader {
             return false;
         }
         compute_shard_crc(data) == self.crc
-    }
-
-    /// Check if this is a legacy ShardHeader (version 0)
-    pub fn is_legacy(&self) -> bool {
-        self.version == 0
     }
 }

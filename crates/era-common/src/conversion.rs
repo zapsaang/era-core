@@ -39,7 +39,7 @@ impl TryFrom<proto::ArchiveConfig> for ArchiveConfig {
             volume: proto
                 .volume
                 .ok_or_else(|| crate::EraError::CorruptedHeader("Missing volume config".into()))?
-                .into(),
+                .try_into()?,
             block: proto
                 .block
                 .ok_or_else(|| crate::EraError::CorruptedHeader("Missing block config".into()))?
@@ -127,7 +127,7 @@ impl TryFrom<proto::EncryptionConfig> for EncryptionConfig {
                 proto.algorithm
             ))
         })?;
-        Ok(Self {
+        let parsed = Self {
             algorithm: match alg {
                 proto::encryption_config::Algorithm::None => EncryptionAlgorithm::None,
                 proto::encryption_config::Algorithm::Xchacha20poly1305 => {
@@ -136,7 +136,11 @@ impl TryFrom<proto::EncryptionConfig> for EncryptionConfig {
             },
             kdf_memory_cost: proto.kdf_memory_cost,
             kdf_time_cost: proto.kdf_time_cost,
-        })
+        };
+        parsed
+            .validate()
+            .map_err(|e| crate::EraError::CorruptedHeader(e.to_string()))?;
+        Ok(parsed)
     }
 }
 
@@ -150,20 +154,26 @@ impl From<VolumeConfig> for proto::VolumeConfig {
     }
 }
 
-impl From<proto::VolumeConfig> for VolumeConfig {
-    fn from(proto: proto::VolumeConfig) -> Self {
-        Self {
+impl TryFrom<proto::VolumeConfig> for VolumeConfig {
+    type Error = crate::EraError;
+
+    fn try_from(proto: proto::VolumeConfig) -> Result<Self, Self::Error> {
+        let parsed = Self {
             max_size: proto.max_size,
             enable_padding: proto.enable_padding,
             naming_template: proto.naming_template,
-        }
+        };
+        parsed
+            .validate()
+            .map_err(|e| crate::EraError::CorruptedHeader(e.to_string()))?;
+        Ok(parsed)
     }
 }
 
 impl From<BlockConfig> for proto::BlockConfig {
     fn from(config: BlockConfig) -> Self {
         Self {
-            target_size: config.target_size as u32,
+            target_size: u32::try_from(config.target_size).unwrap_or(u32::MAX),
         }
     }
 }
@@ -402,6 +412,11 @@ impl TryFrom<proto::ChunkIndexEntry> for ChunkIndexEntry {
         let hash: [u8; 32] = proto.hash.try_into().map_err(|_| {
             crate::EraError::Deserialization("Invalid hash length for ChunkIndexEntry".to_string())
         })?;
+        if proto.offset.checked_add(proto.length).is_none() {
+            return Err(crate::EraError::Deserialization(
+                "ChunkIndexEntry offset + length overflows u32".to_string(),
+            ));
+        }
         Ok(Self {
             hash: crate::types::ChunkHash(hash),
             offset: proto.offset,
@@ -479,7 +494,7 @@ impl TryFrom<proto::MatrixDistributionConfig> for MatrixDistributionConfig {
                 ))
             })?;
 
-        Ok(Self {
+        let parsed = Self {
             strategy: match strategy {
                 proto::matrix_distribution_config::Strategy::RotatingOffset => {
                     MatrixDistributionStrategy::RotatingOffset
@@ -487,16 +502,20 @@ impl TryFrom<proto::MatrixDistributionConfig> for MatrixDistributionConfig {
             },
             target_volumes,
             ..defaults
-        })
+        };
+        parsed
+            .validate()
+            .map_err(|e| crate::EraError::CorruptedHeader(e.to_string()))?;
+        Ok(parsed)
     }
 }
 
 impl From<ChunkingConfig> for proto::ChunkingConfig {
     fn from(config: ChunkingConfig) -> Self {
         Self {
-            min_size: config.min_size as u32,
-            avg_size: config.avg_size as u32,
-            max_size: config.max_size as u32,
+            min_size: u32::try_from(config.min_size).unwrap_or(u32::MAX),
+            avg_size: u32::try_from(config.avg_size).unwrap_or(u32::MAX),
+            max_size: u32::try_from(config.max_size).unwrap_or(u32::MAX),
             normalization_level: match config.normalization_level {
                 NormalizationLevel::Level0 => {
                     proto::chunking_config::NormalizationLevel::NormalizationLevel0.into()
@@ -557,8 +576,8 @@ impl TryFrom<proto::ChunkingConfig> for ChunkingConfig {
 impl From<PackingConfig> for proto::PackingConfig {
     fn from(config: PackingConfig) -> Self {
         Self {
-            k_factor: config.k_factor as u32,
-            flush_threshold: config.flush_threshold as u32,
+            k_factor: u32::try_from(config.k_factor).unwrap_or(u32::MAX),
+            flush_threshold: u32::try_from(config.flush_threshold).unwrap_or(u32::MAX),
         }
     }
 }
@@ -817,5 +836,67 @@ mod tests {
         let mut bad_zstd = valid_proto;
         bad_zstd.compression.as_mut().unwrap().level = 99;
         assert!(ArchiveConfig::try_from(bad_zstd).is_err());
+    }
+
+    #[test]
+    fn proto_conversion_rejects_invalid_encryption_volume_and_chunk_index_bounds() {
+        let valid_proto = proto::ArchiveConfig::from(ArchiveConfig::default());
+
+        let mut none_enc = valid_proto.clone();
+        none_enc.encryption.as_mut().unwrap().algorithm =
+            proto::encryption_config::Algorithm::None.into();
+        assert!(
+            ArchiveConfig::try_from(none_enc).is_err(),
+            "proto EncryptionAlgorithm::None must be rejected"
+        );
+
+        let mut zero_kdf = valid_proto.clone();
+        zero_kdf.encryption.as_mut().unwrap().kdf_memory_cost = 0;
+        assert!(
+            ArchiveConfig::try_from(zero_kdf).is_err(),
+            "proto kdf_memory_cost = 0 must be rejected"
+        );
+
+        let mut excessive_kdf = valid_proto.clone();
+        excessive_kdf.encryption.as_mut().unwrap().kdf_time_cost = u32::MAX;
+        assert!(
+            ArchiveConfig::try_from(excessive_kdf).is_err(),
+            "proto kdf_time_cost = u32::MAX must be rejected"
+        );
+
+        let mut tiny_vol = valid_proto;
+        tiny_vol.volume.as_mut().unwrap().max_size = 1;
+        assert!(
+            ArchiveConfig::try_from(tiny_vol).is_err(),
+            "proto volume.max_size = 1 must be rejected"
+        );
+
+        let mut truncated_block_cfg = ArchiveConfig::default();
+        truncated_block_cfg.block.target_size = 1usize << 32;
+        let proto_block = proto::BlockConfig::from(truncated_block_cfg.block);
+        assert!(
+            proto_block.target_size > 0,
+            "64-bit target_size must not silently truncate to 0 in proto"
+        );
+
+        let overflowing_entry = proto::ChunkIndexEntry {
+            hash: vec![0xBB; 32],
+            offset: u32::MAX,
+            length: 1,
+        };
+        assert!(
+            ChunkIndexEntry::try_from(overflowing_entry).is_err(),
+            "ChunkIndexEntry with u32 offset+length overflow must be rejected"
+        );
+
+        let zero_len_entry = proto::ChunkIndexEntry {
+            hash: vec![0xCC; 32],
+            offset: 0,
+            length: 0,
+        };
+        assert!(
+            ChunkIndexEntry::try_from(zero_len_entry).is_ok(),
+            "empty chunk ChunkIndexEntry (offset 0, length 0) must remain valid"
+        );
     }
 }
