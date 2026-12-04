@@ -349,11 +349,35 @@ fn v2_rob_06_first_shard_size_must_be_nonzero() {
 #[test]
 fn v2_rob_07_truncate_to_checkpoint_uses_spawn_blocking() {
     let source = include_str!("../src/recovery.rs");
-    let fn_start = source
+    let pub_start = source
         .find("pub async fn truncate_to_checkpoint")
         .expect("truncate_to_checkpoint exists");
-    let area = &source[fn_start..fn_start + 5000.min(source.len() - fn_start)];
-    assert!(area.contains("spawn_blocking"));
+    let helper_start = source
+        .find("async fn truncate_file_with_cancel_flag")
+        .expect("truncate_file_with_cancel_flag exists");
+    assert!(
+        helper_start > pub_start,
+        "truncate_file_with_cancel_flag must follow truncate_to_checkpoint"
+    );
+    let wrapper_area = &source[pub_start..helper_start];
+    assert!(
+        wrapper_area.contains("self.truncate_file_with_cancel_flag("),
+        "truncate_to_checkpoint must delegate blocking file work to truncate_file_with_cancel_flag"
+    );
+    let end = source[helper_start..]
+        .find("/// Strategy for handling recovery")
+        .map(|rel| helper_start + rel)
+        .unwrap_or(source.len());
+    let helper_area = &source[helper_start..end];
+    assert!(
+        helper_area.contains("spawn_blocking(move ||"),
+        "truncate_file_with_cancel_flag must execute file truncation/sync inside spawn_blocking"
+    );
+    assert!(
+        helper_area
+            .contains("CheckpointManager::open_regular_file_no_follow(&archive_path, true)?"),
+        "truncate_file_with_cancel_flag must open the target with O_NOFOLLOW regular-file guard"
+    );
 }
 
 #[tokio::test]
