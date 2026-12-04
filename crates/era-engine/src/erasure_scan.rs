@@ -175,8 +175,111 @@ pub(crate) fn reconcile_stripe_prefixes(
     best.map(|bytes| parse_stripe_lengths(bytes, data_shards))
 }
 
+pub(crate) fn validate_stripe_lengths(lengths: &[u32], max_shard_size: u32) -> Result<()> {
+    for &len in lengths {
+        if len > max_shard_size {
+            return Err(EraError::ShardTooLarge {
+                size: usize::try_from(len).unwrap_or(usize::MAX),
+                max_size: usize::try_from(max_shard_size).unwrap_or(usize::MAX),
+            });
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn probe_prefix_step<R: era_storage::StorageReader>(
+    reader: &VolumeReader<R>,
+    offset: u64,
+    end: u64,
+    shard_idx: usize,
+    adjacent_total_shards: Option<usize>,
+    data_shards: usize,
+    max_shard_size: u32,
+) -> Option<(Bytes, u64)> {
+    let prefix_len = data_shards.checked_mul(4)?;
+    let header_and_prefix = u64::try_from(prefix_len + ShardHeader::SIZE).ok()?;
+    if header_and_prefix > end.saturating_sub(offset) {
+        return None;
+    }
+    let header_buf = reader
+        .read_raw(offset, prefix_len + ShardHeader::SIZE)
+        .await
+        .ok()?;
+    if header_buf.len() != prefix_len + ShardHeader::SIZE {
+        return None;
+    }
+    let prefix_bytes = header_buf.slice(..prefix_len);
+    let prefix_u64 = u64::try_from(prefix_len).ok()?;
+
+    let header_next_off = ShardHeader::from_bytes(&header_buf[prefix_len..])
+        .filter(|sh| sh.length > 0 && sh.length <= max_shard_size)
+        .and_then(|sh| {
+            offset
+                .checked_add(prefix_u64)?
+                .checked_add(ShardHeader::SIZE as u64)?
+                .checked_add(u64::from(sh.length))
+        })
+        .filter(|&next_off| next_off <= end);
+
+    // Fallback candidate derived from this shard's own stripe length prefix.
+    let lengths = parse_stripe_lengths(&prefix_bytes, data_shards);
+    let fallback_next_off = (|| -> Option<u64> {
+        let fallback_len = if shard_idx < data_shards {
+            *lengths.get(shard_idx)?
+        } else {
+            parity_bound_from_lengths(Some(&lengths))?
+        };
+        if fallback_len == 0 || fallback_len > max_shard_size {
+            return None;
+        }
+        let next_off = offset
+            .checked_add(prefix_u64)?
+            .checked_add(ShardHeader::SIZE as u64)?
+            .checked_add(u64::from(fallback_len))?;
+        (next_off <= end).then_some(next_off)
+    })();
+
+    if let (Some(total_shards), Some(fb_off)) = (adjacent_total_shards, fallback_next_off) {
+        if shard_idx + 1 < total_shards && end.saturating_sub(fb_off) >= prefix_u64 {
+            if let Ok(next_prefix) = reader.read_raw(fb_off, prefix_len).await {
+                if next_prefix == prefix_bytes {
+                    // Prefix-derived step is corroborated by the adjacent next shard's prefix.
+                    // Even if ShardHeader.length was corrupted in-range (e.g. L+17), trust fb_off.
+                    return Some((prefix_bytes, fb_off));
+                }
+            }
+        }
+    }
+
+    if let Some(hdr_off) = header_next_off {
+        return Some((prefix_bytes, hdr_off));
+    }
+
+    if let Some(fb_off) = fallback_next_off {
+        let verified_adjacent = match adjacent_total_shards {
+            Some(total_shards)
+                if shard_idx + 1 < total_shards && end.saturating_sub(fb_off) >= prefix_u64 =>
+            {
+                reader
+                    .read_raw(fb_off, prefix_len)
+                    .await
+                    .is_ok_and(|next_prefix| next_prefix == prefix_bytes)
+            }
+            _ => true,
+        };
+        if verified_adjacent {
+            return Some((prefix_bytes, fb_off));
+        }
+    }
+    None
+}
+
 pub(crate) fn parity_bound_from_lengths(stripe_lengths: Option<&[u32]>) -> Option<u32> {
-    let max_stripe = stripe_lengths?.iter().copied().max()?;
+    let lengths = stripe_lengths?;
+    if validate_stripe_lengths(lengths, era_volume::MAX_SHARD_SIZE as u32).is_err() {
+        return None;
+    }
+    let max_stripe = lengths.iter().copied().max()?;
     Some(if max_stripe.is_multiple_of(2) {
         max_stripe
     } else {
@@ -196,8 +299,9 @@ pub(crate) fn normalize_data_lengths(
     data_lengths: &mut [Option<u32>],
     stripe_lengths: Option<&[u32]>,
     max_len: &mut usize,
-) {
+) -> Result<()> {
     if let Some(lengths) = stripe_lengths {
+        validate_stripe_lengths(lengths, era_volume::MAX_SHARD_SIZE as u32)?;
         if let Some(stripe_max) = lengths.iter().copied().max() {
             if stripe_max as usize > *max_len {
                 *max_len = stripe_max as usize;
@@ -209,6 +313,13 @@ pub(crate) fn normalize_data_lengths(
             }
         }
     }
+    if *max_len > era_volume::MAX_SHARD_SIZE {
+        return Err(EraError::ShardTooLarge {
+            size: *max_len,
+            max_size: era_volume::MAX_SHARD_SIZE,
+        });
+    }
+    Ok(())
 }
 
 pub(crate) fn erasure_data_end<R: era_storage::StorageReader>(
@@ -236,8 +347,11 @@ pub(crate) fn erasure_data_end<R: era_storage::StorageReader>(
         limit = limit.min(footer.manifest_offset());
     }
 
+    let is_finalized_volume = footer.has_catalog_location()
+        || footer.has_manifest()
+        || footer.backup_header_offset() >= era_volume::DATA_REGION_START;
     let ckpt_off = footer.last_checkpoint_offset();
-    if ckpt_off > 0 && ckpt_off < limit {
+    if !is_finalized_volume && ckpt_off > 0 && ckpt_off < limit {
         limit = ckpt_off;
     }
 
@@ -373,7 +487,7 @@ mod tests {
     fn test_data_length_normalization_backfills_missing_data_lengths_from_consensus_prefix() {
         let mut data_lengths = vec![Some(50u32), None, None];
         let mut max_len = 50usize;
-        normalize_data_lengths(&mut data_lengths, Some(&[50, 100, 200]), &mut max_len);
+        normalize_data_lengths(&mut data_lengths, Some(&[50, 100, 200]), &mut max_len).unwrap();
         assert_eq!(max_len, 200);
         assert_eq!(data_lengths, vec![Some(50), Some(100), Some(200)]);
     }
@@ -382,7 +496,7 @@ mod tests {
     fn test_data_length_normalization_no_panic_when_stripe_lengths_none() {
         let mut data_lengths = vec![None, None];
         let mut max_len = 0usize;
-        normalize_data_lengths(&mut data_lengths, None, &mut max_len);
+        normalize_data_lengths(&mut data_lengths, None, &mut max_len).unwrap();
         assert_eq!(max_len, 0);
         assert_eq!(data_lengths, vec![None, None]);
     }
@@ -420,10 +534,25 @@ mod tests {
         vw.write_raw(&hdr_bytes).await.unwrap();
         vw.finalize().await.unwrap();
 
-        // Forge a footer whose data_end_offset is slightly past backup_header_offset
-        // (but still < reader.size() so VolumeReader::open accepts it) while
-        // backup_header_offset sits at actual_data_end.
-        let forged_footer = era_volume::Footer::with_catalog(
+        let write_footers = |full_path: &std::path::Path, footer: &era_volume::Footer| {
+            let footer_bytes = footer.to_bytes().unwrap();
+            let mut raw = std::fs::read(full_path).unwrap();
+            let fsize = era_volume::FOOTER_SIZE;
+            let len = raw.len();
+            raw[len - fsize..].copy_from_slice(&footer_bytes);
+            if len >= era_volume::HEADER_SIZE + fsize {
+                raw[era_volume::HEADER_SIZE..era_volume::HEADER_SIZE + fsize]
+                    .copy_from_slice(&footer_bytes);
+            }
+            std::fs::write(full_path, raw).unwrap();
+        };
+
+        let full_path = temp.path().join(name);
+
+        // 1. A forged footer whose backup_header_offset < data_end_offset must be rejected
+        //    by Footer::from_bytes; on an EC volume VolumeReader::open falls back to None and
+        //    erasure_data_end clamps to reader.size().
+        let inconsistent_footer = era_volume::Footer::with_catalog(
             actual_data_end + 64,
             1,
             0,
@@ -439,28 +568,66 @@ mod tests {
             actual_data_end,
             0,
         );
-        let footer_bytes = forged_footer.to_bytes().unwrap();
-        let full_path = temp.path().join(name);
-        let mut raw = std::fs::read(&full_path).unwrap();
-        let fsize = era_volume::FOOTER_SIZE;
-        let len = raw.len();
-        raw[len - fsize..].copy_from_slice(&footer_bytes);
-        if len >= era_volume::HEADER_SIZE + fsize {
-            raw[era_volume::HEADER_SIZE..era_volume::HEADER_SIZE + fsize]
-                .copy_from_slice(&footer_bytes);
-        }
-        std::fs::write(&full_path, raw).unwrap();
-
-        let reader = VolumeReader::open(&backend, name).await.unwrap();
-        let clamped = erasure_data_end(&reader);
+        let inconsistent_bytes = inconsistent_footer.to_bytes().unwrap();
         assert!(
-            clamped <= reader.size(),
-            "erasure_data_end ({clamped}) must never exceed reader.size() ({})",
-            reader.size()
+            era_volume::Footer::from_bytes(&inconsistent_bytes).is_err(),
+            "Footer::from_bytes must reject backup_header_offset < data_end_offset"
         );
+        write_footers(&full_path, &inconsistent_footer);
+        let reader = VolumeReader::open(&backend, name).await.unwrap();
+        assert!(reader.footer().is_none());
+        assert_eq!(erasure_data_end(&reader), reader.size());
+
+        // 2. A structurally valid finalized footer clamps erasure_data_end before catalog & backup header.
+        let valid_finalized_footer = era_volume::Footer::with_catalog(
+            actual_data_end + 64,
+            1,
+            0,
+            actual_data_end,
+            64,
+            0,
+            era_volume::DATA_REGION_START + 16,
+            0,
+            0,
+            0,
+            0,
+            0,
+            actual_data_end + 64,
+            0,
+        );
+        write_footers(&full_path, &valid_finalized_footer);
+        let reader = VolumeReader::open(&backend, name).await.unwrap();
+        assert!(reader.footer().is_some());
+        let clamped = erasure_data_end(&reader);
+        assert!(clamped <= reader.size());
         assert_eq!(
             clamped, actual_data_end,
-            "erasure_data_end must clamp against backup_header_offset"
+            "erasure_data_end must clamp against catalog/backup_header and NOT truncate finalized volume at checkpoint"
+        );
+
+        // 3. An unfinalized volume (no catalog, no manifest, no backup header) still clamps to last_checkpoint_offset.
+        let unfinalized_footer = era_volume::Footer::with_catalog(
+            actual_data_end,
+            1,
+            0,
+            0,
+            0,
+            0,
+            era_volume::DATA_REGION_START + 16,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        );
+        write_footers(&full_path, &unfinalized_footer);
+        let reader = VolumeReader::open(&backend, name).await.unwrap();
+        assert_eq!(
+            erasure_data_end(&reader),
+            era_volume::DATA_REGION_START + 16,
+            "unfinalized volume erasure_data_end must still clamp at last_checkpoint_offset"
         );
     }
 }

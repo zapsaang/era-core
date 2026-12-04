@@ -234,13 +234,19 @@ impl<'a, R: era_storage::StorageReader> BlockIterator for StandardBlockIterator<
             Ok(bytes) if bytes.len() == BlockHeader::SIZE => bytes,
             Ok(bytes) if bytes.is_empty() => return None,
             Ok(bytes) => {
+                self.stats.blocks_failed += 1;
+                self.current_offset = self.data_end;
                 return Some(Err(EraError::IntegrityError(format!(
                     "Unexpected partial read: expected {} bytes, got {}",
                     BlockHeader::SIZE,
                     bytes.len()
                 ))));
             }
-            Err(e) => return Some(Err(e)),
+            Err(e) => {
+                self.stats.blocks_failed += 1;
+                self.current_offset = self.data_end;
+                return Some(Err(e));
+            }
         };
 
         let header = match BlockHeader::from_bytes(&header_bytes) {
@@ -459,13 +465,19 @@ impl<'a, R: era_storage::StorageReader> BlockIterator for ErasureBlockIterator<'
             Ok(bytes) if bytes.len() == 4 => bytes,
             Ok(bytes) if bytes.is_empty() => return None,
             Ok(bytes) => {
+                self.stats.blocks_failed += 1;
+                self.current_offsets[0] = self.data_ends[0];
                 return Some(Err(EraError::IntegrityError(format!(
                     "Unexpected partial read: expected {} bytes, got {}",
                     4,
                     bytes.len()
                 ))));
             }
-            Err(e) => return Some(Err(e)),
+            Err(e) => {
+                self.stats.blocks_failed += 1;
+                self.current_offsets[0] = self.data_ends[0];
+                return Some(Err(e));
+            }
         };
         let original_len = u32::from_le_bytes([
             header_bytes[0],
@@ -510,6 +522,8 @@ impl<'a, R: era_storage::StorageReader> BlockIterator for ErasureBlockIterator<'
                 if let Err(e) =
                     check_reader_commit_horizon(self.committed_ends.as_deref(), reader, offset, 4)
                 {
+                    self.stats.blocks_failed += 1;
+                    self.current_offsets[reader_idx] = self.data_ends[reader_idx];
                     return Some(Err(e));
                 }
                 offset += 4;
@@ -805,13 +819,19 @@ impl<'a, R: era_storage::StorageReader> BlockIterator for SessionBlockIterator<'
                 Ok(bytes) if bytes.len() == BlockHeader::SIZE => bytes,
                 Ok(bytes) if bytes.is_empty() => return None,
                 Ok(bytes) => {
+                    self.stats.blocks_failed += 1;
+                    self.current_offset = self.data_end;
                     return Some(Err(EraError::IntegrityError(format!(
                         "Unexpected partial read: expected {} bytes, got {}",
                         BlockHeader::SIZE,
                         bytes.len()
                     ))));
                 }
-                Err(e) => return Some(Err(e)),
+                Err(e) => {
+                    self.stats.blocks_failed += 1;
+                    self.current_offset = self.data_end;
+                    return Some(Err(e));
+                }
             };
 
             let header = match BlockHeader::from_bytes(&header_bytes) {
@@ -1010,13 +1030,21 @@ impl<'a, R: era_storage::StorageReader> BlockIterator for MultiVolumeSessionBloc
                     continue;
                 }
                 Ok(bytes) => {
+                    self.stats.blocks_failed += 1;
+                    self.current_offsets[vol_idx] = data_end;
+                    self.current_volume_idx += 1;
                     return Some(Err(EraError::IntegrityError(format!(
                         "Unexpected partial read: expected {} bytes, got {}",
                         BlockHeader::SIZE,
                         bytes.len()
                     ))));
                 }
-                Err(e) => return Some(Err(e)),
+                Err(e) => {
+                    self.stats.blocks_failed += 1;
+                    self.current_offsets[vol_idx] = data_end;
+                    self.current_volume_idx += 1;
+                    return Some(Err(e));
+                }
             };
 
             let header = match BlockHeader::from_bytes(&header_bytes) {
@@ -1288,8 +1316,11 @@ impl<'a, R: era_storage::StorageReader> BlockIterator for SessionErasureBlockIte
         let header_prefix_len = data_shards * 4;
         let header_prefix_len_u64 = header_prefix_len as u64;
 
+        let mut corrupted_header_or_io = 0usize;
+
         // Pre-pass: collect all readable prefix copies for multi-copy reconciliation.
-        // We use header lengths for navigation so a corrupted prefix cannot cause drift.
+        // We use header lengths (falling back to validated prefix steps on single-volume
+        // ShardHeader corruption) so a corrupted prefix/header cannot cause drift.
         let mut prefix_copies: Vec<Bytes> = Vec::with_capacity(stripe_size);
         let mut temp_offsets: Vec<u64> = self.current_offsets.clone();
         for shard_idx in 0..stripe_size {
@@ -1298,7 +1329,11 @@ impl<'a, R: era_storage::StorageReader> BlockIterator for SessionErasureBlockIte
                 .volume_sequence(shard_idx, self.current_stripe_index as u64)
             {
                 Ok(v) => v,
-                Err(e) => return Some(Err(e)),
+                Err(e) => {
+                    self.geometry.finish();
+                    self.stats.blocks_failed += 1;
+                    return Some(Err(e));
+                }
             };
 
             let reader_idx_opt = self.geometry.reader_index(vol_idx);
@@ -1310,32 +1345,35 @@ impl<'a, R: era_storage::StorageReader> BlockIterator for SessionErasureBlockIte
                 }
 
                 let shard_start = temp_offsets[idx];
-                let Some((prefix_bytes, shard_header)) = read_matrix_shard_header(
+                if let Some((prefix_bytes, next_offset)) = crate::erasure_scan::probe_prefix_step(
                     reader,
                     shard_start,
                     self.data_ends[idx],
-                    header_prefix_len,
+                    shard_idx,
+                    (self.geometry.generation_width() == 1).then_some(stripe_size),
+                    data_shards,
+                    MAX_SHARD_SIZE,
                 )
                 .await
-                else {
-                    temp_offsets[idx] = self.data_ends[idx];
-                    continue;
-                };
-
-                if shard_header.length > MAX_SHARD_SIZE {
+                {
+                    prefix_copies.push(prefix_bytes);
+                    temp_offsets[idx] = next_offset;
+                } else {
                     temp_offsets[idx] = self.data_ends[idx];
                     continue;
                 }
-                prefix_copies.push(prefix_bytes);
-                temp_offsets[idx] = temp_offsets[idx].saturating_add(
-                    header_prefix_len_u64
-                        .saturating_add(ShardHeader::SIZE as u64)
-                        .saturating_add(u64::from(shard_header.length)),
-                );
             }
         }
         let stripe_lengths =
             crate::erasure_scan::reconcile_stripe_prefixes(&prefix_copies, data_shards);
+        if let Some(ref lengths) = stripe_lengths {
+            if let Err(err) = crate::erasure_scan::validate_stripe_lengths(lengths, MAX_SHARD_SIZE)
+            {
+                self.geometry.finish();
+                self.stats.blocks_failed += 1;
+                return Some(Err(err));
+            }
+        }
 
         for shard_idx in 0..stripe_size {
             let vol_idx = match self
@@ -1343,7 +1381,11 @@ impl<'a, R: era_storage::StorageReader> BlockIterator for SessionErasureBlockIte
                 .volume_sequence(shard_idx, self.current_stripe_index as u64)
             {
                 Ok(v) => v,
-                Err(e) => return Some(Err(e)),
+                Err(e) => {
+                    self.geometry.finish();
+                    self.stats.blocks_failed += 1;
+                    return Some(Err(e));
+                }
             };
 
             let reader_idx_opt = self.geometry.reader_index(vol_idx);
@@ -1355,21 +1397,6 @@ impl<'a, R: era_storage::StorageReader> BlockIterator for SessionErasureBlockIte
                 }
 
                 let shard_start = self.current_offsets[idx];
-                let Some((_, shard_header)) = read_matrix_shard_header(
-                    reader,
-                    shard_start,
-                    self.data_ends[idx],
-                    header_prefix_len,
-                )
-                .await
-                else {
-                    self.current_offsets[idx] = self.data_ends[idx];
-                    continue;
-                };
-                let payload_offset = shard_start
-                    .saturating_add(header_prefix_len_u64)
-                    .saturating_add(ShardHeader::SIZE as u64);
-
                 let is_data_shard = shard_idx < data_shards;
                 let authoritative_len: Option<u32> = if is_data_shard {
                     stripe_lengths
@@ -1382,6 +1409,42 @@ impl<'a, R: era_storage::StorageReader> BlockIterator for SessionErasureBlockIte
                 let parity_bound =
                     crate::erasure_scan::parity_bound_from_lengths(stripe_lengths.as_deref());
 
+                let Some((_, shard_header)) = read_matrix_shard_header(
+                    reader,
+                    shard_start,
+                    self.data_ends[idx],
+                    header_prefix_len,
+                )
+                .await
+                else {
+                    self.stats.corrupted_shards += 1;
+                    corrupted_header_or_io += 1;
+                    let fallback_len = authoritative_len.or(parity_bound).unwrap_or(0);
+                    let payload_offset = shard_start
+                        .saturating_add(header_prefix_len_u64)
+                        .saturating_add(ShardHeader::SIZE as u64);
+                    if fallback_len > 0
+                        && fallback_len <= MAX_SHARD_SIZE
+                        && u64::from(fallback_len)
+                            <= self.data_ends[idx].saturating_sub(payload_offset)
+                    {
+                        if is_data_shard {
+                            if let Some(slot) = data_lengths.get_mut(shard_idx) {
+                                *slot = Some(fallback_len);
+                            }
+                        }
+                        max_len = max_len.max(fallback_len as usize);
+                        self.current_offsets[idx] =
+                            payload_offset.saturating_add(u64::from(fallback_len));
+                    } else {
+                        self.current_offsets[idx] = self.data_ends[idx];
+                    }
+                    continue;
+                };
+                let payload_offset = shard_start
+                    .saturating_add(header_prefix_len_u64)
+                    .saturating_add(ShardHeader::SIZE as u64);
+
                 let shard_len: usize = if let Some(auth_len) = authoritative_len {
                     auth_len as usize
                 } else if !is_data_shard {
@@ -1389,6 +1452,7 @@ impl<'a, R: era_storage::StorageReader> BlockIterator for SessionErasureBlockIte
                     if let Some(pb) = parity_bound {
                         if pb > 0 && header_len < pb {
                             self.stats.corrupted_shards += 1;
+                            corrupted_header_or_io += 1;
                             self.current_offsets[idx] = payload_offset
                                 .saturating_add(u64::from(pb))
                                 .min(self.data_ends[idx]);
@@ -1408,6 +1472,7 @@ impl<'a, R: era_storage::StorageReader> BlockIterator for SessionErasureBlockIte
 
                 if shard_len > MAX_SHARD_SIZE as usize {
                     self.geometry.finish();
+                    self.stats.blocks_failed += 1;
                     return Some(Err(EraError::ShardTooLarge {
                         size: shard_len,
                         max_size: MAX_SHARD_SIZE as usize,
@@ -1423,6 +1488,7 @@ impl<'a, R: era_storage::StorageReader> BlockIterator for SessionErasureBlockIte
                 if shard_len as u64 > self.data_ends[idx].saturating_sub(payload_offset) {
                     self.current_offsets[idx] = self.data_ends[idx];
                     self.stats.corrupted_shards += 1;
+                    corrupted_header_or_io += 1;
                     continue;
                 }
                 self.current_offsets[idx] = payload_offset.saturating_add(shard_len as u64);
@@ -1430,6 +1496,7 @@ impl<'a, R: era_storage::StorageReader> BlockIterator for SessionErasureBlockIte
                     Ok(data) if data.len() == shard_len => data,
                     Ok(_) | Err(_) => {
                         self.stats.corrupted_shards += 1;
+                        corrupted_header_or_io += 1;
                         continue;
                     }
                 };
@@ -1439,8 +1506,11 @@ impl<'a, R: era_storage::StorageReader> BlockIterator for SessionErasureBlockIte
                 } else {
                     shard_header.verify(&shard_data)
                 };
+                let header_len_corrupted =
+                    authoritative_len.is_some_and(|auth_len| shard_header.length != auth_len);
+                let shard_ok = crc_valid && !header_len_corrupted;
 
-                if crc_valid {
+                if shard_ok {
                     available_shards.push(VerifiedShard {
                         index: shard_idx,
                         data: shard_data,
@@ -1459,11 +1529,15 @@ impl<'a, R: era_storage::StorageReader> BlockIterator for SessionErasureBlockIte
             }
         }
 
-        crate::erasure_scan::normalize_data_lengths(
+        if let Err(err) = crate::erasure_scan::normalize_data_lengths(
             &mut data_lengths,
             stripe_lengths.as_deref(),
             &mut max_len,
-        );
+        ) {
+            self.geometry.finish();
+            self.stats.blocks_failed += 1;
+            return Some(Err(err));
+        }
 
         if max_len == 0 {
             self.geometry.finish();
@@ -1479,7 +1553,8 @@ impl<'a, R: era_storage::StorageReader> BlockIterator for SessionErasureBlockIte
         let shard_size = crate::erasure_scan::even_aligned_shard_size(max_len);
         let total_shards = data_shards + parity_shards;
         let mut shard_array: Vec<Option<Vec<u8>>> = vec![None; total_shards];
-        let crc_failed_count = available_shards.iter().filter(|s| !s.crc_valid).count();
+        let crc_failed_count =
+            available_shards.iter().filter(|s| !s.crc_valid).count() + corrupted_header_or_io;
         for shard in available_shards.iter() {
             // Only use CRC-valid shards for RS recovery
             if shard.crc_valid {
@@ -1570,10 +1645,6 @@ impl<'a, R: era_storage::StorageReader> BlockIterator for SessionErasureBlockIte
 
                     let trimmed = &data[..original_len];
 
-                    if trimmed.iter().all(|&b| b == 0) {
-                        return Some(ChunkVec::new());
-                    }
-
                     let encrypted_block = era_common::EncryptedMacroBlock {
                         block_id: BlockId::new(block_index as u64),
                         data: Bytes::copy_from_slice(trimmed),
@@ -1601,6 +1672,7 @@ impl<'a, R: era_storage::StorageReader> BlockIterator for SessionErasureBlockIte
                 None
             };
 
+            let mut recovered_from_parity = false;
             if let Some(chunks) = attempt_decode(&shard_data) {
                 decoded = Some(chunks);
             }
@@ -1612,6 +1684,7 @@ impl<'a, R: era_storage::StorageReader> BlockIterator for SessionErasureBlockIte
                 if let Ok(alt_recovered) = result {
                     if let Some(chunks) = attempt_decode(&alt_recovered[i]) {
                         decoded = Some(chunks);
+                        recovered_from_parity = true;
                         self.stats.corrupted_shards += 1;
                     }
                 }
@@ -1660,11 +1733,6 @@ impl<'a, R: era_storage::StorageReader> BlockIterator for SessionErasureBlockIte
 
                         let data = &shard_data[..probe_len];
 
-                        if data.iter().all(|&b| b == 0) {
-                            decoded = Some(ChunkVec::new());
-                            break;
-                        }
-
                         let encrypted_block = era_common::EncryptedMacroBlock {
                             block_id: BlockId::new(block_index as u64),
                             data: Bytes::copy_from_slice(data),
@@ -1700,7 +1768,7 @@ impl<'a, R: era_storage::StorageReader> BlockIterator for SessionErasureBlockIte
                     self.pending_blocks.push_back(Ok(DecodedBlock {
                         block_index,
                         chunks,
-                        corrupted_shards: crc_failed_count,
+                        corrupted_shards: crc_failed_count + usize::from(recovered_from_parity),
                     }));
                 }
                 None => {
@@ -1940,6 +2008,199 @@ mod tests {
                 assert_eq!(max_size, MAX_SHARD_SIZE as usize);
             }
             other => panic!("expected Err(ShardTooLarge), got: {other:?}"),
+        }
+    }
+
+    struct FaultInjectReader {
+        inner: era_storage::MemoryStorageReader,
+        data_start: u64,
+        fail_data_reads: bool,
+        short_len: Option<usize>,
+    }
+
+    #[async_trait::async_trait]
+    impl era_storage::StorageReader for FaultInjectReader {
+        async fn read_at(&self, offset: u64, len: usize) -> Result<Bytes> {
+            if offset == self.data_start {
+                if self.fail_data_reads {
+                    return Err(EraError::Io(std::io::Error::other("injected read error")));
+                }
+                if let Some(n) = self.short_len {
+                    let bytes = self.inner.read_at(offset, n.min(len)).await?;
+                    return Ok(bytes);
+                }
+            }
+            self.inner.read_at(offset, len).await
+        }
+
+        async fn read_all_from(&self, offset: u64) -> Result<Bytes> {
+            self.inner.read_all_from(offset).await
+        }
+
+        fn size(&self) -> u64 {
+            self.inner.size()
+        }
+    }
+
+    struct FaultInjectBackend {
+        inner: era_storage::MemoryStorageBackend,
+        fail_data_reads: bool,
+        short_len: Option<usize>,
+    }
+
+    #[allow(clippy::double_must_use)]
+    #[async_trait::async_trait]
+    impl era_storage::StorageBackend for FaultInjectBackend {
+        type Writer = era_storage::MemoryStorageWriter;
+        type Reader = FaultInjectReader;
+
+        async fn create(&self, path: &Path) -> Result<Self::Writer> {
+            self.inner.create(path).await
+        }
+
+        async fn create_exclusive(&self, path: &Path) -> Result<Self::Writer> {
+            self.inner.create_exclusive(path).await
+        }
+
+        async fn rename_replace(&self, from: &Path, to: &Path) -> Result<()> {
+            self.inner.rename_replace(from, to).await
+        }
+
+        async fn create_staged_replace(&self, target: &Path) -> Result<Self::Writer> {
+            self.inner.create_staged_replace(target).await
+        }
+
+        async fn open_append(&self, path: &Path) -> Result<Self::Writer> {
+            self.inner.open_append(path).await
+        }
+
+        async fn open_read(&self, path: &Path) -> Result<Self::Reader> {
+            Ok(FaultInjectReader {
+                inner: self.inner.open_read(path).await?,
+                data_start: era_volume::DATA_REGION_START,
+                fail_data_reads: self.fail_data_reads,
+                short_len: self.short_len,
+            })
+        }
+
+        async fn exists(&self, path: &Path) -> bool {
+            self.inner.exists(path).await
+        }
+
+        async fn delete(&self, path: &Path) -> Result<()> {
+            self.inner.delete(path).await
+        }
+
+        async fn stat(&self, path: &Path) -> Result<era_storage::StorageMetadata> {
+            self.inner.stat(path).await
+        }
+    }
+
+    #[tokio::test]
+    async fn r4_h12_block_iterators_terminate_on_partial_read_and_io_error() {
+        for (fail_data_reads, short_len) in [(false, Some(2)), (true, None)] {
+            let mem = era_storage::MemoryStorageBackend::new();
+            let mut writer = VolumeWriter::create(&mem, Path::new("v.era"), test_header(0, 1))
+                .await
+                .unwrap();
+            let block = era_common::EncryptedMacroBlock {
+                block_id: BlockId::new(0),
+                data: Bytes::from_static(b"payload-for-partial-read-loop-test"),
+                original_size: 34,
+                compressed_size: 34,
+                chunk_count: 1,
+            };
+            writer
+                .write_canonical_block(&block, BlockType::Data)
+                .await
+                .unwrap();
+            writer.finalize().await.unwrap();
+
+            let backend = FaultInjectBackend {
+                inner: mem,
+                fail_data_reads,
+                short_len,
+            };
+            let reader = VolumeReader::open(&backend, Path::new("v.era"))
+                .await
+                .unwrap();
+            let unpacker = MacroBlockUnpacker::new(
+                DerivedKey::from_bytes([0x66; 32]).unwrap(),
+                [0x77; 16],
+                [0x88; 16],
+                1,
+                0,
+                Box::new(NoCompressor),
+            );
+            let er_unpacker = ErasureBlockUnpacker::new(
+                DerivedKey::from_bytes([0x66; 32]).unwrap(),
+                [0x77; 16],
+                [0x88; 16],
+                1,
+                0,
+                Box::new(NoCompressor),
+            );
+            let session = KeySession::from_master_key(&[0x11; 32]).unwrap();
+            let (vk, _) = session.generate_and_wrap_volume_key().unwrap();
+
+            let readers_vec = [reader];
+
+            // 1. StandardBlockIterator
+            {
+                let mut iter = StandardBlockIterator::new(&readers_vec[0], &unpacker, None);
+                assert!(matches!(iter.next_block().await, Some(Err(_))));
+                assert!(
+                    iter.next_block().await.is_none(),
+                    "R4-H12: StandardBlockIterator must terminate after header read error/short read"
+                );
+            }
+            // 2. ErasureBlockIterator
+            {
+                let mut iter =
+                    ErasureBlockIterator::new(&readers_vec, &[0], &er_unpacker, 1, 0, None)
+                        .unwrap();
+                assert!(matches!(iter.next_block().await, Some(Err(_))));
+                assert!(
+                    iter.next_block().await.is_none(),
+                    "R4-H12: ErasureBlockIterator must terminate after header read error/short read"
+                );
+            }
+            // 3. SessionBlockIterator
+            {
+                let mut iter = SessionBlockIterator::new(
+                    &readers_vec[0],
+                    &session,
+                    &vk,
+                    [0x77; 16],
+                    [0x88; 16],
+                    0,
+                    Box::new(NoCompressor),
+                    None,
+                );
+                assert!(matches!(iter.next_block().await, Some(Err(_))));
+                assert!(
+                    iter.next_block().await.is_none(),
+                    "R4-H12: SessionBlockIterator must terminate after header read error/short read"
+                );
+            }
+            // 4. MultiVolumeSessionBlockIterator
+            {
+                let mut iter = MultiVolumeSessionBlockIterator::new(
+                    &readers_vec,
+                    &session,
+                    &vk,
+                    [0x77; 16],
+                    [0x88; 16],
+                    0,
+                    Box::new(NoCompressor),
+                    None,
+                );
+                assert!(matches!(iter.next_block().await, Some(Err(_))));
+                assert!(
+                    iter.next_block().await.is_none(),
+                    "R4-H12: MultiVolumeSessionBlockIterator must terminate after header read error/short read"
+                );
+            }
         }
     }
 }

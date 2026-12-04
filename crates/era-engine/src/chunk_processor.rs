@@ -1837,8 +1837,10 @@ pub struct VerificationContext {
     pub expected_packed_chunks: HashMap<ChunkHash, ExpectedPackedChunk>,
     /// Number of chunks expected per file
     pub file_chunk_counts: Vec<usize>,
-    /// Number of chunks found per file
+    /// Number of distinct expected chunk indices found per file
     pub file_chunks_found: Vec<usize>,
+    /// Per-file bitmap tracking which `(file_idx, chunk_idx)` entries have already been verified
+    file_chunks_seen: Vec<Vec<bool>>,
 }
 
 impl VerificationContext {
@@ -1849,6 +1851,30 @@ impl VerificationContext {
             expected_packed_chunks: HashMap::new(),
             file_chunk_counts: Vec::with_capacity(file_count),
             file_chunks_found: vec![0; file_count],
+            file_chunks_seen: vec![Vec::new(); file_count],
+        }
+    }
+
+    fn record_verified_chunk(&mut self, file_idx: usize, chunk_idx: usize) {
+        let Some(&expected_chunks) = self.file_chunk_counts.get(file_idx) else {
+            return;
+        };
+        if chunk_idx >= expected_chunks {
+            return;
+        }
+        if self.file_chunks_seen.len() <= file_idx {
+            self.file_chunks_seen.resize_with(file_idx + 1, Vec::new);
+        }
+        let seen = &mut self.file_chunks_seen[file_idx];
+        if seen.len() != expected_chunks {
+            seen.resize(expected_chunks, false);
+        }
+        if !seen[chunk_idx] {
+            seen[chunk_idx] = true;
+            if self.file_chunks_found.len() <= file_idx {
+                self.file_chunks_found.resize(file_idx + 1, 0);
+            }
+            self.file_chunks_found[file_idx] += 1;
         }
     }
 
@@ -1873,11 +1899,11 @@ impl VerificationContext {
                 ));
             }
 
-            // Track which files got their chunks
-            if let Some(file_refs) = self.expected_chunks.get(hash) {
-                for (file_idx, _, expected_len) in file_refs {
-                    if data.len() as u64 == *expected_len {
-                        self.file_chunks_found[*file_idx] += 1;
+            // Track which files got their distinct chunk indices
+            if let Some(file_refs) = self.expected_chunks.get(hash).cloned() {
+                for (file_idx, chunk_idx, expected_len) in file_refs {
+                    if data.len() as u64 == expected_len {
+                        self.record_verified_chunk(file_idx, chunk_idx);
                     } else {
                         stats.errors.push(format!(
                             "Block {}: chunk length mismatch for file {} (expected {}, got {})",
@@ -1891,27 +1917,37 @@ impl VerificationContext {
             }
 
             // Verify packed chunk outer length and each packed file's unpacked length
-            if let Some(packed) = self.expected_packed_chunks.get(hash) {
-                if data.len() as u64 != packed.expected_outer_len {
+            if let Some(packed_entries) = self.expected_packed_chunks.get(hash).map(|packed| {
+                (
+                    packed.expected_outer_len,
+                    packed
+                        .entries
+                        .iter()
+                        .map(|e| (e.file_idx, e.file_index_in_pack, e.expected_file_size))
+                        .collect::<Vec<_>>(),
+                )
+            }) {
+                let (expected_outer_len, entries) = packed_entries;
+                if data.len() as u64 != expected_outer_len {
                     stats.errors.push(format!(
                         "Block {}: packed chunk length mismatch (expected {}, got {})",
                         block_index,
-                        packed.expected_outer_len,
+                        expected_outer_len,
                         data.len()
                     ));
                     continue;
                 }
-                for entry in &packed.entries {
-                    match unpack_file(data, entry.file_index_in_pack) {
+                for (file_idx, file_index_in_pack, expected_file_size) in entries {
+                    match unpack_file(data, file_index_in_pack) {
                         Ok(unpacked) => {
-                            if unpacked.len() as u64 == entry.expected_file_size {
-                                self.file_chunks_found[entry.file_idx] += 1;
+                            if unpacked.len() as u64 == expected_file_size {
+                                self.record_verified_chunk(file_idx, 0);
                             } else {
                                 stats.errors.push(format!(
                                     "Block {}: packed file {} unpacked length mismatch (expected {}, got {})",
                                     block_index,
-                                    entry.file_idx,
-                                    entry.expected_file_size,
+                                    file_idx,
+                                    expected_file_size,
                                     unpacked.len()
                                 ));
                             }
@@ -1919,7 +1955,7 @@ impl VerificationContext {
                         Err(err) => {
                             stats.errors.push(format!(
                                 "Block {}: failed to unpack packed file {}: {}",
-                                block_index, entry.file_idx, err
+                                block_index, file_idx, err
                             ));
                         }
                     }
@@ -2228,5 +2264,37 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         assert_eq!(fs::read(&target).unwrap(), b"original");
+    }
+
+    #[test]
+    fn r4_m30_verification_context_does_not_mask_missing_chunk_with_duplicate() {
+        let mut ctx = VerificationContext::new(1);
+        ctx.file_chunk_counts.push(2);
+
+        let d1 = Bytes::from_static(b"chunk-one-bytes");
+        let h1 = era_crypto::hash(&d1);
+        let d2 = Bytes::from_static(b"chunk-two-bytes");
+        let h2 = era_crypto::hash(&d2);
+
+        ctx.expected_chunks
+            .entry(h1)
+            .or_default()
+            .push((0, 0, d1.len() as u64));
+        ctx.expected_chunks
+            .entry(h2)
+            .or_default()
+            .push((0, 1, d2.len() as u64));
+
+        let mut stats = VerifyStats::default();
+        // Deliver H1 twice, never deliver H2
+        ctx.process_chunks(&[(h1, d1.clone()), (h1, d1)], 0, &mut stats);
+        ctx.check_file_completeness(&mut stats, |_| "dup_mask.bin".to_string());
+
+        assert_eq!(
+            stats.files_incomplete, 1,
+            "R4-M30: duplicate delivery of chunk 0 must NOT mask missing chunk 1: {stats:?}"
+        );
+        assert_eq!(stats.files_verified, 0);
+        assert!(!stats.is_ok());
     }
 }
