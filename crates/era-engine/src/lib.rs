@@ -43,6 +43,7 @@ mod repack;
 mod repair;
 pub mod sequence;
 mod small_file_packer;
+mod staged_output;
 mod volume_capacity;
 mod volume_stage;
 mod write_pipeline;
@@ -74,12 +75,16 @@ pub use recovery::{
     RecoverableWriter, RecoveryManager, RecoveryOptions, RecoveryStatus, RecoveryStrategy,
 };
 pub use repack::{
-    repack_archive, repack_archive_with_builder, repack_archive_with_keypair,
-    repack_archive_with_passwords, repack_archive_with_private_keys, RepackStats,
+    repack_archive, repack_archive_with_builder, repack_archive_with_builder_options,
+    repack_archive_with_keypair, repack_archive_with_options, repack_archive_with_passwords,
+    repack_archive_with_private_keys, RepackOptions, RepackStats,
 };
 pub use repair::{
     repair_archive, repair_archive_matrix, repair_archive_with_passwords,
     repair_archive_with_private_keys, repair_archive_with_providers, RepairOptions, RepairStats,
+};
+pub use staged_output::{
+    cleanup_staged_archive_files, commit_staged_archive_volumes, make_staged_archive_path,
 };
 pub use volume_capacity::{validate_max_volume_size, MIN_ARCHIVE_VOLUME_SIZE};
 #[doc(hidden)]

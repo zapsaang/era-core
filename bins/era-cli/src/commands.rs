@@ -40,6 +40,28 @@ fn reject_symlink_path(path: &Path, label: &str) -> Result<()> {
     }
 }
 
+fn validate_existing_volume_target(path: &Path, label: &str) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            anyhow::bail!(
+                "Refusing to write {label} through symbolic link '{}'",
+                path.display()
+            );
+        }
+        Ok(meta) if !meta.file_type().is_file() => {
+            anyhow::bail!(
+                "Refusing to overwrite non-regular {label} path '{}'",
+                path.display()
+            );
+        }
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => {
+            Err(err).with_context(|| format!("Failed to inspect {label} path '{}'", path.display()))
+        }
+    }
+}
+
 fn collect_raw_archive_volume_paths(
     output: &Path,
     expected_volumes: Option<usize>,
@@ -168,14 +190,11 @@ fn prompt_for_passwords() -> Result<Vec<Zeroizing<String>>> {
 /// an archive. If password is provided via CLI, skip confirmation (for scripting).
 /// Collect creation passwords, confirming the first one when interactive.
 fn get_passwords_with_confirmation(
-    passwords: &[String],
+    passwords: &[Zeroizing<String>],
     shares: Option<usize>,
 ) -> Result<Vec<Zeroizing<String>>> {
     if !passwords.is_empty() {
-        return Ok(passwords
-            .iter()
-            .map(|p| Zeroizing::new(p.clone()))
-            .collect());
+        return Ok(passwords.to_vec());
     }
     if let Some(n) = shares {
         let mut result = Vec::with_capacity(n);
@@ -335,58 +354,82 @@ fn load_hybrid_certificates(paths: &[PathBuf]) -> Result<Vec<era_crypto::HybridC
     Ok(certs)
 }
 
-/// Build auth providers from passwords and/or key paths.
-/// Prompts for password interactively if neither is provided.
-fn build_auth_providers<S: AsRef<str>>(
-    passwords: &[S],
-    key_paths: &[PathBuf],
-    key_passphrase: Option<&str>,
-) -> Result<Vec<Box<dyn era_engine::auth::AuthProvider>>> {
-    let mut providers: Vec<Box<dyn era_engine::auth::AuthProvider>> = Vec::new();
+struct ResolvedAuthCredentials {
+    passwords: Vec<Zeroizing<String>>,
+    keypairs: Vec<era_crypto::EitherKeyPair>,
+}
 
-    if !key_paths.is_empty() {
-        let resolved =
-            resolve_key_passphrase(key_passphrase, passwords.first().map(|s| s.as_ref()));
-        let keypairs = load_private_keys(key_paths, resolved.as_ref().map(|z| z.as_str()))?;
-        for kp in keypairs {
+impl ResolvedAuthCredentials {
+    fn resolve(
+        passwords: &[Zeroizing<String>],
+        key_paths: &[PathBuf],
+        key_passphrase: Option<&Zeroizing<String>>,
+    ) -> Result<Self> {
+        let effective_passwords = if passwords.is_empty() && key_paths.is_empty() {
+            prompt_for_passwords()?
+        } else {
+            passwords.to_vec()
+        };
+
+        let keypairs = if !key_paths.is_empty() {
+            let resolved_passphrase = resolve_key_passphrase(
+                key_passphrase.map(|z| z.as_str()),
+                effective_passwords.first().map(|s| s.as_str()),
+            );
+            load_private_keys(key_paths, resolved_passphrase.as_ref().map(|z| z.as_str()))?
+        } else {
+            Vec::new()
+        };
+
+        Ok(Self {
+            passwords: effective_passwords,
+            keypairs,
+        })
+    }
+
+    fn build_providers(&self) -> Vec<Box<dyn era_engine::auth::AuthProvider>> {
+        let mut providers: Vec<Box<dyn era_engine::auth::AuthProvider>> = Vec::new();
+        for kp in &self.keypairs {
             match kp {
                 era_crypto::EitherKeyPair::Legacy(k) => {
-                    providers.push(Box::new(era_engine::auth::CertificateProvider::new(k)));
+                    providers.push(Box::new(era_engine::auth::CertificateProvider::new(
+                        k.clone(),
+                    )));
                 }
                 era_crypto::EitherKeyPair::Hybrid(k) => {
                     providers.push(Box::new(era_engine::auth::HybridCertificateProvider::new(
-                        *k,
+                        (**k).clone(),
                     )));
                 }
             }
         }
-    }
-
-    if !passwords.is_empty() {
-        for p in passwords {
+        for p in &self.passwords {
             providers.push(Box::new(era_engine::auth::PasswordProvider::new(
-                p.as_ref().to_string(),
+                p.as_str().to_string(),
             )));
         }
-    } else if key_paths.is_empty() {
-        let pws = prompt_for_passwords()?;
-        for pw in pws {
-            providers.push(Box::new(era_engine::auth::PasswordProvider::new(
-                pw.as_str().to_string(),
-            )));
-        }
+        providers
     }
-
-    Ok(providers)
 }
 
-fn check_threshold_duplicates<S: AsRef<str>>(
-    passwords: &[S],
+/// Build auth providers from passwords and/or key paths.
+/// Prompts for password interactively if neither is provided.
+fn build_auth_providers(
+    passwords: &[Zeroizing<String>],
+    key_paths: &[PathBuf],
+    key_passphrase: Option<&Zeroizing<String>>,
+) -> Result<Vec<Box<dyn era_engine::auth::AuthProvider>>> {
+    let resolved = ResolvedAuthCredentials::resolve(passwords, key_paths, key_passphrase)?;
+    Ok(resolved.build_providers())
+}
+
+fn check_threshold_duplicates(
+    passwords: &[Zeroizing<String>],
     hybrid_certs: &[era_crypto::HybridCertificate],
 ) -> Result<()> {
     let mut seen_passwords = std::collections::HashSet::new();
     for pw in passwords {
-        if !seen_passwords.insert(pw.as_ref()) {
+        if !seen_passwords.insert(pw.as_str()) {
             anyhow::bail!("Duplicate password detected in threshold credentials");
         }
     }
@@ -504,6 +547,17 @@ fn apply_config_overrides(
             config.compression.level = 0;
             info!("Compression: disabled (Store mode)");
         } else {
+            match config.compression.algorithm {
+                CompressionAlgorithm::None => {
+                    config.compression.algorithm = CompressionAlgorithm::Zstd;
+                }
+                CompressionAlgorithm::LZ4 => {
+                    anyhow::bail!(
+                        "--level cannot be used with LZ4 compression (LZ4 does not support compression levels)"
+                    );
+                }
+                CompressionAlgorithm::Zstd => {}
+            }
             config.compression.level = level;
         }
     }
@@ -594,7 +648,7 @@ pub struct CreateArgs<'a> {
     pub config_path: Option<&'a Path>,
     pub certificate_path: Option<&'a Path>,
     pub hybrid_certificate_paths: &'a [PathBuf],
-    pub passwords: &'a [String],
+    pub passwords: &'a [Zeroizing<String>],
     pub threshold: Option<usize>,
     pub shares: Option<usize>,
     pub compression_level: Option<i32>,
@@ -666,6 +720,33 @@ struct CollectedCreateInputs {
     skipped_symlinks: Vec<PathBuf>,
 }
 
+fn dir_map_key(path: &Path) -> PathBuf {
+    path.components().collect()
+}
+
+fn is_excluded_regular_file(
+    disk_path: &Path,
+    excluded_paths: &std::collections::HashSet<PathBuf>,
+    parent_cache: &mut std::collections::HashMap<PathBuf, Option<PathBuf>>,
+) -> bool {
+    if excluded_paths.is_empty() {
+        return false;
+    }
+    let Some(file_name) = disk_path.file_name() else {
+        return false;
+    };
+    let parent = disk_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let canonical_parent = parent_cache
+        .entry(parent.to_path_buf())
+        .or_insert_with(|| parent.canonicalize().ok());
+    canonical_parent
+        .as_ref()
+        .is_some_and(|dir| excluded_paths.contains(&dir.join(file_name)))
+}
+
 /// Collect the files to archive from the CLI inputs.
 ///
 /// Input collection must never silently drop data: traversal errors (unreadable
@@ -682,6 +763,7 @@ fn collect_create_inputs(
     let mut skipped_empty_dirs = Vec::new();
     let mut skipped_symlinks = Vec::new();
     let mut seen_stored_paths = std::collections::HashMap::new();
+    let mut canonical_parent_cache = std::collections::HashMap::new();
 
     for input in inputs {
         let path = input.as_path();
@@ -699,6 +781,10 @@ fn collect_create_inputs(
 
         if input_type.is_dir() {
             let base = path.parent().unwrap_or(path);
+            let mut visited_dirs: Vec<(PathBuf, PathBuf)> = Vec::new();
+            let mut non_empty_dirs: std::collections::HashSet<PathBuf> =
+                std::collections::HashSet::new();
+
             for entry in walkdir::WalkDir::new(path) {
                 // walkdir errors (permission denied, I/O errors, ...) must not be
                 // swallowed: dropping them silently loses whole subtrees from the
@@ -715,15 +801,18 @@ fn collect_create_inputs(
                         culprit
                     )
                 })?;
+                if entry.depth() > 0 {
+                    if let Some(parent) = entry.path().parent() {
+                        non_empty_dirs.insert(dir_map_key(parent));
+                    }
+                }
                 let entry_type = entry.file_type();
                 // An explicitly named symlink to a directory is followed by walkdir
                 // (root links are followed by default) and its entries are archived
                 // under the link name; treat the root entry as the directory it
                 // resolves to instead of rejecting it.
                 if entry.depth() == 0 && entry_type.is_symlink() {
-                    if directory_is_empty(entry.path())? {
-                        skipped_empty_dirs.push(entry.path().to_path_buf());
-                    }
+                    visited_dirs.push((dir_map_key(entry.path()), entry.path().to_path_buf()));
                     continue;
                 }
                 if entry_type.is_symlink() {
@@ -741,11 +830,13 @@ fn collect_create_inputs(
                 }
                 if entry_type.is_file() {
                     let disk_path = entry.path().to_path_buf();
-                    if let Ok(canonical) = disk_path.canonicalize() {
-                        if excluded_paths.contains(&canonical) {
-                            info!("Skipping archive output file: {}", disk_path.display());
-                            continue;
-                        }
+                    if is_excluded_regular_file(
+                        &disk_path,
+                        excluded_paths,
+                        &mut canonical_parent_cache,
+                    ) {
+                        info!("Skipping archive output file: {}", disk_path.display());
+                        continue;
                     }
                     let stored_path = entry
                         .path()
@@ -759,9 +850,7 @@ fn collect_create_inputs(
                         &mut files_to_process,
                     )?;
                 } else if entry_type.is_dir() {
-                    if directory_is_empty(entry.path())? {
-                        skipped_empty_dirs.push(entry.path().to_path_buf());
-                    }
+                    visited_dirs.push((dir_map_key(entry.path()), entry.path().to_path_buf()));
                 } else {
                     anyhow::bail!(
                         "Refusing to archive '{}': unsupported file type (not a regular file or directory)",
@@ -769,11 +858,19 @@ fn collect_create_inputs(
                     );
                 }
             }
+
+            for (key, dir_path) in visited_dirs {
+                if !non_empty_dirs.contains(&key) {
+                    skipped_empty_dirs.push(dir_path);
+                }
+            }
         } else if input_type.is_file() {
-            if let Ok(canonical) = path.canonicalize() {
-                if excluded_paths.contains(&canonical) {
-                    info!("Skipping archive output file: {}", path.display());
-                    continue;
+            if !excluded_paths.is_empty() {
+                if let Ok(canonical) = path.canonicalize() {
+                    if excluded_paths.contains(&canonical) {
+                        info!("Skipping archive output file: {}", path.display());
+                        continue;
+                    }
                 }
             }
             let stored_path = path.file_name().map(PathBuf::from).ok_or_else(|| {
@@ -798,12 +895,6 @@ fn collect_create_inputs(
         skipped_empty_dirs,
         skipped_symlinks,
     })
-}
-
-fn directory_is_empty(path: &Path) -> Result<bool> {
-    let mut entries = std::fs::read_dir(path)
-        .with_context(|| format!("Failed to read directory '{}'", path.display()))?;
-    Ok(entries.next().is_none())
 }
 
 fn cleanup_created_volume_files(
@@ -923,10 +1014,7 @@ pub async fn create(args: CreateArgs<'_>) -> Result<()> {
         if passwords.is_empty() && certificate.is_none() && hybrid_certificates.is_empty() {
             get_passwords_with_confirmation(passwords, shares)?
         } else {
-            passwords
-                .iter()
-                .map(|p| Zeroizing::new(p.clone()))
-                .collect()
+            passwords.to_vec()
         };
 
     validate_threshold_args(
@@ -945,7 +1033,93 @@ pub async fn create(args: CreateArgs<'_>) -> Result<()> {
         anyhow::bail!("Multiple --hybrid-certificate values require --threshold and --shares");
     }
 
-    let builder = ArchiveWriter::builder(output).config(config.clone());
+    // Handle Volume Count Override for Matrix
+    let resolved_volume_count = if let Some(ec) = &config.erasure {
+        info!(
+            "Erasure coding:   {}:{} ({}% overhead, can recover {} lost shards/block)",
+            ec.data_shards,
+            ec.parity_shards,
+            (ec.parity_shards as f64 / ec.data_shards as f64 * 100.0) as u32,
+            ec.parity_shards
+        );
+
+        if config.distribution.strategy == MatrixDistributionStrategy::RotatingOffset {
+            Some(volume_count.unwrap_or((ec.data_shards + ec.parity_shards) as usize))
+        } else {
+            volume_count
+        }
+    } else {
+        volume_count
+    };
+
+    let raw_volume_paths = collect_raw_archive_volume_paths(output, resolved_volume_count);
+    for vol_path in &raw_volume_paths {
+        validate_existing_volume_target(vol_path, "archive output")?;
+    }
+    let excluded_paths = era_engine::collect_archive_volume_paths(output, resolved_volume_count);
+    for vol_path in &excluded_paths {
+        validate_existing_volume_target(vol_path, "archive output")?;
+    }
+    let preexisting_volumes: std::collections::HashSet<PathBuf> = excluded_paths
+        .iter()
+        .filter(|p| std::fs::symlink_metadata(p).is_ok())
+        .cloned()
+        .collect();
+    let raw_preexisting_count = raw_volume_paths
+        .iter()
+        .filter(|p| std::fs::symlink_metadata(p).is_ok())
+        .count();
+    let has_preexisting = !preexisting_volumes.is_empty() || raw_preexisting_count > 0;
+    // DATA SAFETY: create refuses to overwrite existing archives by default;
+    // --force stages into same-directory temp volumes and commits atomically.
+    if has_preexisting && !force {
+        let existing_count = preexisting_volumes.len().max(raw_preexisting_count);
+        anyhow::bail!(
+            "Archive output already exists ({} volume file(s) for {}); refusing to overwrite it. Use --force to replace it or choose a different --output.",
+            existing_count,
+            output.display()
+        );
+    }
+    let collected_inputs = collect_create_inputs(inputs, &excluded_paths, skip_symlinks)?;
+    if !collected_inputs.skipped_symlinks.is_empty() {
+        let count = collected_inputs.skipped_symlinks.len();
+        warn!(
+            "Skipped {} symbolic link{}: the archive format stores regular files only (--skip-symlinks).",
+            count,
+            if count == 1 { "" } else { "s" }
+        );
+        for link in &collected_inputs.skipped_symlinks {
+            warn!("  - {}", link.display());
+        }
+    }
+    if !collected_inputs.skipped_empty_dirs.is_empty() {
+        let count = collected_inputs.skipped_empty_dirs.len();
+        warn!(
+            "Skipped {} empty director{}: the archive format stores files only, so empty directories cannot be preserved.",
+            count,
+            if count == 1 { "y" } else { "ies" }
+        );
+        for dir in &collected_inputs.skipped_empty_dirs {
+            warn!("  - {}", dir.display());
+        }
+    }
+    let files_to_process = collected_inputs.files;
+
+    let staging_base = if has_preexisting {
+        let output_owned = output.to_path_buf();
+        let staged = tokio::task::spawn_blocking(move || {
+            era_engine::make_staged_archive_path(&output_owned, "create")
+        })
+        .await
+        .context("Failed to spawn staging path task")?
+        .context("Failed to allocate staging archive path")?;
+        Some(staged)
+    } else {
+        None
+    };
+    let write_target = staging_base.as_deref().unwrap_or(output);
+
+    let builder = ArchiveWriter::builder(write_target).config(config.clone());
     let mut builder = apply_writer_overrides(builder, max_volume_size, block_target_size);
 
     if let Some(t) = threshold {
@@ -994,92 +1168,34 @@ pub async fn create(args: CreateArgs<'_>) -> Result<()> {
             }
         }
         _ => {
+            if let Some(staged) = staging_base {
+                let _ = tokio::task::spawn_blocking(move || {
+                    era_engine::cleanup_staged_archive_files(&staged)
+                })
+                .await;
+            }
             anyhow::bail!(
                 "Invalid auth combination. Supported: password-only, cert-only, hybrid-cert-only, cert+password, hybrid-cert+password, threshold passwords, or threshold hybrid certs."
             );
         }
     }
 
-    // Handle Volume Count Override for Matrix
-    // The builder will use config.erasure and config.distribution
-    // But we might need to set explicit volume count if provided
-    let resolved_volume_count = if let Some(ec) = &config.erasure {
-        info!(
-            "Erasure coding:   {}:{} ({}% overhead, can recover {} lost shards/block)",
-            ec.data_shards,
-            ec.parity_shards,
-            (ec.parity_shards as f64 / ec.data_shards as f64 * 100.0) as u32,
-            ec.parity_shards
-        );
-
-        if config.distribution.strategy == MatrixDistributionStrategy::RotatingOffset {
-            Some(volume_count.unwrap_or((ec.data_shards + ec.parity_shards) as usize))
-        } else {
-            volume_count
-        }
-    } else {
-        volume_count
-    };
     if let Some(v) = resolved_volume_count {
         builder = builder.volume_count(v);
     }
 
-    let raw_volume_paths = collect_raw_archive_volume_paths(output, resolved_volume_count);
-    for vol_path in &raw_volume_paths {
-        reject_symlink_path(vol_path, "archive output")?;
-    }
-    let excluded_paths = era_engine::collect_archive_volume_paths(output, resolved_volume_count);
-    for vol_path in &excluded_paths {
-        reject_symlink_path(vol_path, "archive output")?;
-    }
-    let preexisting_volumes: std::collections::HashSet<PathBuf> = excluded_paths
-        .iter()
-        .filter(|p| std::fs::symlink_metadata(p).is_ok())
-        .cloned()
-        .collect();
-    let raw_preexisting_count = raw_volume_paths
-        .iter()
-        .filter(|p| std::fs::symlink_metadata(p).is_ok())
-        .count();
-    // DATA SAFETY: create used to truncate an existing archive in place with no
-    // prompt, backup or atomic replace. Refuse by default; --force is explicit.
-    if (!preexisting_volumes.is_empty() || raw_preexisting_count > 0) && !force {
-        let existing_count = preexisting_volumes.len().max(raw_preexisting_count);
-        anyhow::bail!(
-            "Archive output already exists ({} volume file(s) for {}); refusing to overwrite it. Use --force to replace it or choose a different --output.",
-            existing_count,
-            output.display()
-        );
-    }
-    let collected_inputs = collect_create_inputs(inputs, &excluded_paths, skip_symlinks)?;
-    if !collected_inputs.skipped_symlinks.is_empty() {
-        let count = collected_inputs.skipped_symlinks.len();
-        warn!(
-            "Skipped {} symbolic link{}: the archive format stores regular files only (--skip-symlinks).",
-            count,
-            if count == 1 { "" } else { "s" }
-        );
-        for link in &collected_inputs.skipped_symlinks {
-            warn!("  - {}", link.display());
+    let mut writer = match builder.build().await {
+        Ok(w) => w,
+        Err(e) => {
+            if let Some(staged) = staging_base {
+                let _ = tokio::task::spawn_blocking(move || {
+                    era_engine::cleanup_staged_archive_files(&staged)
+                })
+                .await;
+            }
+            return Err(anyhow::anyhow!("Failed to create archive: {}", e));
         }
-    }
-    if !collected_inputs.skipped_empty_dirs.is_empty() {
-        let count = collected_inputs.skipped_empty_dirs.len();
-        warn!(
-            "Skipped {} empty director{}: the archive format stores files only, so empty directories cannot be preserved.",
-            count,
-            if count == 1 { "y" } else { "ies" }
-        );
-        for dir in &collected_inputs.skipped_empty_dirs {
-            warn!("  - {}", dir.display());
-        }
-    }
-    let files_to_process = collected_inputs.files;
-
-    let mut writer = builder
-        .build()
-        .await
-        .map_err(|e| anyhow::anyhow!("Failed to create archive: {}", e))?;
+    };
 
     info!("Creating archive: {}", output.display());
 
@@ -1119,10 +1235,28 @@ pub async fn create(args: CreateArgs<'_>) -> Result<()> {
     let stats = match write_result {
         Ok(stats) => stats,
         Err(err) => {
-            cleanup_created_volume_files(output, resolved_volume_count, &preexisting_volumes);
+            if let Some(staged) = staging_base {
+                let _ = tokio::task::spawn_blocking(move || {
+                    era_engine::cleanup_staged_archive_files(&staged)
+                })
+                .await;
+            } else {
+                cleanup_created_volume_files(output, resolved_volume_count, &preexisting_volumes);
+            }
             return Err(err);
         }
     };
+
+    if let Some(staged) = staging_base {
+        let output_owned = output.to_path_buf();
+        let preexisting_owned = preexisting_volumes;
+        tokio::task::spawn_blocking(move || {
+            era_engine::commit_staged_archive_volumes(&staged, &output_owned, &preexisting_owned)
+        })
+        .await
+        .context("Failed to join atomic archive commit task")?
+        .context("Failed to atomically replace existing archive volumes")?;
+    }
 
     info!("");
     info!("Archive created successfully!");
@@ -1138,9 +1272,9 @@ pub async fn create(args: CreateArgs<'_>) -> Result<()> {
 pub async fn extract(
     input: &Path,
     output: &Path,
-    passwords: &[String],
+    passwords: &[Zeroizing<String>],
     key_paths: &[PathBuf],
-    key_passphrase: Option<&str>,
+    key_passphrase: Option<&Zeroizing<String>>,
     force: bool,
     max_output_bytes: Option<u64>,
 ) -> Result<()> {
@@ -1180,9 +1314,9 @@ pub async fn extract(
 /// Open an archive with the provided credentials.
 async fn open_archive(
     archive: &Path,
-    passwords: &[String],
+    passwords: &[Zeroizing<String>],
     key_paths: &[PathBuf],
-    key_passphrase: Option<&str>,
+    key_passphrase: Option<&Zeroizing<String>>,
 ) -> Result<ArchiveReader> {
     let providers = build_auth_providers(passwords, key_paths, key_passphrase)?;
     ArchiveReader::open_with_providers(archive, providers)
@@ -1193,9 +1327,9 @@ async fn open_archive(
 /// List contents of an ERA archive
 pub async fn list(
     archive: &Path,
-    passwords: &[String],
+    passwords: &[Zeroizing<String>],
     key_paths: &[PathBuf],
-    key_passphrase: Option<&str>,
+    key_passphrase: Option<&Zeroizing<String>>,
     long_format: bool,
 ) -> Result<()> {
     let mut reader = open_archive(archive, passwords, key_paths, key_passphrase).await?;
@@ -1240,9 +1374,9 @@ pub async fn list(
 /// Show information about an ERA archive
 pub async fn info(
     archive: &Path,
-    passwords: &[String],
+    passwords: &[Zeroizing<String>],
     key_paths: &[PathBuf],
-    key_passphrase: Option<&str>,
+    key_passphrase: Option<&Zeroizing<String>>,
 ) -> Result<()> {
     let mut reader = open_archive(archive, passwords, key_paths, key_passphrase).await?;
 
@@ -1295,9 +1429,9 @@ pub async fn info(
 /// Verify integrity of an ERA archive
 pub async fn verify(
     archive: &Path,
-    passwords: &[String],
+    passwords: &[Zeroizing<String>],
     key_paths: &[PathBuf],
-    key_passphrase: Option<&str>,
+    key_passphrase: Option<&Zeroizing<String>>,
     verbose: bool,
 ) -> Result<()> {
     info!("Verifying archive: {}", archive.display());
@@ -1420,9 +1554,9 @@ pub async fn verify(
 /// Repair a damaged or incomplete ERA archive
 pub async fn repair(
     archive: &Path,
-    passwords: &[String],
+    passwords: &[Zeroizing<String>],
     key_paths: &[PathBuf],
-    key_passphrase: Option<&str>,
+    key_passphrase: Option<&Zeroizing<String>>,
     force: bool,
     verbose: bool,
 ) -> Result<RepairOutcome> {
@@ -1478,7 +1612,12 @@ pub async fn repair(
         info!("Archive appears complete. Running verification...");
         info!("");
 
-        let mut reader = open_archive(archive, passwords, key_paths, key_passphrase).await?;
+        let resolved_creds =
+            ResolvedAuthCredentials::resolve(passwords, key_paths, key_passphrase)?;
+        let mut reader =
+            ArchiveReader::open_with_providers(archive, resolved_creds.build_providers())
+                .await
+                .context("Failed to open archive")?;
 
         let header = reader.header();
         if let Some(erasure_config) = header.config().erasure.as_ref() {
@@ -1583,7 +1722,7 @@ pub async fn repair(
             continue_on_error: true,
         };
 
-        let providers = build_auth_providers(passwords, key_paths, key_passphrase)?;
+        let providers = resolved_creds.build_providers();
         let repair_result =
             era_engine::repair_archive_with_providers(archive, providers, repair_options).await;
 
@@ -1716,10 +1855,10 @@ pub async fn repair(
 pub struct RepackArgs<'a> {
     pub input: &'a Path,
     pub output: &'a Path,
-    pub passwords: &'a [String],
+    pub passwords: &'a [Zeroizing<String>],
     pub key_paths: &'a [PathBuf],
-    pub key_passphrase: Option<&'a str>,
-    pub dest_password: &'a [String],
+    pub key_passphrase: Option<&'a Zeroizing<String>>,
+    pub dest_password: &'a [Zeroizing<String>],
     pub certificate_path: Option<&'a Path>,
     pub hybrid_certificate_paths: &'a [PathBuf],
     pub threshold: Option<usize>,
@@ -1735,6 +1874,8 @@ pub struct RepackArgs<'a> {
     pub packing_k: Option<usize>,
     pub flush_threshold: Option<usize>,
     pub block_target_size: Option<usize>,
+    pub force: bool,
+    pub max_output_bytes: Option<u64>,
 }
 
 /// Repack an ERA archive with new parameters
@@ -1761,6 +1902,8 @@ pub async fn repack(args: RepackArgs<'_>) -> Result<()> {
         packing_k,
         flush_threshold,
         block_target_size,
+        force,
+        max_output_bytes,
     } = args;
 
     if dest_password.iter().any(|password| password.is_empty()) {
@@ -1811,25 +1954,17 @@ pub async fn repack(args: RepackArgs<'_>) -> Result<()> {
 
     let start_time = Instant::now();
 
-    let effective_passwords: Vec<Zeroizing<String>> =
-        if passwords.is_empty() && key_paths.is_empty() {
-            prompt_for_passwords()?
-        } else {
-            passwords
-                .iter()
-                .map(|p| Zeroizing::new(p.clone()))
-                .collect()
-        };
+    let resolved_creds = ResolvedAuthCredentials::resolve(passwords, key_paths, key_passphrase)?;
+    let effective_passwords = &resolved_creds.passwords;
 
-    let source_providers = build_auth_providers(&effective_passwords, key_paths, key_passphrase)?;
-    let reader = ArchiveReader::open_with_providers(input, source_providers)
+    let reader = ArchiveReader::open_with_providers(input, resolved_creds.build_providers())
         .await
         .context("Failed to open source archive")?;
     let source_access_policy = reader.header().access_policy();
     let source_recipients = reader.header().recipients().to_vec();
     drop(reader);
 
-    let source_providers = build_auth_providers(&effective_passwords, key_paths, key_passphrase)?;
+    let source_providers = resolved_creds.build_providers();
 
     let dest_certificate = if let Some(path) = certificate_path {
         let cert = era_crypto::load_public_key_from_pem(path)
@@ -1855,18 +1990,7 @@ pub async fn repack(args: RepackArgs<'_>) -> Result<()> {
         apply_writer_overrides(writer_builder, max_volume_size, block_target_size);
 
     if !has_explicit_dest_auth {
-        let keypairs = if !key_paths.is_empty() {
-            let resolved_key_passphrase = resolve_key_passphrase(
-                key_passphrase,
-                effective_passwords.first().map(|s| s.as_str()),
-            );
-            load_private_keys(
-                key_paths,
-                resolved_key_passphrase.as_ref().map(|z| z.as_str()),
-            )?
-        } else {
-            Vec::new()
-        };
+        let keypairs = &resolved_creds.keypairs;
 
         match source_access_policy {
             era_engine::AccessPolicy::AnyOfN => {
@@ -2027,10 +2151,7 @@ pub async fn repack(args: RepackArgs<'_>) -> Result<()> {
         }
     } else {
         let dest_pw_source: Vec<Zeroizing<String>> = if !dest_password.is_empty() {
-            dest_password
-                .iter()
-                .map(|p| Zeroizing::new(p.clone()))
-                .collect()
+            dest_password.to_vec()
         } else if dest_certificate.is_some() || !dest_hybrid_certs.is_empty() {
             Vec::new()
         } else if !effective_passwords.is_empty() {
@@ -2101,10 +2222,18 @@ pub async fn repack(args: RepackArgs<'_>) -> Result<()> {
         }
     }
 
-    let stats =
-        era_engine::repack_archive_with_builder(input, output, source_providers, writer_builder)
-            .await
-            .context("Failed to repack archive")?;
+    let repack_options = era_engine::RepackOptions::new()
+        .force(force)
+        .max_output_bytes(max_output_bytes);
+    let stats = era_engine::repack_archive_with_builder_options(
+        input,
+        output,
+        source_providers,
+        writer_builder,
+        &repack_options,
+    )
+    .await
+    .context("Failed to repack archive")?;
 
     info!("");
     info!(
@@ -2518,7 +2647,7 @@ mod tests {
             config_path: None,
             certificate_path: Some(cert_path.as_path()),
             hybrid_certificate_paths: &[],
-            passwords: &["hybrid_password".to_string()],
+            passwords: &[Zeroizing::new("hybrid_password".to_string())],
             threshold: None,
             shares: None,
             compression_level: None,
@@ -2564,7 +2693,7 @@ mod tests {
             config_path: None,
             certificate_path: None,
             hybrid_certificate_paths: &[],
-            passwords: &["test_password".to_string()],
+            passwords: &[Zeroizing::new("test_password".to_string())],
             threshold: None,
             shares: None,
             compression_level: None,
@@ -2602,7 +2731,7 @@ mod tests {
             config_path: None,
             certificate_path: None,
             hybrid_certificate_paths: &[],
-            passwords: &["test_password".to_string()],
+            passwords: &[Zeroizing::new("test_password".to_string())],
             threshold: None,
             shares: None,
             compression_level: None,
@@ -2643,7 +2772,7 @@ mod tests {
             config_path: None,
             certificate_path: None,
             hybrid_certificate_paths: &[],
-            passwords: &["test_password".to_string()],
+            passwords: &[Zeroizing::new("test_password".to_string())],
             threshold: None,
             shares: None,
             compression_level: None,
@@ -2677,7 +2806,7 @@ mod tests {
 
         let err = verify(
             &archive_path,
-            &["test_password".to_string()],
+            &[Zeroizing::new("test_password".to_string())],
             &[] as &[PathBuf],
             None,
             false,
@@ -2698,7 +2827,7 @@ mod tests {
 
         let err = repair(
             &archive_path,
-            &["test_password".to_string()],
+            &[Zeroizing::new("test_password".to_string())],
             &[] as &[PathBuf],
             None,
             false,
@@ -2735,7 +2864,7 @@ mod tests {
             config_path: None,
             certificate_path: None,
             hybrid_certificate_paths: &[],
-            passwords: &["test_password".to_string()],
+            passwords: &[Zeroizing::new("test_password".to_string())],
             threshold: None,
             shares: None,
             compression_level: None,
@@ -2787,7 +2916,7 @@ mod tests {
             config_path: None,
             certificate_path: None,
             hybrid_certificate_paths: &[],
-            passwords: &["test_password".to_string()],
+            passwords: &[Zeroizing::new("test_password".to_string())],
             threshold: None,
             shares: None,
             compression_level: None,
@@ -2809,10 +2938,11 @@ mod tests {
         .unwrap();
 
         let too_small = temp_dir.path().join("repack_too_small.era");
+        let source_passwords = [Zeroizing::new("test_password".to_string())];
         let err = repack(RepackArgs {
             input: &source,
             output: &too_small,
-            passwords: &["test_password".to_string()],
+            passwords: &source_passwords,
             key_paths: &[],
             key_passphrase: None,
             dest_password: &[],
@@ -2831,6 +2961,8 @@ mod tests {
             packing_k: None,
             flush_threshold: None,
             block_target_size: None,
+            force: false,
+            max_output_bytes: None,
         })
         .await
         .expect_err("repack max_volume_size below 1 MiB should fail");
@@ -2844,7 +2976,7 @@ mod tests {
         repack(RepackArgs {
             input: &source,
             output: &repacked,
-            passwords: &["test_password".to_string()],
+            passwords: &source_passwords,
             key_paths: &[],
             key_passphrase: None,
             dest_password: &[],
@@ -2863,6 +2995,8 @@ mod tests {
             packing_k: None,
             flush_threshold: None,
             block_target_size: Some(64 * 1024),
+            force: false,
+            max_output_bytes: None,
         })
         .await
         .unwrap();

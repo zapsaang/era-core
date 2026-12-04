@@ -335,6 +335,12 @@ impl ArchiveWriterBuilder {
         }
     }
 
+    /// Redirect the builder output path to a different target (used for atomic staging).
+    pub(crate) fn with_output_path(mut self, output_path: impl Into<PathBuf>) -> Self {
+        self.output_path = output_path.into();
+        self
+    }
+
     /// Set the encryption password (password mode).
     ///
     /// This uses Argon2id for key derivation (~50-300ms overhead).
@@ -3334,10 +3340,11 @@ pub struct ArchiveStats {
     pub blocks_written: u64,
 }
 
-/// Compute canonical paths of volume files associated with an archive output base path.
+/// Compute paths of volume files associated with an archive output base path.
 ///
-/// Canonicalizes the parent directory (so paths that do not exist yet or omit the `.era`
-/// extension still resolve consistently) and derives volume paths via `era_volume::volume_path`.
+/// Canonicalizes ONLY the parent directory (never following leaf symlinks so symlink
+/// guards continue to inspect the leaf path itself) and discovers numbered sibling
+/// volumes via `era_volume::volume_path`.
 pub fn collect_archive_volume_paths(
     output: &Path,
     expected_volumes: Option<usize>,
@@ -3360,19 +3367,45 @@ pub fn collect_archive_volume_paths(
         let Ok(seq) = u16::try_from(seq_idx) else {
             break;
         };
-        let vol_path = era_volume::volume_path(&canonical_base, seq);
-        let resolved = vol_path.canonicalize().unwrap_or(vol_path);
-        paths.insert(resolved);
+        paths.insert(era_volume::volume_path(&canonical_base, seq));
     }
 
     let start_seq = u16::try_from(min_volumes).unwrap_or(u16::MAX);
     for seq in start_seq..=u16::MAX {
         let vol_path = era_volume::volume_path(&canonical_base, seq);
-        if vol_path.exists() {
-            let resolved = vol_path.canonicalize().unwrap_or(vol_path);
-            paths.insert(resolved);
+        if std::fs::symlink_metadata(&vol_path).is_ok() {
+            paths.insert(vol_path);
         } else {
             break;
+        }
+    }
+
+    // Also inspect directory entries without following leaf symlinks so sparse or
+    // high-numbered `.NNN` sibling volumes (or symlink traps) are always caught.
+    let vol0_path = era_volume::volume_path(&canonical_base, 0);
+    if let Some(vol0_prefix) = vol0_path.file_name().and_then(|n| n.to_str()) {
+        if let Ok(entries) = std::fs::read_dir(&canonical_parent) {
+            for entry in entries.flatten() {
+                let entry_name = entry.file_name();
+                let Some(name_str) = entry_name.to_str() else {
+                    continue;
+                };
+                let Some(suffix) = name_str
+                    .strip_prefix(vol0_prefix)
+                    .and_then(|rest| rest.strip_prefix('.'))
+                else {
+                    continue;
+                };
+                if suffix.len() == 3 && suffix.bytes().all(|b| b.is_ascii_digit()) {
+                    if let Ok(seq) = suffix.parse::<u16>() {
+                        let expected_path = era_volume::volume_path(&canonical_base, seq);
+                        let actual_path = canonical_parent.join(&entry_name);
+                        if actual_path == expected_path {
+                            paths.insert(actual_path);
+                        }
+                    }
+                }
+            }
         }
     }
 

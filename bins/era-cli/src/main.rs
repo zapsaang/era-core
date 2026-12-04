@@ -21,6 +21,7 @@ use clap::{Parser, Subcommand};
 use era_crypto::disable_core_dumps;
 use std::path::PathBuf;
 use tracing::Level;
+use zeroize::Zeroizing;
 
 #[derive(Parser)]
 #[command(name = "era")]
@@ -163,7 +164,7 @@ enum Commands {
         block_target_size: Option<usize>,
 
         /// Use compact preset: Zstd-19, 16 MB blocks, k=32 (high compression, slower writes)
-        #[arg(long)]
+        #[arg(long, conflicts_with = "config")]
         compact: bool,
 
         /// Skip symbolic links found inside walked directories instead of failing.
@@ -348,15 +349,16 @@ enum Commands {
         With --force, applies Reed-Solomon repairs or discards an interrupted-create checkpoint.\n\n\
         Archives created with erasure coding can recover from corrupted shards.\n\
         Archives without erasure coding have limited repair options.\n\n\
-        Exit status: 0 when the archive is healthy or was repaired successfully;\n\
-        non-zero when the archive path is missing, verification fails, or the\n\
-        damage cannot be repaired with the available redundancy."
+        Exit status:\n  \
+        0: Archive is healthy or was repaired/discarded successfully.\n  \
+        2: Dry-run detected repairable damage or a pending create checkpoint (re-run with --force to apply).\n  \
+        1 (non-zero): Archive path is missing, verification failed, or damage exceeds available redundancy."
     )]
     #[command(after_help = "\x1b[1mExamples:\x1b[0m\n  \
-        era repair backup.era                        Analyze only (dry run)\n  \
-        era repair backup.era --force                Apply repairs\n  \
-        era repair backup.era --password s3cr3t      Apply repairs (password mode)\n  \
-        era repair backup.era --key private.pem      Apply repairs (certificate mode)")]
+        era repair backup.era                             Analyze only (dry run; exits 2 if pending)\n  \
+        era repair backup.era --force                     Apply repairs\n  \
+        era repair backup.era --password s3cr3t --force   Apply repairs (password mode)\n  \
+        era repair backup.era --key private.pem --force   Apply repairs (certificate mode)")]
     Repair {
         /// Archive path
         archive: PathBuf,
@@ -449,7 +451,7 @@ enum Commands {
         shares: Option<usize>,
 
         /// Use compact preset: Zstd-19, 16 MB blocks, k=32 (high compression, slower writes)
-        #[arg(long)]
+        #[arg(long, conflicts_with = "config")]
         compact: bool,
 
         /// Compression level (1-22, default: 3)
@@ -492,6 +494,16 @@ enum Commands {
         /// [Geek] Target block size in bytes
         #[arg(long, help_heading = "Geek Parameters")]
         block_target_size: Option<usize>,
+
+        /// Replace an existing archive at --output atomically.
+        /// Without this flag, repack refuses to overwrite existing output volumes.
+        #[arg(long)]
+        force: bool,
+
+        /// Maximum total decoded output size in bytes while extracting source content
+        /// for repacking. Default: unlimited.
+        #[arg(long)]
+        max_output_bytes: Option<u64>,
     },
 
     /// Generate an X25519 or hybrid X25519+Kyber-768 keypair
@@ -529,6 +541,10 @@ async fn main() -> std::process::ExitCode {
             std::process::ExitCode::FAILURE
         }
     }
+}
+
+fn zeroize_strings(values: Vec<String>) -> Vec<Zeroizing<String>> {
+    values.into_iter().map(Zeroizing::new).collect()
 }
 
 async fn run() -> anyhow::Result<std::process::ExitCode> {
@@ -584,6 +600,7 @@ async fn run() -> anyhow::Result<std::process::ExitCode> {
             skip_symlinks,
             force,
         } => {
+            let password = zeroize_strings(password);
             commands::create(commands::CreateArgs {
                 inputs: &input,
                 output: &output,
@@ -625,12 +642,14 @@ async fn run() -> anyhow::Result<std::process::ExitCode> {
             let input = input
                 .or(archive)
                 .ok_or_else(|| anyhow::anyhow!("Input archive path is required"))?;
+            let password = zeroize_strings(password);
+            let key_passphrase = key_passphrase.map(Zeroizing::new);
             commands::extract(
                 &input,
                 &output,
                 &password,
                 &key,
-                key_passphrase.as_deref(),
+                key_passphrase.as_ref(),
                 force,
                 max_output_bytes,
             )
@@ -645,7 +664,9 @@ async fn run() -> anyhow::Result<std::process::ExitCode> {
             key_passphrase,
             long,
         } => {
-            commands::list(&archive, &password, &key, key_passphrase.as_deref(), long).await?;
+            let password = zeroize_strings(password);
+            let key_passphrase = key_passphrase.map(Zeroizing::new);
+            commands::list(&archive, &password, &key, key_passphrase.as_ref(), long).await?;
             Ok(std::process::ExitCode::SUCCESS)
         }
 
@@ -655,7 +676,9 @@ async fn run() -> anyhow::Result<std::process::ExitCode> {
             key,
             key_passphrase,
         } => {
-            commands::info(&archive, &password, &key, key_passphrase.as_deref()).await?;
+            let password = zeroize_strings(password);
+            let key_passphrase = key_passphrase.map(Zeroizing::new);
+            commands::info(&archive, &password, &key, key_passphrase.as_ref()).await?;
             Ok(std::process::ExitCode::SUCCESS)
         }
 
@@ -666,14 +689,9 @@ async fn run() -> anyhow::Result<std::process::ExitCode> {
             key_passphrase,
             verbose,
         } => {
-            commands::verify(
-                &archive,
-                &password,
-                &key,
-                key_passphrase.as_deref(),
-                verbose,
-            )
-            .await?;
+            let password = zeroize_strings(password);
+            let key_passphrase = key_passphrase.map(Zeroizing::new);
+            commands::verify(&archive, &password, &key, key_passphrase.as_ref(), verbose).await?;
             Ok(std::process::ExitCode::SUCCESS)
         }
 
@@ -685,11 +703,13 @@ async fn run() -> anyhow::Result<std::process::ExitCode> {
             force,
             verbose,
         } => {
+            let password = zeroize_strings(password);
+            let key_passphrase = key_passphrase.map(Zeroizing::new);
             let outcome = commands::repair(
                 &archive,
                 &password,
                 &key,
-                key_passphrase.as_deref(),
+                key_passphrase.as_ref(),
                 force,
                 verbose,
             )
@@ -722,13 +742,18 @@ async fn run() -> anyhow::Result<std::process::ExitCode> {
             packing_k,
             flush_threshold,
             block_target_size,
+            force,
+            max_output_bytes,
         } => {
+            let password = zeroize_strings(password);
+            let dest_password = zeroize_strings(dest_password);
+            let key_passphrase = key_passphrase.map(Zeroizing::new);
             commands::repack(commands::RepackArgs {
                 input: &input,
                 output: &output,
                 passwords: &password,
                 key_paths: &key,
-                key_passphrase: key_passphrase.as_deref(),
+                key_passphrase: key_passphrase.as_ref(),
                 dest_password: &dest_password,
                 certificate_path: certificate.as_deref(),
                 hybrid_certificate_paths: &hybrid_certificate,
@@ -745,6 +770,8 @@ async fn run() -> anyhow::Result<std::process::ExitCode> {
                 packing_k,
                 flush_threshold,
                 block_target_size,
+                force,
+                max_output_bytes,
             })
             .await?;
             Ok(std::process::ExitCode::SUCCESS)
