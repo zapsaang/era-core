@@ -198,7 +198,7 @@ pub fn generate_test_keypair(dir: &Path) -> (PathBuf, PathBuf) {
     let pub_path = dir.join(format!("public_{}.pem", id));
     let priv_path = dir.join(format!("private_{}.pem", id));
     fs::write(&pub_path, cert_pem).expect("public pem should be written");
-    fs::write(&priv_path, key_pem).expect("private pem should be written");
+    fs::write(&priv_path, key_pem.as_bytes()).expect("private pem should be written");
 
     (pub_path, priv_path)
 }
@@ -284,7 +284,7 @@ pub fn generate_test_hybrid_keypair(dir: &Path) -> (PathBuf, PathBuf) {
     let pub_path = dir.join(format!("hybrid_public_{}.pem", id));
     let priv_path = dir.join(format!("hybrid_private_{}.pem", id));
     fs::write(&pub_path, cert_pem).expect("hybrid public pem should be written");
-    fs::write(&priv_path, key_pem).expect("hybrid private pem should be written");
+    fs::write(&priv_path, key_pem.as_bytes()).expect("hybrid private pem should be written");
 
     (pub_path, priv_path)
 }

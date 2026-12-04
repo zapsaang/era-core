@@ -25,8 +25,8 @@ pub const MK_WRAP_AAD_DOMAIN: &[u8] = b"ERA_MK_WRAP_v8.1";
 /// throttling or lockout mechanism.
 pub trait AuthProvider: Send + Sync {
     /// Attempt to unlock a recipient slot.
-    /// Returns the decrypted Master Key if successful.
-    fn try_unlock(&self, slot: &RecipientSlot) -> Result<Option<Vec<u8>>>;
+    /// Returns the decrypted Master Key wrapped in `Zeroizing` if successful.
+    fn try_unlock(&self, slot: &RecipientSlot) -> Result<Option<Zeroizing<Vec<u8>>>>;
 }
 
 #[derive(Archive, RkyvDeserialize, RkyvSerialize, bytecheck::CheckBytes)]
@@ -50,7 +50,7 @@ impl PasswordProvider {
 }
 
 impl AuthProvider for PasswordProvider {
-    fn try_unlock(&self, slot: &RecipientSlot) -> Result<Option<Vec<u8>>> {
+    fn try_unlock(&self, slot: &RecipientSlot) -> Result<Option<Zeroizing<Vec<u8>>>> {
         if slot.r_type() != RecipientType::Argon2idPassword {
             return Ok(None);
         }
@@ -95,7 +95,7 @@ impl AuthProvider for PasswordProvider {
         let ctx = XChaCha20Poly1305Context::from_derived_key(&derived_key)?;
 
         match ctx.decrypt(&nonce, MK_WRAP_AAD_DOMAIN, ciphertext) {
-            Ok(mk) => Ok(Some(mk)),
+            Ok(mk) => Ok(Some(Zeroizing::new(mk))),
             Err(EraError::Decryption(_)) => Ok(None),
             Err(other) => Err(other),
         }
@@ -113,7 +113,7 @@ impl CertificateProvider {
 }
 
 impl AuthProvider for CertificateProvider {
-    fn try_unlock(&self, slot: &RecipientSlot) -> Result<Option<Vec<u8>>> {
+    fn try_unlock(&self, slot: &RecipientSlot) -> Result<Option<Zeroizing<Vec<u8>>>> {
         if slot.r_type() != RecipientType::X25519PubKey {
             return Ok(None);
         }
@@ -140,7 +140,7 @@ impl AuthProvider for CertificateProvider {
         };
 
         match self.keypair.decapsulate(&encapsulation) {
-            Ok(dk) => Ok(Some(dk.as_bytes().to_vec())),
+            Ok(dk) => Ok(Some(Zeroizing::new(dk.as_bytes().to_vec()))),
             Err(EraError::Decryption(_)) => Ok(None),
             Err(other) => Err(other),
         }
@@ -158,7 +158,7 @@ impl HybridCertificateProvider {
 }
 
 impl AuthProvider for HybridCertificateProvider {
-    fn try_unlock(&self, slot: &RecipientSlot) -> Result<Option<Vec<u8>>> {
+    fn try_unlock(&self, slot: &RecipientSlot) -> Result<Option<Zeroizing<Vec<u8>>>> {
         if slot.r_type() != RecipientType::HybridKem {
             return Ok(None);
         }
@@ -199,7 +199,7 @@ pub(crate) fn unlock_header_session(
             'outer: for slot in header.recipients() {
                 for provider in providers {
                     if let Ok(Some(mk)) = provider.try_unlock(slot) {
-                        master_key = Some(Zeroizing::new(mk));
+                        master_key = Some(mk);
                         break 'outer;
                     }
                 }
@@ -218,7 +218,7 @@ pub(crate) fn unlock_header_session(
             }
             let t_u8 = u8::try_from(t)
                 .map_err(|_| EraError::InvalidConfig(format!("Threshold {t} exceeds u8::MAX")))?;
-            let mut shares: Vec<Vec<u8>> = Vec::new();
+            let mut shares: Vec<Zeroizing<Vec<u8>>> = Vec::new();
             for slot in header.recipients() {
                 for provider in providers {
                     if let Ok(Some(share)) = provider.try_unlock(slot) {
@@ -236,7 +236,7 @@ pub(crate) fn unlock_header_session(
                 era_crypto::reconstruct_master_key(&shares, t_u8)
             };
             shares.iter_mut().for_each(|s| s.zeroize());
-            Zeroizing::new(reconstruct_res?)
+            reconstruct_res?
         }
         _ => {
             return Err(EraError::InvalidConfig("Unsupported access policy".into()));

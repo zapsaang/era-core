@@ -273,17 +273,10 @@ fn vuln_14_oversized_ciphertext() {
     let mut oversized = wrapped.ciphertext.clone();
     oversized.extend_from_slice(&[0xDE; 64]);
     let result = unwrap_volume_key(&ik, &wrapped.nonce, &oversized);
-    // This should either fail or produce a VK with extra bytes (which is then
-    // rejected by the 32-byte length check)
-    if let Ok(unwrapped) = result {
-        // If it succeeds, the VK must still match (AEAD may ignore trailing)
-        // But the length check in unwrap_volume_key should reject it
-        assert_eq!(
-            unwrapped.as_bytes(),
-            vk.as_bytes(),
-            "CRITICAL: Oversized ciphertext produced wrong VK!"
-        );
-    }
+    assert!(
+        result.is_err(),
+        "CRITICAL: Oversized ciphertext with appended trailing garbage must fail AEAD authentication"
+    );
 }
 
 /// Error message must say "Key Tampering Detected" (per CLAUDE.md spec).
@@ -385,16 +378,16 @@ fn vuln_18_debug_never_leaks_keys() {
     );
 }
 
-/// Secure memory must be locked (mlock).
+/// Secure memory must reflect platform mlock support.
 #[test]
 fn vuln_19_secure_memory_locked() {
     let vk = VolumeKey::generate().unwrap();
-
-    // On Linux/macOS, memory should be locked.  May fail in CI containers
-    // where mlock is restricted, so we just check the API exists.
-    let _is_locked = vk.is_memory_locked();
-    // If running as root or with sufficient permissions:
-    // assert!(vk.is_memory_locked(), "VolumeKey memory is NOT locked (mlock failed)");
+    let expected = era_crypto::check_security_features().mlock_available;
+    assert_eq!(
+        vk.is_memory_locked(),
+        expected,
+        "VolumeKey mlock status must match platform mlock availability"
+    );
 }
 
 // ============================================================================

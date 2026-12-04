@@ -1581,7 +1581,7 @@ fn shamir_minimum_threshold_works() {
     assert_eq!(shares.len(), 2);
 
     let restored = era_crypto::reconstruct_master_key(&shares, 2).unwrap();
-    assert_eq!(&restored, &mk);
+    assert_eq!(&*restored, &mk);
 }
 
 /// Shamir: threshold=0 returns error
@@ -1621,7 +1621,7 @@ fn shamir_insufficient_shares_wrong_key() {
     match era_crypto::reconstruct_master_key(&subset, 3) {
         Ok(wrong_mk) => {
             assert_ne!(
-                &wrong_mk, &mk,
+                &*wrong_mk, &mk,
                 "2 of 3 shares must NOT reconstruct correct MK"
             );
         }

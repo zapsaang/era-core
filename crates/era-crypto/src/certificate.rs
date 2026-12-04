@@ -41,6 +41,25 @@ use time::OffsetDateTime;
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
+const CERT_KEY_WRAP_INFO: &[u8] = b"ERA-KEY-WRAP-V1";
+
+/// Validate that a 32-byte X25519 public key is non-zero and outside the small-order subgroup.
+pub(crate) fn validate_x25519_public_key(bytes: &[u8; KEY_LEN]) -> Result<()> {
+    if bytes.iter().all(|&b| b == 0) {
+        return Err(EraError::InvalidKey("Public key is all zeros".into()));
+    }
+    // Diffie-Hellman with any clamped non-zero scalar yields the all-zero identity
+    // iff the peer point is in the Curve25519 8-torsion small-order subgroup.
+    let probe = StaticSecret::from([0x42u8; KEY_LEN]);
+    let shared = probe.diffie_hellman(&PublicKey::from(*bytes));
+    if !shared.was_contributory() {
+        return Err(EraError::InvalidKey(
+            "Non-contributory X25519 public key".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Key ID length (16 bytes = 128 bits)
 pub const KEY_ID_LEN: usize = 16;
 
@@ -263,6 +282,11 @@ impl EraKeyPair {
         recipient: &EraCertificate,
         master_key: &[u8],
     ) -> Result<KeyEncapsulation> {
+        if recipient.is_expired() {
+            return Err(EraError::InvalidKey(
+                "Recipient certificate has expired".into(),
+            ));
+        }
         if master_key.len() != KEY_LEN {
             return Err(EraError::InvalidKey("Master key must be 32 bytes".into()));
         }
@@ -339,7 +363,9 @@ impl EraKeyPair {
 
         let hkdf = Hkdf::<Sha256>::new(None, shared_secret);
         let mut okm = zeroize::Zeroizing::new([0u8; 32]);
-        hkdf.expand(b"ERA-KEY-WRAP-V1", &mut *okm)
+        // FROZEN: HKDF info label for X25519 recipient MK wrapping. Never change;
+        // a changed construction gets a new label.
+        hkdf.expand(CERT_KEY_WRAP_INFO, &mut *okm)
             .map_err(|_| EraError::KeyDerivation("HKDF expand failed".into()))?;
 
         Ok(AeadKey(*okm))
@@ -370,16 +396,29 @@ impl EraKeyPair {
 }
 
 impl EraCertificate {
-    /// Create a new certificate
-    pub fn new(public_key: [u8; KEY_LEN], key_id: [u8; KEY_ID_LEN], created_at: u64) -> Self {
-        Self {
+    /// Create a new certificate, validating the X25519 key, `key_id` binding, and timestamp.
+    pub fn new(
+        public_key: [u8; KEY_LEN],
+        key_id: [u8; KEY_ID_LEN],
+        created_at: u64,
+    ) -> Result<Self> {
+        use subtle::ConstantTimeEq;
+
+        validate_x25519_public_key(&public_key)?;
+        let expected_hash = crate::hash(&public_key);
+        if !bool::from(key_id.ct_eq(&expected_hash.0[..KEY_ID_LEN])) {
+            return Err(EraError::InvalidKey(
+                "Certificate key_id does not match public key".into(),
+            ));
+        }
+
+        Ok(Self {
             public_key,
             key_id,
-            created_at: Timestamp::from_unix_timestamp(created_at)
-                .unwrap_or_else(|_| Timestamp::now()),
+            created_at: Timestamp::from_unix_timestamp(created_at)?,
             expires_at: OptionalTimestamp(None),
             label: None,
-        }
+        })
     }
 
     /// Create from public key bytes
@@ -449,7 +488,10 @@ impl EraCertificate {
         let proto = self.to_proto();
         let cert_data = era_common::serialize_proto(&proto)?;
 
-        file_data.extend_from_slice(&(cert_data.len() as u32).to_le_bytes());
+        let cert_len = u32::try_from(cert_data.len()).map_err(|_| {
+            EraError::Serialization("Certificate payload exceeds u32 length".into())
+        })?;
+        file_data.extend_from_slice(&cert_len.to_le_bytes());
         file_data.extend_from_slice(&cert_data);
 
         let mut file = fs::File::create(path)?;
@@ -499,6 +541,11 @@ impl EraCertificate {
         if file_data.len() < end {
             return Err(EraError::InvalidFormat("Certificate file truncated".into()));
         }
+        if file_data.len() != end {
+            return Err(EraError::InvalidFormat(
+                "Certificate file contains unexpected trailing bytes".into(),
+            ));
+        }
 
         let proto: era_common::proto::EraCertificate =
             era_common::deserialize_proto(&file_data[9..end])?;
@@ -535,9 +582,7 @@ impl EraCertificate {
             .public_key
             .try_into()
             .map_err(|_| EraError::Deserialization("Invalid public key length".into()))?;
-        if public_key.iter().all(|&b| b == 0) {
-            return Err(EraError::InvalidKey("Public key is all zeros".into()));
-        }
+        validate_x25519_public_key(&public_key)?;
         let key_id: [u8; KEY_ID_LEN] = proto
             .key_id
             .try_into()
@@ -602,6 +647,7 @@ mod tests {
     #[test]
     fn frozen_aad_cert_encaps() {
         assert_eq!(CERT_ENCAPS_AAD, b"ERA_CERT_ENCAPS_v8.1");
+        assert_eq!(CERT_KEY_WRAP_INFO, b"ERA-KEY-WRAP-V1");
     }
 
     #[test]

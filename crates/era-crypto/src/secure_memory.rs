@@ -30,6 +30,8 @@ pub enum SecureMemoryError {
     AllocationFailed,
     /// Failed to lock memory (mlock)
     LockFailed(String),
+    /// Requested configuration is unsupported (e.g., guard pages)
+    UnsupportedConfig(String),
 }
 
 impl fmt::Display for SecureMemoryError {
@@ -37,6 +39,7 @@ impl fmt::Display for SecureMemoryError {
         match self {
             Self::AllocationFailed => write!(f, "Failed to allocate secure memory"),
             Self::LockFailed(msg) => write!(f, "Failed to lock memory: {}", msg),
+            Self::UnsupportedConfig(msg) => write!(f, "Unsupported secure memory config: {}", msg),
         }
     }
 }
@@ -84,6 +87,7 @@ impl Default for SecureMemoryConfig {
 pub struct SecureBuffer<const N: usize> {
     data: Box<[u8; N]>,
     is_locked: bool,
+    config: SecureMemoryConfig,
 }
 
 impl<const N: usize> SecureBuffer<N> {
@@ -94,6 +98,12 @@ impl<const N: usize> SecureBuffer<N> {
 
     /// Create a new secure buffer with custom configuration
     pub fn with_config(config: SecureMemoryConfig) -> Result<Self, SecureMemoryError> {
+        if config.enable_guard_pages {
+            return Err(SecureMemoryError::UnsupportedConfig(
+                "guard pages are not supported by heap-backed SecureBuffer".to_string(),
+            ));
+        }
+
         let data: Box<[u8; N]> = Box::new([0u8; N]);
 
         let is_locked = if N > 0 && config.enable_mlock {
@@ -114,7 +124,11 @@ impl<const N: usize> SecureBuffer<N> {
             false
         };
 
-        Ok(Self { data, is_locked })
+        Ok(Self {
+            data,
+            is_locked,
+            config,
+        })
     }
 
     /// Check if memory is locked (protected from swapping)
@@ -148,9 +162,9 @@ impl<const N: usize> Drop for SecureBuffer<N> {
 }
 
 impl<const N: usize> SecureBuffer<N> {
-    /// Clone the buffer, returning Result since secure memory allocation can fail.
+    /// Clone the buffer preserving configuration, returning Result since allocation/locking can fail.
     pub fn try_clone(&self) -> Result<Self, SecureMemoryError> {
-        let mut new = Self::new()?;
+        let mut new = Self::with_config(self.config)?;
         new.as_mut().copy_from_slice(self.as_ref());
         Ok(new)
     }
@@ -173,6 +187,7 @@ impl<const N: usize> fmt::Debug for SecureBuffer<N> {
 pub struct SecureBytes {
     data: Vec<u8>,
     is_locked: bool,
+    config: SecureMemoryConfig,
 }
 
 impl SecureBytes {
@@ -183,6 +198,11 @@ impl SecureBytes {
 
     /// Create with custom config
     pub fn with_config(size: usize, config: SecureMemoryConfig) -> Result<Self, SecureMemoryError> {
+        if config.enable_guard_pages {
+            return Err(SecureMemoryError::UnsupportedConfig(
+                "guard pages are not supported by Vec-backed SecureBytes".to_string(),
+            ));
+        }
         if size == 0 {
             return Err(SecureMemoryError::AllocationFailed);
         }
@@ -206,7 +226,11 @@ impl SecureBytes {
             false
         };
 
-        Ok(Self { data, is_locked })
+        Ok(Self {
+            data,
+            is_locked,
+            config,
+        })
     }
 
     /// Get a slice reference
@@ -226,9 +250,9 @@ impl SecureBytes {
 }
 
 impl SecureBytes {
-    /// Clone the buffer, returning Result since secure memory allocation can fail.
+    /// Clone the buffer preserving configuration, returning Result since allocation/locking can fail.
     pub fn try_clone(&self) -> Result<Self, SecureMemoryError> {
-        let mut new = Self::new(self.data.len())?;
+        let mut new = Self::with_config(self.data.len(), self.config)?;
         new.as_mut_slice().copy_from_slice(self.as_slice());
         Ok(new)
     }
@@ -297,6 +321,8 @@ fn page_size() -> usize {
 
 #[cfg(unix)]
 fn query_os_page_size() -> usize {
+    // SAFETY: `sysconf(_SC_PAGESIZE)` reads a process-wide read-only kernel constant
+    // with no pointer arguments or aliasing requirements.
     let raw = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
     if raw > 0 {
         let size = raw as usize;
@@ -310,7 +336,9 @@ fn query_os_page_size() -> usize {
 #[cfg(windows)]
 fn query_os_page_size() -> usize {
     use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
+    // SAFETY: `SYSTEM_INFO` is a plain C-repr POD struct where all-zero bits are valid.
     let mut info: SYSTEM_INFO = unsafe { std::mem::zeroed() };
+    // SAFETY: `info` is a properly aligned mutable `SYSTEM_INFO` instance outliving the call.
     unsafe { GetSystemInfo(&mut info) };
     let size = info.dwPageSize as usize;
     if size > 0 && size.is_power_of_two() {
@@ -352,6 +380,23 @@ fn pages_for_range(addr: *const u8, len: usize) -> Result<Vec<usize>, String> {
     Ok(pages)
 }
 
+fn rollback_acquired_pages(
+    table: &mut HashMap<usize, usize>,
+    acquired: Vec<usize>,
+    page_sz: usize,
+) {
+    for rollback_page in acquired.into_iter().rev() {
+        if let Some(count) = table.get_mut(&rollback_page) {
+            if *count > 1 {
+                *count -= 1;
+            } else {
+                table.remove(&rollback_page);
+                let _ = os_munlock(rollback_page as *const u8, page_sz);
+            }
+        }
+    }
+}
+
 fn lock_range(addr: *const u8, len: usize) -> Result<(), String> {
     let pages = pages_for_range(addr, len)?;
     if pages.is_empty() {
@@ -365,23 +410,15 @@ fn lock_range(addr: *const u8, len: usize) -> Result<(), String> {
 
     for page in pages {
         if let Some(count) = table.get_mut(&page) {
-            let next = count
-                .checked_add(1)
-                .ok_or_else(|| "Page lock reference count overflow".to_string())?;
+            let Some(next) = count.checked_add(1) else {
+                rollback_acquired_pages(&mut table, acquired, page_sz);
+                return Err("Page lock reference count overflow".to_string());
+            };
             *count = next;
             acquired.push(page);
         } else {
             if let Err(err) = os_mlock(page as *const u8, page_sz) {
-                for rollback_page in acquired.into_iter().rev() {
-                    if let Some(count) = table.get_mut(&rollback_page) {
-                        if *count > 1 {
-                            *count -= 1;
-                        } else {
-                            table.remove(&rollback_page);
-                            let _ = os_munlock(rollback_page as *const u8, page_sz);
-                        }
-                    }
-                }
+                rollback_acquired_pages(&mut table, acquired, page_sz);
                 return Err(err);
             }
             table.insert(page, 1);
@@ -404,23 +441,22 @@ fn unlock_range(addr: *const u8, len: usize) -> Result<(), String> {
     let mut first_err: Option<String> = None;
 
     for page in pages {
-        let should_unlock = match table.get_mut(&page) {
+        match table.get_mut(&page) {
             Some(count) if *count > 1 => {
                 *count -= 1;
-                false
             }
             Some(_) => {
-                table.remove(&page);
-                true
-            }
-            None => false,
-        };
-        if should_unlock {
-            if let Err(err) = os_munlock(page as *const u8, page_sz) {
-                if first_err.is_none() {
-                    first_err = Some(err);
+                // Only remove from PAGE_LOCKS after os_munlock succeeds so failed
+                // unlocks keep lock accounting synchronized with kernel state.
+                if let Err(err) = os_munlock(page as *const u8, page_sz) {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                } else {
+                    table.remove(&page);
                 }
             }
+            None => {}
         }
     }
 
@@ -443,6 +479,8 @@ fn page_lock_refcount(addr: *const u8) -> usize {
 
 #[cfg(unix)]
 fn os_mlock(addr: *const u8, len: usize) -> Result<(), String> {
+    // SAFETY: Caller passes a page-aligned base pointer covering `[addr, addr + len)`
+    // within a live allocation while holding `PAGE_LOCKS`.
     let result = unsafe { libc::mlock(addr as *const libc::c_void, len) };
     if result == 0 {
         Ok(())
@@ -454,6 +492,8 @@ fn os_mlock(addr: *const u8, len: usize) -> Result<(), String> {
 
 #[cfg(unix)]
 fn os_munlock(addr: *const u8, len: usize) -> Result<(), String> {
+    // SAFETY: Caller passes a previously page-aligned locked address/length under
+    // `PAGE_LOCKS` after the last live owner on this page released its reference.
     let result = unsafe { libc::munlock(addr as *const libc::c_void, len) };
     if result == 0 {
         #[cfg(test)]
@@ -475,6 +515,8 @@ fn os_munlock(addr: *const u8, len: usize) -> Result<(), String> {
 fn os_mlock(addr: *const u8, len: usize) -> Result<(), String> {
     use windows_sys::Win32::System::Memory::VirtualLock;
 
+    // SAFETY: Caller passes a page-aligned base pointer covering `[addr, addr + len)`
+    // within a live allocation while holding `PAGE_LOCKS`.
     let result = unsafe { VirtualLock(addr as *mut _, len) };
     if result != 0 {
         Ok(())
@@ -488,6 +530,8 @@ fn os_mlock(addr: *const u8, len: usize) -> Result<(), String> {
 fn os_munlock(addr: *const u8, len: usize) -> Result<(), String> {
     use windows_sys::Win32::System::Memory::VirtualUnlock;
 
+    // SAFETY: Caller passes a previously page-aligned locked address/length under
+    // `PAGE_LOCKS` after the last live owner on this page released its reference.
     let result = unsafe { VirtualUnlock(addr as *mut _, len) };
     if result != 0 {
         #[cfg(test)]
@@ -526,6 +570,7 @@ pub fn disable_core_dumps() -> Result<(), String> {
             rlim_cur: 0,
             rlim_max: 0,
         };
+        // SAFETY: `rlim` is a valid initialized `libc::rlimit` pointer for the syscall duration.
         let rlimit_res = unsafe { libc::setrlimit(libc::RLIMIT_CORE, &rlim) };
         if rlimit_res != 0 {
             return Err(format!(
@@ -537,6 +582,7 @@ pub fn disable_core_dumps() -> Result<(), String> {
 
     #[cfg(target_os = "linux")]
     {
+        // SAFETY: `prctl(PR_SET_DUMPABLE, 0, ...)` takes scalar arguments with no pointers.
         let result = unsafe {
             libc::prctl(
                 libc::PR_SET_DUMPABLE,
@@ -782,5 +828,87 @@ mod tests {
             "dropping co-located buffers while keep_b stays live must not unlock keep_b's page"
         );
         drop(keep_b);
+    }
+
+    #[test]
+    fn guard_pages_true_is_explicitly_rejected() {
+        let cfg = SecureMemoryConfig {
+            enable_mlock: false,
+            enable_guard_pages: true,
+            strict_mlock: false,
+        };
+        assert!(
+            SecureBuffer::<32>::with_config(cfg).is_err(),
+            "SecureBuffer must reject unsupported enable_guard_pages = true"
+        );
+        assert!(
+            SecureBytes::with_config(32, cfg).is_err(),
+            "SecureBytes must reject unsupported enable_guard_pages = true"
+        );
+    }
+
+    #[test]
+    fn try_clone_preserves_custom_secure_memory_config() {
+        let cfg = SecureMemoryConfig {
+            enable_mlock: false,
+            enable_guard_pages: false,
+            strict_mlock: false,
+        };
+        let buf = SecureBuffer::<32>::with_config(cfg).unwrap();
+        assert!(!buf.is_locked());
+        let cloned = buf.try_clone().unwrap();
+        assert!(
+            !cloned.is_locked(),
+            "SecureBuffer::try_clone must preserve enable_mlock=false"
+        );
+
+        let bytes = SecureBytes::with_config(64, cfg).unwrap();
+        assert!(!bytes.is_locked());
+        let cloned_bytes = bytes.try_clone().unwrap();
+        assert!(
+            !cloned_bytes.is_locked(),
+            "SecureBytes::try_clone must preserve enable_mlock=false"
+        );
+    }
+
+    #[test]
+    fn lock_range_refcount_overflow_rolls_back_prior_pages() {
+        if !check_mlock_available() {
+            return;
+        }
+        let page_sz = page_size();
+        let mask = !(page_sz - 1);
+        let backing = vec![0u8; page_sz * 4];
+        let base = backing.as_ptr() as usize;
+        let page1 = (base + page_sz - 1) & mask;
+        let page2 = page1 + page_sz;
+        assert!(page2 + page_sz <= base + backing.len());
+
+        // Ensure page1 starts unlocked cleanly before injecting overflow on page2.
+        assert_eq!(page_lock_refcount(page1 as *const u8), 0);
+        {
+            let mut table = page_locks_table()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            table.insert(page2, usize::MAX);
+        }
+
+        let err = lock_range(page1 as *const u8, page_sz + 1)
+            .expect_err("refcount overflow on page2 must fail");
+        assert!(err.contains("overflow"), "{err}");
+
+        {
+            let mut table = page_locks_table()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            table.remove(&page2);
+        }
+
+        assert_eq!(
+            page_lock_refcount(page1 as *const u8),
+            0,
+            "page1 refcount must be rolled back when page2 overflows"
+        );
+        drop(backing);
     }
 }

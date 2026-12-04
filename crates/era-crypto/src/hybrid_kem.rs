@@ -57,6 +57,10 @@ pub const MLKEM768_CIPHERTEXT_SIZE: usize = 1088;
 /// Total size of hybrid KEM ciphertext
 pub const HYBRID_CIPHERTEXT_SIZE: usize = X25519_PUBLIC_KEY_SIZE + MLKEM768_CIPHERTEXT_SIZE;
 
+/// FROZEN: HKDF info string for combining X25519 and ML-KEM-768 shared secrets.
+/// Never change; a changed construction gets a new label.
+const HYBRID_KEM_HKDF_INFO: &[u8] = b"ERA-v2.2-Hybrid-KEM";
+
 /// Hybrid public key containing both X25519 and ML-KEM-768 components
 #[derive(Clone, Debug)]
 pub struct HybridPublicKey {
@@ -124,11 +128,7 @@ impl HybridPublicKey {
         let x25519_bytes: [u8; 32] = bytes[..32]
             .try_into()
             .map_err(|_| EraError::Deserialization("Failed to parse X25519 public key".into()))?;
-        if x25519_bytes.iter().all(|&b| b == 0) {
-            return Err(EraError::InvalidKey(
-                "Hybrid X25519 public key is all zeros".into(),
-            ));
-        }
+        crate::certificate::validate_x25519_public_key(&x25519_bytes)?;
         let x25519 = X25519PublicKey::from(x25519_bytes);
 
         let kyber_bytes = &bytes[32..];
@@ -337,7 +337,7 @@ fn combine_shared_secrets(x25519_shared: &[u8], kyber_shared: &[u8]) -> Result<A
     // HKDF-SHA256 derivation
     let hkdf = Hkdf::<Sha256>::new(None, &ikm);
     let mut key_material = zeroize::Zeroizing::new([0u8; 32]);
-    hkdf.expand(b"ERA-v2.2-Hybrid-KEM", &mut *key_material)
+    hkdf.expand(HYBRID_KEM_HKDF_INFO, &mut *key_material)
         .map_err(|e| EraError::KeyDerivation(format!("HKDF failed: {}", e)))?;
 
     // Create AeadKey from derived material
@@ -347,6 +347,12 @@ fn combine_shared_secrets(x25519_shared: &[u8], kyber_shared: &[u8]) -> Result<A
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// FROZEN — changing this value breaks all existing archives.
+    #[test]
+    fn frozen_info_hybrid_kem() {
+        assert_eq!(HYBRID_KEM_HKDF_INFO, b"ERA-v2.2-Hybrid-KEM");
+    }
 
     #[test]
     fn test_keypair_generation() {

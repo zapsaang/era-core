@@ -2207,20 +2207,22 @@ pub async fn keygen(
         let keypair = era_crypto::HybridKeyPair::generate();
         let pub_pem = era_crypto::export_hybrid_public_key_as_pem(&keypair.certificate())?;
         let priv_pem = match &passphrase {
-            Some(p) => {
-                era_crypto::pem_support::export_hybrid_private_key_as_encrypted_pem(&keypair, p)?
-            }
+            Some(p) => Zeroizing::new(
+                era_crypto::pem_support::export_hybrid_private_key_as_encrypted_pem(&keypair, p)?,
+            ),
             None => era_crypto::pem_support::export_hybrid_private_key_as_pem(&keypair)?,
         };
-        (Zeroizing::new(priv_pem), pub_pem)
+        (priv_pem, pub_pem)
     } else {
         let keypair = era_crypto::EraKeyPair::generate()?;
         let pub_pem = era_crypto::export_public_key_as_pem(&keypair.certificate())?;
         let priv_pem = match &passphrase {
-            Some(p) => era_crypto::pem_support::export_private_key_as_encrypted_pem(&keypair, p)?,
+            Some(p) => Zeroizing::new(
+                era_crypto::pem_support::export_private_key_as_encrypted_pem(&keypair, p)?,
+            ),
             None => era_crypto::pem_support::export_private_key_as_pem(&keypair)?,
         };
-        (Zeroizing::new(priv_pem), pub_pem)
+        (priv_pem, pub_pem)
     };
 
     // Write private key atomically with owner-only permissions (0600) and without following symlinks.
@@ -2507,7 +2509,7 @@ mod tests {
             export_public_key_as_pem(&keypair.certificate()).expect("public PEM should export");
         let key_pem = export_private_key_as_pem(&keypair).expect("private PEM should export");
         fs::write(&cert_path, cert_pem).expect("public PEM should be written");
-        fs::write(&key_path, key_pem).expect("private PEM should be written");
+        fs::write(&key_path, key_pem.as_bytes()).expect("private PEM should be written");
 
         let inputs = vec![input.clone()];
         create(CreateArgs {

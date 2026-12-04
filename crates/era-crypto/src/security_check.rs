@@ -15,13 +15,13 @@ pub fn print_security_report() {
     eprintln!("Platform: {}", report.platform);
     eprintln!();
 
-    // Zeroize Allocator
+    // Memory Zeroization
     if report.zeroize_alloc_enabled {
-        eprintln!("✅ Zeroize Allocator: Enabled");
+        eprintln!("✅ Global Secure Allocator: Enabled");
         eprintln!("   Automatic secure memory cleanup on deallocation");
     } else {
-        eprintln!("❌ Zeroize Allocator: Disabled");
-        eprintln!("   ⚠️  WARNING: Memory may not be securely erased");
+        eprintln!("✅ Drop-Time Zeroization: Enabled (ZeroizeOnDrop + Zeroizing)");
+        eprintln!("   Note: No global custom secure allocator is configured");
     }
     eprintln!();
 
@@ -54,15 +54,16 @@ pub fn print_security_report() {
     eprintln!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
 }
 
-/// Check if zeroize allocator is enabled and warn if not
+/// Check if a global zeroize allocator is configured (manual drop-time zeroization
+/// is always enabled via `ZeroizeOnDrop` and `Zeroizing`).
 pub fn verify_security_or_warn() -> bool {
     let report = check_security_features();
 
     if !report.zeroize_alloc_enabled {
-        eprintln!("⚠️  WARNING: Zeroize Allocator NOT enabled!");
-        eprintln!("   Platform: {}", report.platform);
-        eprintln!("   Risk: Memory may not be securely erased after use");
-        eprintln!("   Recommendation: Ensure zeroize-alloc dependency is enabled");
+        eprintln!(
+            "INFO: No global zeroize allocator configured on {}; using explicit drop-time zeroization (ZeroizeOnDrop/Zeroizing).",
+            report.platform
+        );
         return false;
     }
 
@@ -90,14 +91,16 @@ mod tests {
 
     #[test]
     fn test_print_report() {
-        // Should not panic
+        let report = check_security_features();
+        assert_eq!(report.platform, std::env::consts::OS);
+        assert!(!report.zeroize_alloc_enabled);
         print_security_report();
     }
 
     #[test]
     fn test_verify_security() {
-        // Just verify it doesn't panic
-        let _result = verify_security_or_warn();
+        let report = check_security_features();
+        assert_eq!(verify_security_or_warn(), report.zeroize_alloc_enabled);
     }
 
     #[test]

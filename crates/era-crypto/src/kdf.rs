@@ -6,7 +6,8 @@ use subtle::ConstantTimeEq;
 
 use crate::{DerivedKey, Salt};
 
-/// Domain separator for password verification tag
+/// FROZEN: domain separator for password verification tag. Never change;
+/// a changed construction gets a new label.
 const PASSWORD_VERIFY_DOMAIN: &[u8] = b"ERA-PASSWORD-VERIFY";
 
 /// Parameters for key derivation
@@ -170,6 +171,12 @@ mod tests {
             time_cost: 1,
             parallelism: 1,
         }
+    }
+
+    /// FROZEN — changing this value breaks password tag verification on all existing archives.
+    #[test]
+    fn frozen_password_verify_domain() {
+        assert_eq!(PASSWORD_VERIFY_DOMAIN, b"ERA-PASSWORD-VERIFY");
     }
 
     #[test]

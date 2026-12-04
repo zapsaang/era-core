@@ -936,7 +936,7 @@ fn behavioral_shamir_2of3_reconstruction() {
             let subset = vec![shares[i].clone(), shares[j].clone()];
             let reconstructed = reconstruct_master_key(&subset, 2).unwrap();
             assert_eq!(
-                &reconstructed, &mk,
+                &*reconstructed, &mk,
                 "Shamir 2-of-3 failed with shares ({}, {})",
                 i, j
             );
@@ -949,7 +949,7 @@ fn behavioral_shamir_2of3_reconstruction() {
         // Should either fail or produce wrong MK
         if let Ok(wrong_mk) = reconstruct_master_key(&single, 2) {
             assert_ne!(
-                &wrong_mk, &mk,
+                &*wrong_mk, &mk,
                 "Single share reconstructed correct MK — Shamir is broken!"
             );
         }
@@ -1203,18 +1203,18 @@ fn crypto_shamir_edge_cases() {
     let shares_2of2 = split_master_key(&mk, 2, 2).unwrap();
     assert_eq!(shares_2of2.len(), 2);
     let reconstructed = reconstruct_master_key(&shares_2of2, 2).unwrap();
-    assert_eq!(&reconstructed, &mk);
+    assert_eq!(&*reconstructed, &mk);
 
     // T=N (all shares required)
     let shares_5of5 = split_master_key(&mk, 5, 5).unwrap();
     assert_eq!(shares_5of5.len(), 5);
     let reconstructed = reconstruct_master_key(&shares_5of5, 5).unwrap();
-    assert_eq!(&reconstructed, &mk);
+    assert_eq!(&*reconstructed, &mk);
 
     // 4 of 5 should NOT work when T=5
     let subset = shares_5of5[0..4].to_vec();
     if let Ok(wrong) = reconstruct_master_key(&subset, 5) {
-        assert_ne!(&wrong, &mk, "4 shares should not reconstruct 5-of-5 MK");
+        assert_ne!(&*wrong, &mk, "4 shares should not reconstruct 5-of-5 MK");
     }
 }
 
@@ -1550,7 +1550,7 @@ fn boundary_max_threshold() {
         Ok(shares) => {
             assert_eq!(shares.len(), 255);
             let reconstructed = reconstruct_master_key(&shares, 255).unwrap();
-            assert_eq!(&reconstructed, &mk);
+            assert_eq!(&*reconstructed, &mk);
         }
         Err(_) => {
             // Some implementations cap at a lower value — acceptable

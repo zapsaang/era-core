@@ -167,14 +167,8 @@ impl HybridKeyPair {
     /// Decapsulate the master key from a hybrid recipient slot.
     ///
     /// Takes the 1120-byte `params` (hybrid KEM ciphertext) and the
-    /// AEAD-wrapped `encrypted_master_key`.
-    pub fn decapsulate(&self, params: &[u8], encrypted_master_key: &[u8]) -> Result<Vec<u8>> {
-        self.decapsulate_zeroizing(params, encrypted_master_key)
-            .map(|mut z| std::mem::take(&mut *z))
-    }
-
-    /// Decapsulate the master key into a `Zeroizing<Vec<u8>>` buffer.
-    pub fn decapsulate_zeroizing(
+    /// AEAD-wrapped `encrypted_master_key`, returning a `Zeroizing<Vec<u8>>`.
+    pub fn decapsulate(
         &self,
         params: &[u8],
         encrypted_master_key: &[u8],
@@ -222,7 +216,7 @@ mod tests {
         assert!(!encrypted_master_key.is_empty());
 
         let decrypted = keypair.decapsulate(&params, &encrypted_master_key).unwrap();
-        assert_eq!(decrypted, master_key);
+        assert_eq!(decrypted.as_slice(), &master_key);
     }
 
     #[test]
@@ -249,8 +243,8 @@ mod tests {
         let (params, encrypted_master_key) =
             HybridKeyPair::encapsulate_for(&cert1, &master_key).unwrap();
 
-        // Wrong key should produce garbage or fail authentication
+        // Wrong key must fail AEAD authentication after KEM decapsulation.
         let result = keypair2.decapsulate(&params, &encrypted_master_key);
-        assert!(result.is_err() || result.unwrap() != master_key);
+        assert!(result.is_err(), "wrong key must fail decapsulation");
     }
 }

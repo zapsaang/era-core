@@ -30,11 +30,15 @@ pub fn derive_key_hkdf(
         .map_err(|_| era_common::EraError::InvalidKey("HKDF expand failed".into()))
 }
 
-/// Derive a 32-byte key using HKDF-SHA256 (common case)
-pub fn derive_key_hkdf_32(ikm: &[u8], salt: Option<&[u8]>, info: &[u8]) -> Result<[u8; 32]> {
+/// Derive a 32-byte key using HKDF-SHA256 (common case).
+pub fn derive_key_hkdf_32(
+    ikm: &[u8],
+    salt: Option<&[u8]>,
+    info: &[u8],
+) -> Result<zeroize::Zeroizing<[u8; 32]>> {
     let mut key = zeroize::Zeroizing::new([0u8; 32]);
     derive_key_hkdf(ikm, salt, info, &mut *key)?;
-    Ok(*key)
+    Ok(key)
 }
 
 #[cfg(test)]
@@ -68,7 +72,7 @@ mod tests {
 
         // Verify deterministic
         let key2 = derive_key_hkdf_32(ikm, salt, info).unwrap();
-        assert_eq!(key, key2);
+        assert_eq!(*key, *key2);
     }
 
     #[test]
@@ -79,7 +83,7 @@ mod tests {
         let key1 = derive_key_hkdf_32(ikm, salt, b"volume").unwrap();
         let key2 = derive_key_hkdf_32(ikm, salt, b"block").unwrap();
 
-        assert_ne!(key1, key2);
+        assert_ne!(*key1, *key2);
     }
 
     #[test]
@@ -90,6 +94,6 @@ mod tests {
         let key1 = derive_key_hkdf_32(ikm, Some(b"salt1"), info).unwrap();
         let key2 = derive_key_hkdf_32(ikm, Some(b"salt2"), info).unwrap();
 
-        assert_ne!(key1, key2);
+        assert_ne!(*key1, *key2);
     }
 }

@@ -157,7 +157,8 @@ mod tests {
     #[test]
     fn test_timestamp_now() {
         let ts = Timestamp::now();
-        assert!(ts.is_past() || !ts.is_future()); // Should be very recent
+        let delta = (OffsetDateTime::now_utc() - ts.as_datetime()).abs();
+        assert!(delta < time::Duration::seconds(5));
     }
 
     #[test]

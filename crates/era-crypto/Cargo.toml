@@ -16,7 +16,6 @@ sha2 = { workspace = true }
 rand = { workspace = true }
 subtle = { workspace = true }
 bytes = { workspace = true }
-thiserror = { workspace = true }
 time = { workspace = true }
 zeroize = { version = "1.8", features = ["derive"] }
 x25519-dalek = { version = "2.0", features = ["static_secrets"] }
@@ -30,7 +29,6 @@ spki = "0.7"
 pkcs8 = { version = "0.10", features = ["encryption"] }
 pkcs5 = { version = "0.7", features = ["pbes2"] }
 x509-cert = "0.2"
-ssh-key = "0.6"
 
 sharks = { workspace = true }
 

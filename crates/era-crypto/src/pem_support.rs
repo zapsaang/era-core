@@ -1,13 +1,13 @@
 //! # PEM and X.509 Certificate Support
 //!
 //! Provides standard PEM PKCS#8 and X.509 parsing utilities.
-//! Uses industry-standard crates: der, spki, x509-cert, ssh-key.
+//! Uses industry-standard crates: der, spki, x509-cert, pkcs8, pkcs5.
 //!
 //! ## Supported Formats
 //!
 //! ### Private Keys
 //! - PKCS#8 (DER or PEM; plaintext, or RFC 8018 PBES2-encrypted with scrypt + AES-256-CBC)
-//! - OpenSSH (unencrypted only; passphrase-protected keys are not supported)
+//! - OpenSSH ("OPENSSH PRIVATE KEY"): detected only to return an explicit unsupported-algorithm error
 //! - ERA HYBRID PRIVATE KEY / ERA HYBRID PUBLIC KEY pairs (plaintext)
 //! - ERA ENCRYPTED HYBRID PRIVATE KEY / ERA HYBRID PUBLIC KEY pairs (passphrase-protected)
 //!
@@ -28,12 +28,12 @@
 //! let cert = load_public_key_from_pem("my_cert.pem")?;
 //! ```
 
-use crate::certificate::{EraCertificate, EraKeyPair, KEY_LEN};
+use crate::certificate::{validate_x25519_public_key, EraCertificate, EraKeyPair, KEY_LEN};
 use crate::hybrid_certificate::{HybridCertificate, HybridKeyPair};
 use era_common::{EraError, Result};
 use spki::ObjectIdentifier;
-use ssh_key::PrivateKey as SshPrivateKey;
 use std::path::Path;
+use zeroize::Zeroize;
 
 /// X25519 OID: 1.3.101.110
 const X25519_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.101.110");
@@ -107,7 +107,12 @@ fn read_bounded_pem_file<P: AsRef<Path>>(path: P) -> Result<zeroize::Zeroizing<S
     let bytes = std::mem::take(&mut *raw);
     String::from_utf8(bytes)
         .map(zeroize::Zeroizing::new)
-        .map_err(|e| EraError::InvalidFormat(format!("PEM file is not valid UTF-8: {}", e)))
+        .map_err(|e| {
+            let utf8_err = e.utf8_error().to_string();
+            let mut bad_bytes = e.into_bytes();
+            bad_bytes.zeroize();
+            EraError::InvalidFormat(format!("PEM file is not valid UTF-8: {}", utf8_err))
+        })
 }
 
 /// Load a private key from a PEM file
@@ -129,6 +134,13 @@ pub fn load_private_key_from_pem_string(
     load_private_key_from_blocks(&pem_blocks, password)
 }
 
+fn is_hybrid_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "ERA HYBRID PUBLIC KEY" | "ERA HYBRID PRIVATE KEY" | ENCRYPTED_HYBRID_PRIVATE_KEY_LABEL
+    )
+}
+
 fn load_private_key_from_blocks(
     pem_blocks: &[(String, zeroize::Zeroizing<Vec<u8>>)],
     password: Option<&str>,
@@ -137,39 +149,52 @@ fn load_private_key_from_blocks(
         return Err(EraError::InvalidFormat("No PEM blocks found".into()));
     }
 
-    // Try the first supported private-key block
+    if pem_blocks.iter().any(|(tag, _)| is_hybrid_tag(tag)) {
+        return Err(EraError::InvalidFormat(
+            "Mixed hybrid and legacy blocks in PEM file".into(),
+        ));
+    }
+
+    let mut selected: Option<(PemFormat, &[u8])> = None;
     for (tag, contents) in pem_blocks {
-        let format = PemFormat::from_label(tag);
-        match format {
-            Some(PemFormat::Pkcs8PrivateKey) => {
-                return decode_pkcs8_private_key(contents);
-            }
-            Some(PemFormat::EncryptedPkcs8PrivateKey) => {
-                return decode_encrypted_pkcs8_private_key(contents, password);
-            }
-            Some(PemFormat::OpenSshPrivateKey) => {
-                return decode_openssh_private_key(contents, password);
+        match PemFormat::from_label(tag) {
+            Some(
+                fmt @ (PemFormat::Pkcs8PrivateKey
+                | PemFormat::EncryptedPkcs8PrivateKey
+                | PemFormat::OpenSshPrivateKey),
+            ) => {
+                if selected.is_some() {
+                    return Err(EraError::InvalidFormat(
+                        "Duplicate private key blocks in PEM file".into(),
+                    ));
+                }
+                selected = Some((fmt, contents.as_slice()));
             }
             _ => continue,
         }
     }
 
-    Err(EraError::InvalidFormat(
-        "No supported private key format found in PEM file".into(),
-    ))
+    match selected {
+        Some((PemFormat::Pkcs8PrivateKey, contents)) => decode_pkcs8_private_key(contents),
+        Some((PemFormat::EncryptedPkcs8PrivateKey, contents)) => {
+            decode_encrypted_pkcs8_private_key(contents, password)
+        }
+        Some((PemFormat::OpenSshPrivateKey, _)) => decode_openssh_private_key(),
+        _ => Err(EraError::InvalidFormat(
+            "No supported private key format found in PEM file".into(),
+        )),
+    }
 }
 
 /// Export private key as PKCS#8 PEM (unencrypted).
 ///
 /// WARNING: This does not encrypt the private key. Use only for testing or
 /// exporting to a secure location.
-pub fn export_private_key_as_pem(keypair: &EraKeyPair) -> Result<String> {
-    use zeroize::Zeroize;
-
+pub fn export_private_key_as_pem(keypair: &EraKeyPair) -> Result<zeroize::Zeroizing<String>> {
     let der = build_pkcs8_private_key_der(keypair);
 
     let pem_obj = pem::Pem::new("PRIVATE KEY", der.to_vec());
-    let encoded = pem::encode(&pem_obj);
+    let encoded = zeroize::Zeroizing::new(pem::encode(&pem_obj));
 
     pem_obj.into_contents().zeroize();
 
@@ -254,23 +279,35 @@ pub fn load_public_key_from_pem_string(pem_content: &str) -> Result<EraCertifica
         return Err(EraError::InvalidFormat("No PEM blocks found".into()));
     }
 
-    // Try the first supported public-key block
+    if pem_blocks.iter().any(|(tag, _)| is_hybrid_tag(tag)) {
+        return Err(EraError::InvalidFormat(
+            "Mixed hybrid and legacy blocks in public PEM file".into(),
+        ));
+    }
+
+    let mut chosen: Option<EraCertificate> = None;
     for (tag, contents) in pem_blocks {
-        let format = PemFormat::from_label(&tag);
-        match format {
-            Some(PemFormat::SubjectPublicKeyInfo) => {
-                return decode_spki_public_key(&contents);
-            }
-            Some(PemFormat::X509Certificate) => {
-                return decode_x509_certificate(&contents);
-            }
+        let cert = match PemFormat::from_label(&tag) {
+            Some(PemFormat::SubjectPublicKeyInfo) => decode_spki_public_key(&contents)?,
+            Some(PemFormat::X509Certificate) => decode_x509_certificate(&contents)?,
             _ => continue,
+        };
+        if let Some(ref existing) = chosen {
+            if existing.public_key() != cert.public_key()
+                || existing.expires_at_datetime() != cert.expires_at_datetime()
+            {
+                return Err(EraError::InvalidFormat(
+                    "Conflicting duplicate public key blocks in PEM file".into(),
+                ));
+            }
+        } else {
+            chosen = Some(cert);
         }
     }
 
-    Err(EraError::InvalidFormat(
-        "No supported public key format found in PEM file".into(),
-    ))
+    chosen.ok_or_else(|| {
+        EraError::InvalidFormat("No supported public key format found in PEM file".into())
+    })
 }
 
 /// Export public key as SPKI PEM
@@ -285,9 +322,9 @@ pub fn export_hybrid_public_key_as_pem(cert: &HybridCertificate) -> Result<Strin
 }
 
 /// Export hybrid private key as custom PEM (includes public key block for reconstruction).
-pub fn export_hybrid_private_key_as_pem(keypair: &HybridKeyPair) -> Result<String> {
-    use zeroize::Zeroize;
-
+pub fn export_hybrid_private_key_as_pem(
+    keypair: &HybridKeyPair,
+) -> Result<zeroize::Zeroizing<String>> {
     let private_pem = pem::Pem::new(
         "ERA HYBRID PRIVATE KEY",
         keypair.secret_key_bytes().to_vec(),
@@ -299,7 +336,10 @@ pub fn export_hybrid_private_key_as_pem(keypair: &HybridKeyPair) -> Result<Strin
 
     private_pem.into_contents().zeroize();
 
-    Ok(format!("{}\n{}", *private_encoded, public_encoded))
+    Ok(zeroize::Zeroizing::new(format!(
+        "{}\n{}",
+        *private_encoded, public_encoded
+    )))
 }
 
 /// Export hybrid private key as a passphrase-protected custom PEM.
@@ -426,6 +466,10 @@ fn load_hybrid_encrypted_from_blocks(
             payload = Some(contents.as_slice());
         } else if tag == "ERA HYBRID PUBLIC KEY" {
             set_public_block(&mut public_bytes, contents.as_slice().to_vec())?;
+        } else if tag == "ERA HYBRID PRIVATE KEY" || PemFormat::from_label(tag).is_some() {
+            return Err(EraError::InvalidFormat(
+                "Mixed or conflicting key blocks alongside encrypted hybrid private key".into(),
+            ));
         }
     }
     let payload = payload.ok_or_else(|| {
@@ -535,6 +579,11 @@ fn load_hybrid_from_blocks(
             secret_bytes = Some(contents.as_slice());
         } else if tag == "ERA HYBRID PUBLIC KEY" {
             set_public_block(&mut public_bytes, contents.as_slice().to_vec())?;
+        } else if tag == ENCRYPTED_HYBRID_PRIVATE_KEY_LABEL || PemFormat::from_label(tag).is_some()
+        {
+            return Err(EraError::InvalidFormat(
+                "Mixed or conflicting key blocks alongside hybrid private key".into(),
+            ));
         }
     }
     match (secret_bytes, public_bytes) {
@@ -569,10 +618,32 @@ pub fn load_any_private_key_from_pem_string(
 ) -> Result<EitherKeyPair> {
     let pem_blocks = extract_pem_blocks(pem_content)?;
 
-    if pem_blocks
+    let has_enc_hybrid = pem_blocks
         .iter()
-        .any(|(tag, _)| tag == ENCRYPTED_HYBRID_PRIVATE_KEY_LABEL)
+        .any(|(tag, _)| tag == ENCRYPTED_HYBRID_PRIVATE_KEY_LABEL);
+    let has_plain_hybrid = pem_blocks
+        .iter()
+        .any(|(tag, _)| tag == "ERA HYBRID PRIVATE KEY");
+    let has_legacy_priv = pem_blocks.iter().any(|(tag, _)| {
+        matches!(
+            PemFormat::from_label(tag),
+            Some(
+                PemFormat::Pkcs8PrivateKey
+                    | PemFormat::EncryptedPkcs8PrivateKey
+                    | PemFormat::OpenSshPrivateKey
+            )
+        )
+    });
+
+    if (has_enc_hybrid && (has_plain_hybrid || has_legacy_priv))
+        || (has_plain_hybrid && has_legacy_priv)
     {
+        return Err(EraError::InvalidFormat(
+            "Mixed private key block formats in PEM file".into(),
+        ));
+    }
+
+    if has_enc_hybrid {
         let password = password.ok_or_else(|| {
             EraError::PassphraseRequired(
                 "passphrase required for encrypted hybrid private key".into(),
@@ -582,10 +653,7 @@ pub fn load_any_private_key_from_pem_string(
         return Ok(EitherKeyPair::Hybrid(Box::new(keypair)));
     }
 
-    if pem_blocks
-        .iter()
-        .any(|(tag, _)| tag == "ERA HYBRID PRIVATE KEY")
-    {
+    if has_plain_hybrid {
         let hybrid = load_hybrid_from_blocks(&pem_blocks)?;
         return Ok(EitherKeyPair::Hybrid(Box::new(hybrid)));
     }
@@ -658,12 +726,13 @@ fn validate_pbes2_kdf_params(scheme: &pkcs5::EncryptionScheme<'_>) -> Result<()>
                     "PKCS#8 scrypt KDF parameters exceed safety bounds".into(),
                 ));
             }
-            let mem = 128u128
+            let total_work = 128u128
                 .saturating_mul(u128::from(scrypt.block_size))
-                .saturating_mul(u128::from(scrypt.cost_parameter));
-            if mem > MAX_SCRYPT_MEM_BYTES {
+                .saturating_mul(u128::from(scrypt.cost_parameter))
+                .saturating_mul(u128::from(scrypt.parallelization));
+            if total_work > MAX_SCRYPT_MEM_BYTES {
                 return Err(EraError::InvalidFormat(
-                    "PKCS#8 scrypt memory cost exceeds 1 GiB bound".into(),
+                    "PKCS#8 scrypt total work cost (128 * r * N * p) exceeds 1 GiB bound".into(),
                 ));
             }
         }
@@ -713,26 +782,31 @@ fn decode_encrypted_pkcs8_private_key(
     extract_private_key_from_pkcs8(decrypted_doc.as_bytes())
 }
 
-/// Decode OpenSSH private key (ssh-key crate)
-fn decode_openssh_private_key(data: &[u8], _password: Option<&str>) -> Result<EraKeyPair> {
-    // Parse OpenSSH format using ssh-key
-    let ssh_key = SshPrivateKey::from_bytes(data)
-        .map_err(|e| EraError::InvalidFormat(format!("Failed to parse OpenSSH key: {}", e)))?;
-
-    match ssh_key.algorithm() {
-        ssh_key::Algorithm::Ed25519 => Err(EraError::InvalidKey(
-            "Unsupported OpenSSH key algorithm: Ed25519 is not X25519".into(),
-        )),
-        _ => Err(EraError::InvalidKey(
-            "Unsupported OpenSSH key algorithm: only X25519 is supported".into(),
-        )),
-    }
+/// Reject OpenSSH private key blocks without pulling in external SSH parsers.
+fn decode_openssh_private_key() -> Result<EraKeyPair> {
+    Err(EraError::InvalidKey(
+        "Unsupported OpenSSH key algorithm: OpenSSH private keys are not supported (only X25519 PKCS#8 or ERA PEM is supported)"
+            .into(),
+    ))
 }
 
 /// Decode SPKI public key
 fn decode_spki_public_key(der_bytes: &[u8]) -> Result<EraCertificate> {
     // SPKI structure: SEQUENCE { AlgorithmIdentifier, BIT STRING (public key) }
     extract_public_key_from_spki(der_bytes)
+}
+
+fn x509_time_to_unix_secs(time: x509_cert::time::Time) -> Result<u64> {
+    let dt = match time {
+        x509_cert::time::Time::UtcTime(u) => u.to_date_time(),
+        x509_cert::time::Time::GeneralTime(g) => g.to_date_time(),
+    };
+    if dt.year() < 1970 {
+        return Err(EraError::InvalidFormat(
+            "X.509 certificate timestamp predates Unix epoch".into(),
+        ));
+    }
+    Ok(dt.unix_duration().as_secs())
 }
 
 /// Decode X.509 certificate (x509-cert crate)
@@ -745,19 +819,43 @@ fn decode_x509_certificate(der_bytes: &[u8]) -> Result<EraCertificate> {
         EraError::InvalidFormat(format!("Failed to parse X.509 certificate: {}", e))
     })?;
 
+    // Validate validity period and preserve notAfter expiry.
+    let not_before_secs = x509_time_to_unix_secs(cert.tbs_certificate.validity.not_before)?;
+    let not_after_secs = x509_time_to_unix_secs(cert.tbs_certificate.validity.not_after)?;
+    if not_before_secs > not_after_secs {
+        return Err(EraError::InvalidFormat(
+            "X.509 certificate has notBefore after notAfter".into(),
+        ));
+    }
+    let now_secs = u64::try_from(time::OffsetDateTime::now_utc().unix_timestamp()).unwrap_or(0);
+    if not_before_secs > now_secs {
+        return Err(EraError::InvalidKey(
+            "X.509 certificate is not yet valid (notBefore in the future)".into(),
+        ));
+    }
+
     // Extract SubjectPublicKeyInfo
     let spki = &cert.tbs_certificate.subject_public_key_info;
 
-    // Validate algorithm is X25519
+    // Validate algorithm is X25519 with absent parameters (RFC 8410)
     if spki.algorithm.oid != X25519_OID {
         return Err(EraError::InvalidKey(format!(
             "Unsupported certificate algorithm OID: expected X25519 ({}), got {}",
             X25519_OID, spki.algorithm.oid
         )));
     }
+    if spki.algorithm.parameters.is_some() {
+        return Err(EraError::InvalidKey(
+            "X25519 SubjectPublicKeyInfo must have absent algorithm parameters per RFC 8410".into(),
+        ));
+    }
 
-    // Extract public key data
-    let public_key_bytes = spki.subject_public_key.raw_bytes();
+    // Reject BIT STRINGs with non-zero unused bits instead of silently ignoring them.
+    let public_key_bytes = spki.subject_public_key.as_bytes().ok_or_else(|| {
+        EraError::InvalidKey(
+            "X.509 certificate public key BitString has non-zero unused bits".into(),
+        )
+    })?;
 
     if public_key_bytes.len() != KEY_LEN {
         return Err(EraError::InvalidKey(format!(
@@ -770,12 +868,9 @@ fn decode_x509_certificate(der_bytes: &[u8]) -> Result<EraCertificate> {
     let mut public_key = [0u8; KEY_LEN];
     public_key.copy_from_slice(public_key_bytes);
 
-    // Validate this is not all zeros (invalid key)
-    if public_key.iter().all(|&b| b == 0) {
-        return Err(EraError::InvalidKey("Public key is all zeros".into()));
-    }
+    validate_x25519_public_key(&public_key)?;
 
-    Ok(EraCertificate::from_public_key(&public_key))
+    Ok(EraCertificate::from_public_key(&public_key).with_expiry(not_after_secs))
 }
 
 /// Encode public key as SPKI (spki crate)
@@ -818,6 +913,12 @@ fn extract_private_key_from_pkcs8(der_bytes: &[u8]) -> Result<EraKeyPair> {
             "Unsupported private key algorithm OID: expected X25519 ({}), got {}",
             X25519_OID, private_key_info.algorithm.oid
         )));
+    }
+    if private_key_info.algorithm.parameters.is_some() {
+        return Err(EraError::InvalidKey(
+            "X25519 PKCS#8 PrivateKeyInfo must have absent algorithm parameters per RFC 8410"
+                .into(),
+        ));
     }
 
     // Extract private key data (OCTET STRING payload)
@@ -865,16 +966,23 @@ fn extract_public_key_from_spki(der_bytes: &[u8]) -> Result<EraCertificate> {
     let spki = SubjectPublicKeyInfoRef::try_from(der_bytes)
         .map_err(|e| EraError::InvalidFormat(format!("Failed to parse SPKI: {}", e)))?;
 
-    // Validate algorithm is X25519
+    // Validate algorithm is X25519 with absent parameters (RFC 8410)
     if spki.algorithm.oid != X25519_OID {
         return Err(EraError::InvalidKey(format!(
             "Unsupported public key algorithm OID: expected X25519 ({}), got {}",
             X25519_OID, spki.algorithm.oid
         )));
     }
+    if spki.algorithm.parameters.is_some() {
+        return Err(EraError::InvalidKey(
+            "X25519 SubjectPublicKeyInfo must have absent algorithm parameters per RFC 8410".into(),
+        ));
+    }
 
-    // Extract public key bytes (BIT STRING payload)
-    let public_key_bytes = spki.subject_public_key.raw_bytes();
+    // Extract public key bytes, rejecting non-zero unused bits in BIT STRING
+    let public_key_bytes = spki.subject_public_key.as_bytes().ok_or_else(|| {
+        EraError::InvalidKey("SPKI SubjectPublicKey BitString has non-zero unused bits".into())
+    })?;
 
     if public_key_bytes.len() != KEY_LEN {
         return Err(EraError::InvalidKey(format!(
@@ -887,10 +995,7 @@ fn extract_public_key_from_spki(der_bytes: &[u8]) -> Result<EraCertificate> {
     let mut public_key = [0u8; KEY_LEN];
     public_key.copy_from_slice(public_key_bytes);
 
-    // Validate not all zeros (invalid key)
-    if public_key.iter().all(|&b| b == 0) {
-        return Err(EraError::InvalidKey("Public key is all zeros".into()));
-    }
+    validate_x25519_public_key(&public_key)?;
 
     Ok(EraCertificate::from_public_key(&public_key))
 }
@@ -943,66 +1048,46 @@ mod tests {
 
     #[test]
     fn test_load_private_key_rejects_ed25519_pkcs8() {
-        use std::process::Command;
-        let temp =
-            std::env::temp_dir().join(format!("era_ed25519_pkcs8_{}.pem", std::process::id()));
-        let output = Command::new("openssl")
-            .args([
-                "genpkey",
-                "-algorithm",
-                "ed25519",
-                "-out",
-                temp.to_str().unwrap(),
-            ])
-            .output()
-            .expect("openssl should be available");
-        assert!(output.status.success(), "openssl genpkey ed25519 failed");
+        use der::Encode;
+        use pkcs8::PrivateKeyInfo;
+        use spki::AlgorithmIdentifierRef;
 
-        let err = load_private_key_from_pem(&temp, None).unwrap_err();
+        // Static deterministic RFC 8410 Ed25519 PKCS#8 DER fixture (OID 1.3.101.112)
+        const ED25519_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.101.112");
+        let wrapped_secret = [[0x04u8, 0x20].as_slice(), &[0x11u8; 32]].concat();
+        let pki = PrivateKeyInfo {
+            algorithm: AlgorithmIdentifierRef {
+                oid: ED25519_OID,
+                parameters: None,
+            },
+            private_key: &wrapped_secret,
+            public_key: None,
+        };
+        let ed_pem = pem::encode(&pem::Pem::new("PRIVATE KEY", pki.to_der().unwrap()));
+
+        let err = load_private_key_from_pem_string(&ed_pem, None).unwrap_err();
         let msg = format!("{}", err);
         assert!(
             msg.contains("Unsupported private key algorithm"),
             "Expected unsupported algorithm error, got: {}",
             msg
         );
-
-        let _ = std::fs::remove_file(&temp);
     }
 
     #[test]
     fn test_load_private_key_rejects_ed25519_openssh() {
-        use std::process::Command;
-        let temp_dir =
-            std::env::temp_dir().join(format!("era_ed25519_openssh_{}", std::process::id()));
-        std::fs::create_dir_all(&temp_dir).unwrap();
-        let openssh_key = temp_dir.join("key");
+        let openssh_pem = pem::encode(&pem::Pem::new(
+            "OPENSSH PRIVATE KEY",
+            b"openssh-key-v1\0static-fixture".to_vec(),
+        ));
 
-        let output = Command::new("ssh-keygen")
-            .args([
-                "-t",
-                "ed25519",
-                "-f",
-                openssh_key.to_str().unwrap(),
-                "-N",
-                "",
-                "-C",
-                "test",
-            ])
-            .output()
-            .expect("ssh-keygen should be available");
-        assert!(output.status.success(), "ssh-keygen ed25519 failed");
-
-        let err = load_private_key_from_pem(&openssh_key, None).unwrap_err();
+        let err = load_private_key_from_pem_string(&openssh_pem, None).unwrap_err();
         let msg = format!("{}", err);
         assert!(
             msg.contains("Unsupported OpenSSH key algorithm"),
             "Expected unsupported algorithm error, got: {}",
             msg
         );
-
-        let _ = std::fs::remove_file(&openssh_key);
-        let _ = std::fs::remove_file(openssh_key.with_extension("pub"));
-        let _ = std::fs::remove_dir(&temp_dir);
     }
 
     #[test]

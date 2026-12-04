@@ -8,12 +8,13 @@ use era_crypto::hybrid_kem::{
 };
 use era_crypto::pem_support::{
     export_hybrid_private_key_as_encrypted_pem, export_hybrid_private_key_as_pem,
+    export_public_key_as_pem, load_any_private_key_from_pem_string,
     load_hybrid_private_key_from_pem_string, load_hybrid_private_key_from_pem_string_encrypted,
-    load_private_key_from_pem, load_private_key_from_pem_string,
+    load_private_key_from_pem, load_private_key_from_pem_string, load_public_key_from_pem_string,
 };
 use pkcs5::pbes2::{EncryptionScheme, Kdf, Parameters as Pbes2Params, Pbkdf2Params, ScryptParams};
 use pkcs8::{EncryptedPrivateKeyInfo, PrivateKeyInfo};
-use spki::AlgorithmIdentifierRef;
+use spki::{AlgorithmIdentifierOwned, AlgorithmIdentifierRef, SubjectPublicKeyInfoOwned};
 use tempfile::TempDir;
 use x25519_dalek::PublicKey as X25519PublicKey;
 
@@ -245,7 +246,7 @@ fn hybrid_pem_rejects_duplicate_blocks_and_noncanonical_mlkem_coefficients() {
     let kp2 = HybridKeyPair::generate();
     let dup_pem = format!(
         "{}\n{}",
-        export_hybrid_private_key_as_pem(&kp1).unwrap(),
+        export_hybrid_private_key_as_pem(&kp1).unwrap().as_str(),
         era_crypto::pem_support::export_hybrid_public_key_as_pem(&kp2.certificate()).unwrap()
     );
     assert!(
@@ -271,7 +272,7 @@ fn pem_and_cert_file_loaders_reject_oversized_files() {
     let mut big_pem_content = "# ".to_string();
     big_pem_content.push_str(&"A".repeat(1_500_000));
     big_pem_content.push('\n');
-    big_pem_content.push_str(&valid_pem);
+    big_pem_content.push_str(valid_pem.as_str());
 
     let big_pem = dir.path().join("huge.pem");
     std::fs::write(&big_pem, big_pem_content.as_bytes()).unwrap();
@@ -352,4 +353,287 @@ fn timestamp_rejects_overflow_and_negative_proto_and_optional_is_valid_works() {
 fn secure_buffer_zero_length_is_safe_without_locking_dangling_pointer() {
     let buf = era_crypto::SecureBuffer::<0>::new().unwrap();
     assert!(!buf.is_locked());
+}
+
+fn der_tlv(tag: u8, value: &[u8]) -> Vec<u8> {
+    let mut out = vec![tag];
+    if value.len() < 128 {
+        out.push(value.len() as u8);
+    } else if value.len() <= 0xFF {
+        out.push(0x81);
+        out.push(value.len() as u8);
+    } else {
+        out.push(0x82);
+        out.extend_from_slice(&(value.len() as u16).to_be_bytes());
+    }
+    out.extend_from_slice(value);
+    out
+}
+
+fn encode_test_x509_pem(
+    public_key: &[u8; 32],
+    not_before_utctime: &[u8],
+    not_after_utctime: &[u8],
+    include_null_param: bool,
+    unused_bits: u8,
+) -> String {
+    let serial = der_tlv(0x02, &[0x01]);
+    // Dummy signature algorithm OID (Ed25519 1.3.101.112)
+    let ed_oid = der_tlv(0x06, &[0x2B, 0x65, 0x70]);
+    let sig_alg = der_tlv(0x30, &ed_oid);
+    // RDN with CN="test" (2.5.4.3 = 55 04 03)
+    let cn_atv = der_tlv(
+        0x30,
+        &[der_tlv(0x06, &[0x55, 0x04, 0x03]), der_tlv(0x13, b"test")].concat(),
+    );
+    let name = der_tlv(0x30, &der_tlv(0x31, &cn_atv));
+    let validity = der_tlv(
+        0x30,
+        &[
+            der_tlv(0x17, not_before_utctime),
+            der_tlv(0x17, not_after_utctime),
+        ]
+        .concat(),
+    );
+
+    let x25519_oid = der_tlv(0x06, &[0x2B, 0x65, 0x6E]);
+    let alg_inner = if include_null_param {
+        [x25519_oid, vec![0x05, 0x00]].concat()
+    } else {
+        x25519_oid
+    };
+    let alg_id = der_tlv(0x30, &alg_inner);
+    let mut bit_string_val = Vec::with_capacity(33);
+    bit_string_val.push(unused_bits);
+    bit_string_val.extend_from_slice(public_key);
+    let spki = der_tlv(0x30, &[alg_id, der_tlv(0x03, &bit_string_val)].concat());
+
+    let tbs_inner = [serial, sig_alg.clone(), name.clone(), validity, name, spki].concat();
+    let tbs = der_tlv(0x30, &tbs_inner);
+    let dummy_sig = der_tlv(0x03, &[0x00; 65]);
+    let cert_der = der_tlv(0x30, &[tbs, sig_alg, dummy_sig].concat());
+    pem::encode(&pem::Pem::new("CERTIFICATE", cert_der))
+}
+
+#[test]
+fn pkcs8_pbes2_scrypt_total_work_bounds_parallelism_factor() {
+    // 128 * 8 * (1 << 20) * 16 = 16 GiB total sequential scrypt work -> must fail pre-KDF
+    let excessive_p_pem = encode_crafted_pbes2_pem(Kdf::Scrypt(ScryptParams {
+        salt: b"saltsalt",
+        cost_parameter: 1 << 20,
+        block_size: 8,
+        parallelization: 16,
+        key_length: None,
+    }));
+    let err = load_private_key_from_pem_string(&excessive_p_pem, Some("pass"))
+        .expect_err("scrypt with 128*r*N*p > 1 GiB must be rejected before derivation");
+    assert!(matches!(err, EraError::InvalidFormat(_)), "{err:?}");
+}
+
+#[test]
+fn encapsulate_for_rejects_expired_era_certificate() {
+    let kp = EraKeyPair::generate().unwrap();
+    let expired_cert = kp.certificate().with_expiry(1_000_000_000);
+    assert!(expired_cert.is_expired());
+    let err = EraKeyPair::encapsulate_for(&expired_cert, &[0x55; 32])
+        .expect_err("expired EraCertificate must be rejected by encapsulate_for");
+    assert!(matches!(err, EraError::InvalidKey(_)), "{err:?}");
+}
+
+#[test]
+fn low_order_x25519_points_rejected_at_parse_and_load_time() {
+    let mut low_order_pk = [0u8; 32];
+    low_order_pk[0] = 1;
+
+    // 1. EraCertificate::from_proto
+    let hash = era_crypto::hash(&low_order_pk);
+    let mut proto = era_crypto::EraKeyPair::generate()
+        .unwrap()
+        .certificate()
+        .to_proto();
+    proto.public_key = low_order_pk.to_vec();
+    proto.key_id = hash.as_bytes()[..16].to_vec();
+    let err = EraCertificate::from_proto(proto)
+        .expect_err("EraCertificate::from_proto must reject low-order X25519 key");
+    assert!(matches!(err, EraError::InvalidKey(_)), "{err:?}");
+
+    // 2. HybridPublicKey::from_bytes
+    let (valid_hybrid_pk, _) = era_crypto::hybrid_kem::generate_keypair();
+    let mut low_order_hybrid = valid_hybrid_pk.to_bytes();
+    low_order_hybrid[..32].copy_from_slice(&low_order_pk);
+    let err = HybridPublicKey::from_bytes(&low_order_hybrid)
+        .expect_err("HybridPublicKey::from_bytes must reject low-order X25519 component");
+    assert!(matches!(err, EraError::InvalidKey(_)), "{err:?}");
+
+    // 3. SPKI PEM
+    let spki = SubjectPublicKeyInfoOwned {
+        algorithm: AlgorithmIdentifierOwned {
+            oid: X25519_OID,
+            parameters: None,
+        },
+        subject_public_key: der::asn1::BitString::new(0, low_order_pk.to_vec()).unwrap(),
+    };
+    let spki_pem = pem::encode(&pem::Pem::new("PUBLIC KEY", spki.to_der().unwrap()));
+    let err = load_public_key_from_pem_string(&spki_pem)
+        .expect_err("SPKI loader must reject low-order X25519 public key");
+    assert!(matches!(err, EraError::InvalidKey(_)), "{err:?}");
+}
+
+#[test]
+fn certificate_load_rejects_trailing_bytes() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("trailing.era-cert");
+    let kp = EraKeyPair::generate().unwrap();
+    kp.certificate().save(&path).unwrap();
+
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes.extend_from_slice(b"TRAILING_GARBAGE");
+    std::fs::write(&path, bytes).unwrap();
+
+    let err = EraCertificate::load(&path)
+        .expect_err("EraCertificate::load must reject trailing unparsed bytes");
+    assert!(matches!(err, EraError::InvalidFormat(_)), "{err:?}");
+}
+
+#[test]
+fn spki_and_x509_reject_nonzero_unused_bits_and_rfc8410_parameters() {
+    let kp = EraKeyPair::generate().unwrap();
+    let pk = kp.public_key_bytes();
+
+    // SPKI with non-zero unused_bits
+    let der_unused = {
+        let alg = der_tlv(0x30, &der_tlv(0x06, &[0x2B, 0x65, 0x6E]));
+        let mut bs = vec![3u8]; // unused_bits = 3!
+        bs.extend_from_slice(&pk);
+        der_tlv(0x30, &[alg, der_tlv(0x03, &bs)].concat())
+    };
+    let pem_unused = pem::encode(&pem::Pem::new("PUBLIC KEY", der_unused));
+    assert!(
+        load_public_key_from_pem_string(&pem_unused).is_err(),
+        "SPKI with unused_bits != 0 must be rejected"
+    );
+
+    // SPKI with non-absent NULL parameter (violates RFC 8410)
+    let der_null_param = {
+        let oid = der_tlv(0x06, &[0x2B, 0x65, 0x6E]);
+        let alg = der_tlv(0x30, &[oid, vec![0x05, 0x00]].concat());
+        let mut bs = vec![0u8];
+        bs.extend_from_slice(&pk);
+        der_tlv(0x30, &[alg, der_tlv(0x03, &bs)].concat())
+    };
+    let pem_null = pem::encode(&pem::Pem::new("PUBLIC KEY", der_null_param));
+    assert!(
+        load_public_key_from_pem_string(&pem_null).is_err(),
+        "SPKI with RFC 8410 prohibited NULL parameter must be rejected"
+    );
+
+    // X.509 with NULL param and non-zero unused bits
+    let x509_null = encode_test_x509_pem(&pk, b"200101000000Z", b"490101000000Z", true, 0);
+    assert!(
+        load_public_key_from_pem_string(&x509_null).is_err(),
+        "X.509 X25519 with NULL param must be rejected"
+    );
+    let x509_unused = encode_test_x509_pem(&pk, b"200101000000Z", b"490101000000Z", false, 1);
+    assert!(
+        load_public_key_from_pem_string(&x509_unused).is_err(),
+        "X.509 X25519 with unused_bits != 0 must be rejected"
+    );
+}
+
+#[test]
+fn x509_certificate_propagates_not_after_and_rejects_future_not_before() {
+    let kp = EraKeyPair::generate().unwrap();
+    let pk = kp.public_key_bytes();
+
+    // Valid window: 2020-01-01 to 2040-01-01
+    let valid_x509 = encode_test_x509_pem(&pk, b"200101000000Z", b"400101000000Z", false, 0);
+    let cert = load_public_key_from_pem_string(&valid_x509).expect("valid X.509 must load");
+    assert!(
+        cert.expires_at_datetime().is_some(),
+        "X.509 not_after must be propagated into EraCertificate.expires_at"
+    );
+
+    // Expired window: 2010-01-01 to 2015-01-01
+    let expired_x509 = encode_test_x509_pem(&pk, b"100101000000Z", b"150101000000Z", false, 0);
+    let exp_cert = load_public_key_from_pem_string(&expired_x509).unwrap();
+    assert!(
+        exp_cert.is_expired(),
+        "expired X.509 cert must preserve expired not_after"
+    );
+
+    // Future not_before: 2045-01-01 to 2048-01-01
+    let future_x509 = encode_test_x509_pem(&pk, b"450101000000Z", b"480101000000Z", false, 0);
+    assert!(
+        load_public_key_from_pem_string(&future_x509).is_err(),
+        "X.509 with not_before in the future must be rejected"
+    );
+}
+
+#[test]
+fn pem_loaders_reject_conflicting_duplicate_and_mixed_private_blocks() {
+    let kp1 = EraKeyPair::generate().unwrap();
+    let kp2 = EraKeyPair::generate().unwrap();
+
+    // Duplicate PRIVATE KEY blocks
+    let dup_priv = format!(
+        "{}\n{}",
+        era_crypto::pem_support::export_private_key_as_pem(&kp1)
+            .unwrap()
+            .as_str(),
+        era_crypto::pem_support::export_private_key_as_pem(&kp2)
+            .unwrap()
+            .as_str(),
+    );
+    assert!(
+        load_private_key_from_pem_string(&dup_priv, None).is_err(),
+        "duplicate PRIVATE KEY blocks must be rejected"
+    );
+
+    // Conflicting PUBLIC KEY blocks
+    let conflict_pub = format!(
+        "{}\n{}",
+        export_public_key_as_pem(&kp1.certificate()).unwrap(),
+        export_public_key_as_pem(&kp2.certificate()).unwrap(),
+    );
+    assert!(
+        load_public_key_from_pem_string(&conflict_pub).is_err(),
+        "conflicting PUBLIC KEY blocks must be rejected"
+    );
+
+    // Mixed hybrid + legacy private key blocks
+    let hybrid = HybridKeyPair::generate();
+    let mixed = format!(
+        "{}\n{}",
+        export_hybrid_private_key_as_pem(&hybrid).unwrap().as_str(),
+        era_crypto::pem_support::export_private_key_as_pem(&kp1)
+            .unwrap()
+            .as_str(),
+    );
+    assert!(
+        load_any_private_key_from_pem_string(&mixed, None).is_err(),
+        "mixed hybrid and legacy private key blocks must be rejected"
+    );
+}
+
+#[test]
+fn sensitive_crypto_apis_return_zeroizing_wrappers() {
+    let mk = [0x33u8; 32];
+    let shares: Vec<zeroize::Zeroizing<Vec<u8>>> = era_crypto::split_master_key(&mk, 2, 3).unwrap();
+    let reconstructed: zeroize::Zeroizing<[u8; 32]> =
+        era_crypto::reconstruct_master_key(&shares[..2], 2).unwrap();
+    assert_eq!(*reconstructed, mk);
+
+    let derived: zeroize::Zeroizing<[u8; 32]> =
+        era_crypto::derive_key_hkdf_32(&mk, None, b"zeroize-check").unwrap();
+    assert_ne!(*derived, [0u8; 32]);
+
+    let kp = EraKeyPair::generate().unwrap();
+    let pem_z: zeroize::Zeroizing<String> =
+        era_crypto::pem_support::export_private_key_as_pem(&kp).unwrap();
+    assert!(pem_z.contains("PRIVATE KEY"));
+
+    let hybrid = HybridKeyPair::generate();
+    let hybrid_pem_z: zeroize::Zeroizing<String> =
+        export_hybrid_private_key_as_pem(&hybrid).unwrap();
+    assert!(hybrid_pem_z.contains("ERA HYBRID PRIVATE KEY"));
 }

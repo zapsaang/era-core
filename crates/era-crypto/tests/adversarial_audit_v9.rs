@@ -253,22 +253,19 @@ fn v9_c6b_hybrid_kem_wrong_key_fails() {
 }
 
 // ═══════════════════════════════════════════════════════════════════════
-// V9-C7: derive_checkpoint_key returns raw bytes (no zeroize-on-drop)
+// V9-C7: derive_checkpoint_key returns Zeroizing<[u8; 32]> (zeroized on drop)
 // ═══════════════════════════════════════════════════════════════════════
 
 #[test]
-fn v9_c7a_checkpoint_key_is_raw_bytes() {
+fn v9_c7a_checkpoint_key_is_zeroizing_and_deterministic() {
     let dk = DerivedKey::from_bytes([0x42; 32]).unwrap();
     let session = KeySession::from_derived_key(&dk).unwrap();
 
-    let checkpoint_key = session.derive_checkpoint_key().unwrap();
+    let checkpoint_key: zeroize::Zeroizing<[u8; 32]> = session.derive_checkpoint_key().unwrap();
+    let checkpoint_key_2: zeroize::Zeroizing<[u8; 32]> = session.derive_checkpoint_key().unwrap();
     assert_eq!(checkpoint_key.len(), 32);
-
-    // P2 security concern: raw [u8; 32] with no Zeroize or mlock.
-    println!(
-        "V9-C7a: derive_checkpoint_key returns raw [u8; 32] — \
-         key material is NOT zeroized on drop. P2 security concern."
-    );
+    assert_ne!(&*checkpoint_key, &[0u8; 32]);
+    assert_eq!(&*checkpoint_key, &*checkpoint_key_2);
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -437,14 +434,11 @@ fn v9_c12b_password_verification_roundtrip() {
 }
 
 // ═══════════════════════════════════════════════════════════════════════
-// V9-C13: derive_block_key — stack residue concern documentation
+// V9-C13: derive_block_key wraps intermediate HKDF output in Zeroizing
 // ═══════════════════════════════════════════════════════════════════════
 
 #[test]
-fn v9_c13a_derive_block_key_stack_residue_documented() {
-    // P2 concern: derive_block_key() uses a local [u8; 32] okm buffer that
-    // is NOT zeroized after being copied into BlockKey. Key material remains
-    // on the stack until overwritten by future frames.
+fn v9_c13a_derive_block_key_zeroizes_okm_and_is_nonzero() {
     let dk = DerivedKey::from_bytes([0x42; 32]).unwrap();
     let session = KeySession::from_derived_key(&dk).unwrap();
     let vk = VolumeKey::generate().unwrap();
@@ -477,7 +471,8 @@ fn hybrid_certificate_wraps_and_unwraps_master_key_roundtrip() {
 
     let decrypted = keypair.decapsulate(&params, &encrypted_master_key).unwrap();
     assert_eq!(
-        decrypted, master_key,
+        decrypted.as_slice(),
+        &master_key,
         "Hybrid certificate adapter must preserve master key roundtrip"
     );
 }
@@ -490,14 +485,14 @@ fn hybrid_certificate_pem_roundtrip() {
     let public_pem = era_crypto::pem_support::export_hybrid_public_key_as_pem(&cert).unwrap();
     let private_pem = era_crypto::pem_support::export_hybrid_private_key_as_pem(&keypair).unwrap();
 
-    let combined_pem = format!("{}\n{}", public_pem, private_pem);
+    let combined_pem = format!("{}\n{}", public_pem, *private_pem);
     let loaded =
         era_crypto::pem_support::load_hybrid_private_key_from_pem_string(&combined_pem).unwrap();
 
     let master_key = [0xCDu8; 32];
     let (params, encrypted) = HybridKeyPair::encapsulate_for(&cert, &master_key).unwrap();
     let decrypted = loaded.decapsulate(&params, &encrypted).unwrap();
-    assert_eq!(decrypted, master_key);
+    assert_eq!(decrypted.as_slice(), &master_key);
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -525,7 +520,10 @@ fn encrypted_hybrid_private_key_roundtrip() {
     .unwrap();
     let master_key = [0x77u8; 32];
     let (params, encrypted) = HybridKeyPair::encapsulate_for(&cert, &master_key).unwrap();
-    assert_eq!(loaded.decapsulate(&params, &encrypted).unwrap(), master_key);
+    assert_eq!(
+        loaded.decapsulate(&params, &encrypted).unwrap().as_slice(),
+        &master_key
+    );
 
     // Auto-detect loader (the CLI path)
     let any = era_crypto::pem_support::load_any_private_key_from_pem_string(
@@ -535,7 +533,10 @@ fn encrypted_hybrid_private_key_roundtrip() {
     .unwrap();
     match any {
         EitherKeyPair::Hybrid(loaded) => {
-            assert_eq!(loaded.decapsulate(&params, &encrypted).unwrap(), master_key);
+            assert_eq!(
+                loaded.decapsulate(&params, &encrypted).unwrap().as_slice(),
+                &master_key
+            );
         }
         _ => panic!("encrypted hybrid key must auto-detect as Hybrid"),
     }

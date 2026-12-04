@@ -26,6 +26,10 @@ const BLOCK_KEY_DOMAIN: &[u8] = b"ERA_BLOCK_KEY_v8.1";
 /// Domain separator for password verification tag
 const VERIFICATION_DOMAIN: &[u8] = b"ERA_PASSWORD_VERIFICATION_v8.1";
 
+/// FROZEN: HKDF info string for checkpoint HMAC key derivation.
+/// Never change; a changed construction gets a new label.
+const CHECKPOINT_HMAC_DOMAIN: &[u8] = b"ERA_CHECKPOINT_HMAC_v8.1";
+
 /// The Intermediate Key (Layer 2).
 ///
 /// Derived from MK at runtime only. NEVER stored on disk.
@@ -253,25 +257,13 @@ pub struct KeySession {
     verification_tag: [u8; 16],
 }
 
-/// Builder for customization of KeySession
-pub struct KeySessionBuilder {
-    _max_volumes: usize,
-}
-
-impl Default for KeySessionBuilder {
-    fn default() -> Self {
-        Self { _max_volumes: 1024 }
-    }
-}
+/// Builder for constructing `KeySession`.
+#[derive(Default)]
+pub struct KeySessionBuilder;
 
 impl KeySessionBuilder {
     pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn with_max_volumes(mut self, max: usize) -> Self {
-        self._max_volumes = max;
-        self
+        Self
     }
 
     pub fn build(
@@ -405,13 +397,9 @@ impl KeySession {
     /// to be reproducible from the same MK for integrity verification.
     pub fn derive_checkpoint_key(&self) -> Result<zeroize::Zeroizing<[u8; 32]>> {
         let mut okm = zeroize::Zeroizing::new([0u8; 32]);
-        derive_key_hkdf(
-            self.mk.as_ref(),
-            None,
-            b"ERA_CHECKPOINT_HMAC_v8.1",
-            &mut *okm,
-        )
-        .map_err(|e| era_common::EraError::KeyDerivation(format!("HKDF expand failed: {}", e)))?;
+        derive_key_hkdf(self.mk.as_ref(), None, CHECKPOINT_HMAC_DOMAIN, &mut *okm).map_err(
+            |e| era_common::EraError::KeyDerivation(format!("HKDF expand failed: {}", e)),
+        )?;
         Ok(okm)
     }
 }
@@ -446,7 +434,7 @@ pub fn split_master_key(
     mk: &[u8; 32],
     threshold: u8,
     total_shares: u8,
-) -> era_common::Result<Vec<Vec<u8>>> {
+) -> era_common::Result<Vec<zeroize::Zeroizing<Vec<u8>>>> {
     if threshold < 2 {
         return Err(era_common::EraError::InvalidConfig(
             "Threshold must be >= 2".into(),
@@ -462,12 +450,15 @@ pub fn split_master_key(
     let dealer = sharks.dealer_rng(mk, &mut rng);
     Ok(dealer
         .take(total_shares as usize)
-        .map(|s| Vec::from(&s))
+        .map(|s| zeroize::Zeroizing::new(Vec::from(&s)))
         .collect())
 }
 
 /// Reconstruct a master key from T shares using Shamir's Secret Sharing.
-pub fn reconstruct_master_key(shares: &[Vec<u8>], threshold: u8) -> era_common::Result<[u8; 32]> {
+pub fn reconstruct_master_key<S: AsRef<[u8]>>(
+    shares: &[S],
+    threshold: u8,
+) -> era_common::Result<zeroize::Zeroizing<[u8; 32]>> {
     use std::collections::HashSet;
 
     if threshold < 2 {
@@ -479,6 +470,7 @@ pub fn reconstruct_master_key(shares: &[Vec<u8>], threshold: u8) -> era_common::
     let mut seen_x = HashSet::with_capacity(shares.len());
     let mut shark_shares = Vec::with_capacity(shares.len());
     for raw in shares {
+        let raw = raw.as_ref();
         if raw.len() != 33 {
             return Err(era_common::EraError::Security(
                 "Invalid share format".into(),
@@ -494,7 +486,7 @@ pub fn reconstruct_master_key(shares: &[Vec<u8>], threshold: u8) -> era_common::
                 "Duplicate Shamir share x-coordinate".into(),
             ));
         }
-        let share = sharks::Share::try_from(raw.as_slice())
+        let share = sharks::Share::try_from(raw)
             .map_err(|_| era_common::EraError::Security("Invalid share format".into()))?;
         shark_shares.push(share);
     }
@@ -505,10 +497,13 @@ pub fn reconstruct_master_key(shares: &[Vec<u8>], threshold: u8) -> era_common::
             .recover(&shark_shares)
             .map_err(|_| era_common::EraError::Security("Share reconstruction failed".into()))?,
     );
-    let mk: [u8; 32] = secret
-        .as_slice()
-        .try_into()
-        .map_err(|_| era_common::EraError::Security("Reconstructed key is not 32 bytes".into()))?;
+    if secret.len() != 32 {
+        return Err(era_common::EraError::Security(
+            "Reconstructed key is not 32 bytes".into(),
+        ));
+    }
+    let mut mk = zeroize::Zeroizing::new([0u8; 32]);
+    mk.copy_from_slice(&secret);
     Ok(mk)
 }
 
@@ -539,6 +534,7 @@ mod tests {
         assert_eq!(BLOCK_KEY_DOMAIN, b"ERA_BLOCK_KEY_v8.1");
         assert_eq!(VERIFICATION_DOMAIN, b"ERA_PASSWORD_VERIFICATION_v8.1");
         assert_eq!(VK_WRAP_AAD_DOMAIN, b"ERA_VK_WRAP_v8.1");
+        assert_eq!(CHECKPOINT_HMAC_DOMAIN, b"ERA_CHECKPOINT_HMAC_v8.1");
     }
 
     #[test]

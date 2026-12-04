@@ -102,19 +102,6 @@ pub trait AeadContext {
 
         self.decrypt(&nonce, &aad, ciphertext)
     }
-
-    /// Derive a nonce from context and block ID
-    fn derive_nonce_with_context(context: &[u8; 16], block_id: BlockId) -> [u8; NONCE_SIZE] {
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(b"ERA-NONCE-V2");
-        hasher.update(context);
-        hasher.update(&block_id.sequence().to_le_bytes());
-
-        let hash = hasher.finalize();
-        let mut nonce = [0u8; NONCE_SIZE];
-        nonce.copy_from_slice(&hash.as_bytes()[..NONCE_SIZE]);
-        nonce
-    }
 }
 
 /// Build AEAD AAD: archive_id ‖ epoch_id ‖ type_identifier ‖ volume_index ‖ block_id.

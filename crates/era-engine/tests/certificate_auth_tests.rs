@@ -746,7 +746,7 @@ fn test_legacy_hybrid_archive_without_key_id_still_unlocks() {
         .try_unlock(&slot)
         .expect("decapsulation must succeed");
     assert_eq!(
-        unlocked.as_deref(),
+        unlocked.as_deref().map(|v| v.as_slice()),
         Some(&master_key[..]),
         "key_id=None slot must fall back to full decapsulation"
     );

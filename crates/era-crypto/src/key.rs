@@ -72,9 +72,15 @@ impl DerivedKey {
 }
 
 impl DerivedKey {
-    /// Clone the key, returning Result since secure memory allocation can fail.
+    /// Clone the key, preserving its secure memory config and returning Result if allocation fails.
     pub fn try_clone(&self) -> era_common::Result<Self> {
-        Self::from_slice(self.as_bytes())
+        let buffer = self.buffer.try_clone().map_err(|e| {
+            EraError::Encryption(format!(
+                "Failed to allocate secure memory for DerivedKey clone: {}",
+                e
+            ))
+        })?;
+        Ok(Self { buffer })
     }
 }
 

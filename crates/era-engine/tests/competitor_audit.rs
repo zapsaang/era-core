@@ -333,13 +333,13 @@ fn sss_01_basic_split_reconstruct_roundtrip() {
 
     // Any 2 shares should reconstruct
     let reconstructed = reconstruct_master_key(&shares[0..2], 2).unwrap();
-    assert_eq!(reconstructed, mk, "Reconstruction with shares[0,1] failed");
+    assert_eq!(*reconstructed, mk, "Reconstruction with shares[0,1] failed");
 
     let reconstructed = reconstruct_master_key(&shares[1..3], 2).unwrap();
-    assert_eq!(reconstructed, mk, "Reconstruction with shares[1,2] failed");
+    assert_eq!(*reconstructed, mk, "Reconstruction with shares[1,2] failed");
 
     let reconstructed = reconstruct_master_key(&[shares[0].clone(), shares[2].clone()], 2).unwrap();
-    assert_eq!(reconstructed, mk, "Reconstruction with shares[0,2] failed");
+    assert_eq!(*reconstructed, mk, "Reconstruction with shares[0,2] failed");
 }
 
 /// Adversarial: Verify that T-1 shares MATHEMATICALLY CANNOT reconstruct MK.
@@ -356,7 +356,7 @@ fn sss_02_insufficient_shares_cannot_reconstruct() {
     // but the result MUST NOT match the original MK
     if let Ok(reconstructed) = result {
         assert_ne!(
-            reconstructed, mk,
+            *reconstructed, mk,
             "CRITICAL: 1 share out of 3-threshold reconstructed the correct MK!"
         );
     }
@@ -365,7 +365,7 @@ fn sss_02_insufficient_shares_cannot_reconstruct() {
     let result = reconstruct_master_key(&shares[0..2], 3);
     if let Ok(reconstructed) = result {
         assert_ne!(
-            reconstructed, mk,
+            *reconstructed, mk,
             "CRITICAL: 2 shares out of 3-threshold reconstructed the correct MK!"
         );
     }
@@ -394,10 +394,10 @@ fn sss_03_exact_threshold_works() {
     ];
 
     for combo in combos {
-        let selected: Vec<Vec<u8>> = combo.iter().map(|&i| shares[i].clone()).collect();
+        let selected: Vec<Vec<u8>> = combo.iter().map(|&i| shares[i].to_vec()).collect();
         let reconstructed = reconstruct_master_key(&selected, 3).unwrap();
         assert_eq!(
-            reconstructed, mk,
+            *reconstructed, mk,
             "Reconstruction failed with shares {:?}",
             combo
         );
@@ -462,7 +462,7 @@ fn sss_06_garbage_shares_cannot_reconstruct() {
     let result = reconstruct_master_key(&garbage_shares, 2);
     if let Ok(reconstructed) = result {
         assert_ne!(
-            reconstructed, mk,
+            *reconstructed, mk,
             "CRITICAL: Corrupted share reconstructed the correct MK!"
         );
     }
@@ -478,7 +478,7 @@ fn sss_07_over_threshold_works() {
 
     // Provide all 5 shares with threshold=2
     let reconstructed = reconstruct_master_key(&shares, 2).unwrap();
-    assert_eq!(reconstructed, mk, "Over-threshold reconstruction failed");
+    assert_eq!(*reconstructed, mk, "Over-threshold reconstruction failed");
 }
 
 // ============================================================================

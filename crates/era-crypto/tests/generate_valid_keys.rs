@@ -20,7 +20,7 @@ fn generate_valid_keys() {
     let pub_path = temp_dir.path().join("public_new.pem");
     let priv_path = temp_dir.path().join("private_new.pem");
     fs::write(&pub_path, &public_pem).expect("Write public");
-    fs::write(&priv_path, &private_pem).expect("Write private");
+    fs::write(&priv_path, private_pem.as_bytes()).expect("Write private");
 
     let loaded_cert = load_public_key_from_pem(&pub_path).expect("Reload public PEM");
     let loaded_keypair = load_private_key_from_pem(&priv_path, None).expect("Reload private PEM");
@@ -45,7 +45,7 @@ fn generate_valid_hybrid_keys() {
     let pub_path = temp_dir.path().join("hybrid_public.pem");
     let priv_path = temp_dir.path().join("hybrid_private.pem");
     fs::write(&pub_path, &public_pem).expect("Write hybrid public");
-    fs::write(&priv_path, &private_pem).expect("Write hybrid private");
+    fs::write(&priv_path, private_pem.as_bytes()).expect("Write hybrid private");
 
     let loaded_cert = load_hybrid_public_key_from_pem(&pub_path).expect("Reload hybrid public PEM");
     let loaded_keypair =
