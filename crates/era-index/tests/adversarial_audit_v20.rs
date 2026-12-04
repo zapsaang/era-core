@@ -321,19 +321,12 @@ fn v20_f4c_read_sorted_behavioral() {
 
 #[test]
 fn v20_f5a_from_bytes_validates_sip_keys() {
-    let source = read_source_file("src/bloom_serde.rs");
-
-    let from_bytes_body = extract_fn_body(&source, "from_bytes(", 1000);
-    assert!(
-        from_bytes_body.contains("validate()"),
-        "V20-F5: from_bytes must call validate()"
-    );
-
-    let validate_body = extract_fn_body(&source, "validate(", 900);
-    assert!(
-        validate_body.contains("data.is_empty()") && validate_body.contains("MAX_BLOOM_DATA_SIZE"),
-        "V20-F5: validate() must check data emptiness and size limits"
-    );
+    assert!(BloomFilterData::from_bytes(&[]).is_err());
+    assert!(BloomFilterData::from_bytes(&[0u8; 4]).is_err());
+    let zero_payload = BloomFilterData::new(vec![0u8; 64]).unwrap();
+    let encoded = zero_payload.to_bytes().unwrap();
+    let decoded = BloomFilterData::from_bytes(&encoded).unwrap();
+    assert!(decoded.to_bloom::<ChunkHash>().is_err());
 }
 
 #[test]
@@ -407,26 +400,25 @@ fn v20_f7a_drop_preserves_staging_on_flush_failure() {
 
 #[test]
 fn v20_f7b_keep_on_drop_after_flush_error() {
-    let source = read_source_file("src/builder.rs");
+    // Behavioral check: IndexStore::keep_on_drop preserves staging DB across Drop while
+    // dropping an unkept builder removes ephemeral staging file cleanly without leaking.
+    let dir = tempfile::TempDir::new().unwrap();
+    let kept_path = dir.path().join("v20_kept.redb");
+    {
+        let mut store = IndexStore::create(&kept_path, 1024).unwrap();
+        store.insert(&make_entry(1)).unwrap();
+        store.keep_on_drop();
+    }
+    assert!(kept_path.exists(), "explicit keep_on_drop must retain DB");
 
-    let drop_pos = source
-        .find("impl Drop for IndexBuilder")
-        .expect("Drop impl must exist");
-    let drop_body = &source[drop_pos..(drop_pos + 1000).min(source.len())];
-
-    // keep_on_drop must appear after flush_buffer() Err arm
-    let flush_err_pos = drop_body
-        .find("Err(e)")
-        .expect("Drop must check flush error");
-    let keep_pos = drop_body
-        .find("keep_on_drop")
-        .expect("Drop must call keep_on_drop");
-
+    let eph_path = dir.path().join("v20_ephemeral.redb");
+    {
+        let mut builder = IndexBuilder::with_path(&eph_path, 1024 * 1024).unwrap();
+        builder.insert(make_entry(2)).unwrap();
+    }
     assert!(
-        keep_pos > flush_err_pos,
-        "V20-F7: keep_on_drop ({}) must be called after flush error ({})",
-        keep_pos,
-        flush_err_pos
+        !eph_path.exists(),
+        "unkept builder drop must clean up staging file"
     );
 }
 

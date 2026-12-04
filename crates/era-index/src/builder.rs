@@ -140,22 +140,30 @@ impl IndexBuilder {
         }
         let size = batch_size.max(1);
         self.batch_size = size;
-        self.buffer = Vec::with_capacity(size);
-        self.pending_hashes = HashSet::with_capacity(size);
+        self.buffer.reserve(size.saturating_sub(self.buffer.len()));
+        self.pending_hashes
+            .reserve(size.saturating_sub(self.pending_hashes.len()));
         self
     }
 
     /// Insert an entry into the index.
     ///
     /// Entries are buffered in memory and flushed to the Redb staging database
-    /// in batches of 1000 for optimal write performance.
+    /// in batches of `self.batch_size` for optimal write performance.
     pub fn insert(&mut self, entry: IndexEntry) -> Result<()> {
         self.cached_right_sized_bloom = None;
         let hash = entry.hash;
+        let was_pending = self.pending_hashes.contains(&hash);
         self.buffer.push(entry);
         self.pending_hashes.insert(hash);
         if self.buffer.len() >= self.batch_size {
-            self.flush_buffer()?;
+            if let Err(err) = self.flush_buffer() {
+                self.buffer.pop();
+                if !was_pending {
+                    self.pending_hashes.remove(&hash);
+                }
+                return Err(err);
+            }
         }
         Ok(())
     }
@@ -208,14 +216,18 @@ impl IndexBuilder {
         self.pending_hashes.contains(hash) || self.store.bloom_contains(hash)
     }
 
-    /// Look up an entry by chunk hash across unflushed buffer and committed Redb storage.
+    /// Look up an entry by chunk hash across committed Redb storage and unflushed buffer
+    /// using consistent first-write-wins semantics.
     pub fn get(&self, hash: &ChunkHash) -> Result<Option<IndexEntry>> {
+        if let Some(committed) = self.store.get(hash)? {
+            return Ok(Some(committed));
+        }
         if self.pending_hashes.contains(hash) {
-            if let Some(entry) = self.buffer.iter().rfind(|entry| &entry.hash == hash) {
+            if let Some(entry) = self.buffer.iter().find(|entry| &entry.hash == hash) {
                 return Ok(Some(*entry));
             }
         }
-        self.store.get(hash)
+        Ok(None)
     }
 
     /// Get reference to the bloom filter
@@ -558,12 +570,15 @@ impl Drop for IndexBuilder {
                 self.buffer.len()
             );
         }
-        if let Err(e) = self.flush_buffer() {
-            tracing::error!("Failed to flush buffer in Drop: {}", e);
-            // V20-F7 fix: Preserve staging file for forensic analysis when flush fails.
-            // Without this, Drop would delete the staging file, losing evidence of what
-            // caused the flush failure.
-            self.store.keep_on_drop();
+        if self.store.should_keep_on_drop() {
+            if let Err(e) = self.flush_buffer() {
+                tracing::error!("Failed to flush buffer in Drop: {}", e);
+            }
+        } else {
+            // Ephemeral staging file is deleted immediately on IndexStore::drop; discard
+            // buffered entries cleanly rather than flushing or pinning stale /tmp files.
+            self.buffer.clear();
+            self.pending_hashes.clear();
         }
     }
 }
@@ -676,6 +691,48 @@ mod tests {
         assert!(
             !builder.store().bloom_contains(&test_hash(777)),
             "unflushed buffered hash must not be set in store.bloom before commit"
+        );
+    }
+
+    #[test]
+    fn r4_m21_insert_rolls_back_on_flush_failure_and_dirty_drop_does_not_leak() {
+        let mut builder = IndexBuilder::new_default().unwrap().with_batch_size(2);
+        let e1 = IndexEntry::new(test_hash(1), VolumeId::new(), BlockId::new(0), 0, 512).unwrap();
+        let e2 = IndexEntry::new(test_hash(2), VolumeId::new(), BlockId::new(0), 512, 512).unwrap();
+
+        builder.insert(e1).unwrap();
+        builder.store.set_read_only_for_test();
+
+        let err = builder.insert(e2);
+        assert!(err.is_err(), "flush against read-only store must error");
+        assert!(
+            !builder.bloom_contains(&test_hash(2)),
+            "R4-M21: failed insert must roll back e2 from pending_hashes"
+        );
+        assert_eq!(
+            builder.get(&test_hash(2)).unwrap(),
+            None,
+            "R4-M21: failed insert must roll back e2 from buffer"
+        );
+        assert_eq!(
+            builder.get(&test_hash(1)).unwrap(),
+            Some(e1),
+            "R4-M21: earlier buffered entry e1 must remain intact"
+        );
+
+        // Dropping a dirty builder whose staging file is ephemeral must unlink cleanly without leaking.
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let db_path = temp_dir.path().join("dirty_drop_no_leak.redb");
+        {
+            let mut dirty_builder = IndexBuilder::with_path(&db_path, 1024 * 1024)
+                .unwrap()
+                .with_batch_size(100);
+            dirty_builder.insert(e1).unwrap();
+            dirty_builder.store.set_read_only_for_test();
+        }
+        assert!(
+            !db_path.exists(),
+            "R4-M21: dirty drop on unkept staging DB must never leak temp file even if store cannot flush"
         );
     }
 }

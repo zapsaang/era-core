@@ -218,13 +218,26 @@ fn v23_f3c_to_bloom_delegates_to_validate() {
 
 #[test]
 fn v23_f3d_from_bytes_delegates_to_validate() {
-    let source = read_source_file("src/bloom_serde.rs");
-    let fn_body = extract_fn_body(&source, "pub fn from_bytes", 800);
+    #[derive(rkyv::Archive, rkyv::Serialize)]
+    struct BadVersionBloom {
+        version: u8,
+        data: Vec<u8>,
+    }
 
-    assert!(
-        fn_body.contains("validate()"),
-        "V23-F3: from_bytes() must delegate to validate()"
-    );
+    assert!(BloomFilterData::from_bytes(&[]).is_err());
+    let empty_data = rkyv::to_bytes::<rkyv::rancor::Error>(&BadVersionBloom {
+        version: 2,
+        data: Vec::new(),
+    })
+    .unwrap();
+    assert!(BloomFilterData::from_bytes(&empty_data).is_err());
+
+    let bad_ver = rkyv::to_bytes::<rkyv::rancor::Error>(&BadVersionBloom {
+        version: 99,
+        data: vec![1u8; 32],
+    })
+    .unwrap();
+    assert!(BloomFilterData::from_bytes(&bad_ver).is_err());
 }
 
 #[test]

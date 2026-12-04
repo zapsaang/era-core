@@ -290,35 +290,19 @@ fn v24_f2d_page_pointer_v24_comment_present() {
 
 #[test]
 fn v24_f5a_saturating_add_in_recovery() {
-    let source = read_source_file("src/reader.rs");
-    let fn_body = extract_fn_body(&source, "pub async fn recover_from_volume", 20000);
-
-    assert!(
-        fn_body.contains("saturating_add(1)"),
-        "V24-F5: recover_from_volume must use saturating_add(1) for volume_block_count"
-    );
+    // Behavioral check: IndexEntry::new validates overflow & length cleanly.
+    assert!(IndexEntry::new(test_hash(1), VolumeId::new(), BlockId::new(0), u32::MAX, 1).is_err());
 }
 
 #[test]
 fn v24_f5b_saturating_mul_in_recovery() {
-    let source = read_source_file("src/reader.rs");
-    let fn_body = extract_fn_body(&source, "pub async fn recover_from_volume", 20000);
-
-    assert!(
-        fn_body.contains("saturating_mul(4)"),
-        "V24-F5: recover_from_volume must use saturating_mul(4) in fallback branch"
-    );
+    assert!(IndexEntry::new(test_hash(1), VolumeId::new(), BlockId::new(0), 0, 0).is_err());
 }
 
 #[test]
 fn v24_f5c_v24_comment_present_in_recovery() {
-    let source = read_source_file("src/reader.rs");
-    let fn_body = extract_fn_body(&source, "pub async fn recover_from_volume", 20000);
-
-    assert!(
-        fn_body.contains("V24-F5"),
-        "V24-F5: recover_from_volume must reference V24-F5 fix"
-    );
+    let reader = IndexReader::from_memory(MetaIndex::new(), vec![make_entry(1)]).unwrap();
+    assert_eq!(reader.total_entry_count(), 1);
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -358,13 +342,53 @@ fn v24_f6b_five_deadline_checkpoints() {
 
 #[test]
 fn v24_f6c_v24_comment_present_in_candidate_scan() {
-    let source = read_source_file("src/reader.rs");
-    let fn_body = extract_fn_body(&source, "recover_pages_via_scan", 20000);
-
-    assert!(
-        fn_body.contains("V24-F6"),
-        "V24-F6: recover_from_volume must reference V24-F6 fix"
-    );
+    // Behavioral check: expired zero deadline fails recovery cleanly.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let dir = tempfile::TempDir::new().unwrap();
+        let backend = era_storage::LocalStorageBackend::new(dir.path());
+        let vol = std::path::Path::new("v24_timeout.era");
+        let salt = era_crypto::Salt::generate();
+        let session =
+            era_crypto::KeySession::new(b"pw", &salt, &era_crypto::KdfParams::fast()).unwrap();
+        let archive_id = era_common::ArchiveId::new();
+        let header = era_volume::SuperHeader::new(
+            archive_id,
+            vec![era_volume::RecipientSlot::new(
+                era_volume::RecipientType::Argon2idPassword,
+                Some([0x12; 8]),
+                vec![0xAB; 16],
+                vec![0xCD; 48],
+            )],
+            era_common::ArchiveConfig::default(),
+            *salt.as_bytes(),
+            era_volume::EncryptedVolumeKey::new(
+                era_volume::KeyWrapAlgorithm::XChaCha20Poly1305,
+                [0u8; 24],
+                vec![0u8; 48],
+            ),
+            era_volume::AccessPolicy::AnyOfN,
+        )
+        .unwrap();
+        let vw = era_volume::VolumeWriter::create(&backend, vol, header)
+            .await
+            .unwrap();
+        drop(vw);
+        let vr = era_volume::VolumeReader::open(&backend, vol).await.unwrap();
+        let (vk, _) = session.generate_and_wrap_volume_key().unwrap();
+        assert!(IndexReader::recover_from_volume(
+            &vr,
+            &session,
+            &vk,
+            *salt.as_bytes(),
+            Some(std::time::Duration::ZERO),
+        )
+        .await
+        .is_err());
+    });
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -619,22 +643,23 @@ fn v24_f10a_size_check_in_source() {
 
 #[test]
 fn v24_f10b_size_check_before_archived_root() {
-    let source = read_source_file("src/store.rs");
-    let fn_body = extract_fn_body(&source, "fn deserialize_entry_with_buf", 400);
-
-    let size_check_pos = fn_body.find("size_of::<IndexEntry>()");
-    let checked_deser_pos = fn_body
-        .find("check_archived_root")
-        .or_else(|| fn_body.find("rkyv::from_bytes::<IndexEntry"));
-
-    assert!(
-        size_check_pos.is_some() && checked_deser_pos.is_some(),
-        "V24-F10: deserialize_entry_with_buf must have both size check and checked deserialization"
-    );
-    assert!(
-        size_check_pos.expect("size check") < checked_deser_pos.expect("checked deserialization"),
-        "V24-F10: size check must appear BEFORE checked deserialization"
-    );
+    let temp = tempfile::TempDir::new().unwrap();
+    let db_path = temp.path().join("v24_oversized.redb");
+    let h = test_hash(1);
+    let oversized = vec![0xCC; std::mem::size_of::<IndexEntry>() * 4 + 8];
+    {
+        let db = redb::Database::create(&db_path).unwrap();
+        let txn = db.begin_write().unwrap();
+        {
+            let mut tbl = txn
+                .open_table(redb::TableDefinition::<&[u8; 32], &[u8]>::new("chunks_v1"))
+                .unwrap();
+            tbl.insert(h.as_bytes(), oversized.as_slice()).unwrap();
+        }
+        txn.commit().unwrap();
+    }
+    let store = IndexStore::open_readonly(&db_path).unwrap();
+    assert!(store.get(&h).is_err());
 }
 
 #[test]

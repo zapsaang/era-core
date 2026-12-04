@@ -14,7 +14,7 @@
 use std::path::{Path, PathBuf};
 
 use bloomfilter::Bloom;
-use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata};
+use redb::{Database, ReadOnlyDatabase, ReadableDatabase, ReadableTable, ReadableTableMetadata};
 use rkyv::util::AlignedVec;
 
 use era_common::{ChunkHash, EraError, Result};
@@ -36,33 +36,62 @@ const MAX_READONLY_ENTRIES: usize = 100_000_000;
 ///
 /// Reuses `buf` across calls to avoid per-entry heap allocation in loops.
 /// The buffer is cleared and refilled on each call, so alignment is maintained.
-fn deserialize_entry_with_buf(bytes: &[u8], buf: &mut AlignedVec) -> Result<IndexEntry> {
+fn deserialize_entry_with_buf(
+    expected_key: &[u8; 32],
+    bytes: &[u8],
+    buf: &mut AlignedVec,
+) -> Result<IndexEntry> {
     // V24-F10: size limit (4x ~80B)
     if bytes.len() > std::mem::size_of::<IndexEntry>() * 4 {
         return Err(EraError::Deserialization("oversized".to_string()));
     }
     buf.clear();
     buf.extend_from_slice(bytes);
-    rkyv::from_bytes::<IndexEntry, rkyv::rancor::Error>(buf.as_ref())
-        .map_err(|e| EraError::Deserialization(e.to_string()))
+    let entry = rkyv::from_bytes::<IndexEntry, rkyv::rancor::Error>(buf.as_ref())
+        .map_err(|e| EraError::Deserialization(e.to_string()))?;
+    entry.validate()?;
+    if entry.hash.as_bytes() != expected_key {
+        return Err(EraError::IndexError(
+            "Redb index entry hash does not match table key".into(),
+        ));
+    }
+    Ok(entry)
 }
 
-/// Deserialize an IndexEntry from potentially unaligned bytes.
+/// Deserialize and validate an IndexEntry from potentially unaligned bytes.
 ///
 /// Convenience wrapper over [`deserialize_entry_with_buf`] for single-call
 /// sites (e.g. `get()`). For hot loops, prefer the buffered variant directly.
-fn deserialize_entry_aligned(bytes: &[u8]) -> Result<IndexEntry> {
+fn deserialize_entry_aligned(expected_key: &[u8; 32], bytes: &[u8]) -> Result<IndexEntry> {
     if bytes.len() > std::mem::size_of::<IndexEntry>() * 4 {
         return Err(EraError::Deserialization("oversized".to_string()));
     }
     let mut buf = AlignedVec::with_capacity(bytes.len());
-    deserialize_entry_with_buf(bytes, &mut buf)
+    deserialize_entry_with_buf(expected_key, bytes, &mut buf)
+}
+
+enum StoreDb {
+    ReadWrite(Database),
+    ReadOnly(ReadOnlyDatabase),
+}
+
+impl StoreDb {
+    fn begin_read(&self) -> Result<redb::ReadTransaction> {
+        match self {
+            Self::ReadWrite(db) => db
+                .begin_read()
+                .map_err(|e| EraError::IndexError(e.to_string())),
+            Self::ReadOnly(db) => db
+                .begin_read()
+                .map_err(|e| EraError::IndexError(e.to_string())),
+        }
+    }
 }
 
 /// IndexStore wraps a Redb database for ACID-compliant chunk indexing.
 pub struct IndexStore {
-    /// Redb database handle
-    db: Database,
+    /// Redb database handle (`None` once closed for discard/drop before file unlink).
+    db: Option<StoreDb>,
     /// Path to the Redb file (for cleanup)
     db_path: PathBuf,
     /// In-memory Bloom filter (survives across transactions)
@@ -105,7 +134,7 @@ impl IndexStore {
 
         let items = bloom_capacity.max(1024);
         Ok(Self {
-            db,
+            db: Some(StoreDb::ReadWrite(db)),
             db_path: path.to_path_buf(),
             bloom: Bloom::new_for_fp_rate(items, BLOOM_FP_RATE)
                 .map_err(|e| EraError::IndexError(e.to_string()))?,
@@ -115,9 +144,35 @@ impl IndexStore {
             read_only: false,
         })
     }
-    /// Open an existing Redb file in read-only mode (for crash recovery tests).
+
+    fn begin_read(&self) -> Result<redb::ReadTransaction> {
+        let db = self
+            .db
+            .as_ref()
+            .ok_or_else(|| EraError::IndexError("IndexStore database is closed".into()))?;
+        db.begin_read()
+    }
+
+    fn begin_write(&self) -> Result<redb::WriteTransaction> {
+        if self.read_only {
+            return Err(EraError::IndexError(
+                "Cannot insert into a read-only IndexStore".into(),
+            ));
+        }
+        match self.db.as_ref() {
+            Some(StoreDb::ReadWrite(db)) => db
+                .begin_write()
+                .map_err(|e| EraError::IndexError(e.to_string())),
+            Some(StoreDb::ReadOnly(_)) => Err(EraError::IndexError(
+                "Cannot insert into a read-only IndexStore".into(),
+            )),
+            None => Err(EraError::IndexError("IndexStore database is closed".into())),
+        }
+    }
+
+    /// Open an existing Redb file in read-only mode (no write lock, recovery, or truncation).
     pub fn open_readonly(path: &Path) -> Result<Self> {
-        let db = Database::open(path)
+        let db = ReadOnlyDatabase::open(path)
             .map_err(|e| EraError::IndexError(format!("Redb open failed: {}", e)))?;
 
         // Rebuild bloom and count from existing data
@@ -127,10 +182,12 @@ impl IndexStore {
         let table = read_txn
             .open_table(TABLE_CHUNKS)
             .map_err(|e| EraError::IndexError(e.to_string()))?;
-        let len = table
-            .len()
-            .map_err(|e: redb::StorageError| EraError::IndexError(e.to_string()))?
-            as usize;
+        let len = usize::try_from(
+            table
+                .len()
+                .map_err(|e: redb::StorageError| EraError::IndexError(e.to_string()))?,
+        )
+        .map_err(|_| EraError::IndexError("open_readonly: entry count overflows usize".into()))?;
 
         // V13-F10 fix: hard limit to prevent DoS via crafted staging files
         if len > MAX_READONLY_ENTRIES {
@@ -180,8 +237,11 @@ impl IndexStore {
             }
         }
 
+        drop(table);
+        drop(read_txn);
+
         Ok(Self {
-            db,
+            db: Some(StoreDb::ReadOnly(db)),
             db_path: path.to_path_buf(),
             bloom,
             entry_count: len,
@@ -209,10 +269,7 @@ impl IndexStore {
         // is already performed above). This avoids the double bloom check overhead.
         // V20-F3 fix: Early-return duplicate check before opening write transaction.
         if self.bloom.check(&entry.hash) {
-            let read_txn = self
-                .db
-                .begin_read()
-                .map_err(|e| EraError::IndexError(e.to_string()))?;
+            let read_txn = self.begin_read()?;
             let table = read_txn
                 .open_table(TABLE_CHUNKS)
                 .map_err(|e| EraError::IndexError(e.to_string()))?;
@@ -225,10 +282,7 @@ impl IndexStore {
             }
         }
 
-        let write_txn = self
-            .db
-            .begin_write()
-            .map_err(|e| EraError::IndexError(e.to_string()))?;
+        let write_txn = self.begin_write()?;
         let is_new;
         {
             let mut table = write_txn
@@ -299,10 +353,7 @@ impl IndexStore {
                 .filter(|e| self.bloom.check(&e.hash))
                 .collect();
             if !bloom_hits.is_empty() {
-                let read_txn = self
-                    .db
-                    .begin_read()
-                    .map_err(|e| EraError::IndexError(e.to_string()))?;
+                let read_txn = self.begin_read()?;
                 let table = read_txn
                     .open_table(TABLE_CHUNKS)
                     .map_err(|e| EraError::IndexError(e.to_string()))?;
@@ -330,10 +381,7 @@ impl IndexStore {
             return Ok(());
         }
 
-        let write_txn = self
-            .db
-            .begin_write()
-            .map_err(|e| EraError::IndexError(e.to_string()))?;
+        let write_txn = self.begin_write()?;
         let mut new_count = 0usize;
         {
             let mut table = write_txn
@@ -386,10 +434,7 @@ impl IndexStore {
             return Ok(None);
         }
 
-        let read_txn = self
-            .db
-            .begin_read()
-            .map_err(|e| EraError::IndexError(e.to_string()))?;
+        let read_txn = self.begin_read()?;
         let table = read_txn
             .open_table(TABLE_CHUNKS)
             .map_err(|e| EraError::IndexError(e.to_string()))?;
@@ -400,7 +445,7 @@ impl IndexStore {
         {
             Some(access) => {
                 let bytes = access.value();
-                let entry = deserialize_entry_aligned(bytes)?;
+                let entry = deserialize_entry_aligned(hash.as_bytes(), bytes)?;
                 Ok(Some(entry))
             }
             None => Ok(None), // Bloom false positive
@@ -442,10 +487,7 @@ impl IndexStore {
 
         let mut bloom =
             Bloom::new(bitmap_bytes, items).map_err(|e| EraError::IndexError(e.to_string()))?;
-        let read_txn = self
-            .db
-            .begin_read()
-            .map_err(|e| EraError::IndexError(e.to_string()))?;
+        let read_txn = self.begin_read()?;
         let table = read_txn
             .open_table(TABLE_CHUNKS)
             .map_err(|e| EraError::IndexError(e.to_string()))?;
@@ -490,10 +532,7 @@ impl IndexStore {
         let mut new_bloom = Bloom::new_for_fp_rate(new_capacity.max(1024), BLOOM_FP_RATE)
             .map_err(|e| EraError::IndexError(e.to_string()))?;
 
-        let read_txn = self
-            .db
-            .begin_read()
-            .map_err(|e| EraError::IndexError(e.to_string()))?;
+        let read_txn = self.begin_read()?;
         let table = read_txn
             .open_table(TABLE_CHUNKS)
             .map_err(|e| EraError::IndexError(e.to_string()))?;
@@ -531,10 +570,7 @@ impl IndexStore {
     }
 
     fn check_materialized_cap(&self) -> Result<()> {
-        let read_txn = self
-            .db
-            .begin_read()
-            .map_err(|e| EraError::IndexError(e.to_string()))?;
+        let read_txn = self.begin_read()?;
         let table = read_txn
             .open_table(TABLE_CHUNKS)
             .map_err(|e| EraError::IndexError(e.to_string()))?;
@@ -595,10 +631,7 @@ impl IndexStore {
     {
         use era_common::BlockId;
 
-        let read_txn = self
-            .db
-            .begin_read()
-            .map_err(|e| EraError::IndexError(e.to_string()))?;
+        let read_txn = self.begin_read()?;
         let table = read_txn
             .open_table(TABLE_CHUNKS)
             .map_err(|e| EraError::IndexError(e.to_string()))?;
@@ -615,9 +648,8 @@ impl IndexStore {
             .iter()
             .map_err(|e| EraError::IndexError(e.to_string()))?
         {
-            let (_, value) = result.map_err(|e| EraError::IndexError(e.to_string()))?;
-            let bytes = value.value();
-            let entry = deserialize_entry_with_buf(bytes, &mut align_buf)?;
+            let (key, value) = result.map_err(|e| EraError::IndexError(e.to_string()))?;
+            let entry = deserialize_entry_with_buf(key.value(), value.value(), &mut align_buf)?;
             chunk.push(entry);
 
             if chunk.len() >= entries_per_page {
@@ -658,10 +690,7 @@ impl IndexStore {
             return Ok((Vec::new(), start_after));
         }
 
-        let read_txn = self
-            .db
-            .begin_read()
-            .map_err(|e| EraError::IndexError(e.to_string()))?;
+        let read_txn = self.begin_read()?;
         let table = read_txn
             .open_table(TABLE_CHUNKS)
             .map_err(|e| EraError::IndexError(e.to_string()))?;
@@ -704,6 +733,7 @@ impl IndexStore {
     ) -> Result<(Vec<crate::IndexPage>, Option<ChunkHash>)>
     where
         I: Iterator<Item = std::result::Result<(K, V), redb::StorageError>>,
+        K: std::borrow::Borrow<redb::AccessGuard<'a, &'static [u8; 32]>>,
         V: std::borrow::Borrow<redb::AccessGuard<'a, &'static [u8]>>,
     {
         let entries_per_page = crate::ENTRIES_PER_PAGE;
@@ -712,8 +742,12 @@ impl IndexStore {
         let mut align_buf = AlignedVec::with_capacity(IndexEntry::memory_size() * 2);
 
         while let Some(result) = iter.next() {
-            let (_, value) = result.map_err(|e| EraError::IndexError(e.to_string()))?;
-            let entry = deserialize_entry_with_buf(value.borrow().value(), &mut align_buf)?;
+            let (key, value) = result.map_err(|e| EraError::IndexError(e.to_string()))?;
+            let entry = deserialize_entry_with_buf(
+                key.borrow().value(),
+                value.borrow().value(),
+                &mut align_buf,
+            )?;
             let entry_hash = entry.hash;
             chunk.push(entry);
 
@@ -738,6 +772,12 @@ impl IndexStore {
         }
 
         Ok((pages, None))
+    }
+
+    /// Test helper: force read-only mode to simulate flush failures in unit tests.
+    #[cfg(test)]
+    pub(crate) fn set_read_only_for_test(&mut self) {
+        self.read_only = true;
     }
 
     /// Destroy the staging database file.
@@ -770,31 +810,32 @@ impl IndexStore {
     pub fn db_file_size(&self) -> Option<u64> {
         std::fs::metadata(&self.db_path).ok().map(|m| m.len())
     }
-    /// Discard the staging database: remove the file while still holding the DB lock.
-    ///
-    /// This eliminates the TOCTOU window in Drop where another process could
-    /// open the file between DB handle release and file removal (V6-F10 fix).
-    /// On Unix, remove_file on an open fd unlinks the directory entry immediately;
-    /// the file data persists until the last fd is closed.
+    pub(crate) fn should_keep_on_drop(&self) -> bool {
+        self.should_keep_on_drop
+    }
+
+    /// Discard the staging database: close the Redb handle cleanly first, then remove the file.
     pub fn discard(&mut self) -> Result<()> {
         if self.read_only {
             return Ok(());
         }
+        self.read_only = true;
+        self.should_keep_on_drop = true;
+        drop(self.db.take());
         if let Err(e) = std::fs::remove_file(&self.db_path) {
             if e.kind() != std::io::ErrorKind::NotFound {
                 return Err(EraError::Io(e));
             }
         }
-        self.should_keep_on_drop = true;
         Ok(())
     }
 }
 
 impl Drop for IndexStore {
     fn drop(&mut self) {
-        // Clean up staging Redb file to prevent /tmp leakage.
-        // Read-only stores (opened via open_readonly for crash recovery)
-        // don't own the file lifecycle.
+        // Close the database handle before removing the backing file so file locks and
+        // memory mappings are released cleanly on every platform.
+        drop(self.db.take());
         if !self.should_keep_on_drop {
             if let Err(e) = std::fs::remove_file(&self.db_path) {
                 if e.kind() != std::io::ErrorKind::NotFound {
@@ -999,5 +1040,59 @@ mod tests {
             assert_eq!(actual_page.max_hash(), expected_page.max_hash());
             assert_eq!(actual_page.entries(), expected_page.entries());
         }
+    }
+
+    #[test]
+    fn r4_h06_store_rejects_corrupt_zero_length_and_offset_overflow_entries() {
+        let temp_dir = TempDir::new().unwrap();
+        let db_path = temp_dir.path().join("corrupt_entries.redb");
+        let h_zero = test_hash(1001);
+        let h_overflow = test_hash(1002);
+
+        {
+            let db = Database::create(&db_path).unwrap();
+            let txn = db.begin_write().unwrap();
+            {
+                let mut table = txn.open_table(TABLE_CHUNKS).unwrap();
+                let zero_len = IndexEntry {
+                    hash: h_zero,
+                    volume_id: VolumeId::new(),
+                    block_id: BlockId::new(0),
+                    offset: 0,
+                    length: 0,
+                };
+                let zero_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&zero_len).unwrap();
+                table
+                    .insert(h_zero.as_bytes(), zero_bytes.as_slice())
+                    .unwrap();
+
+                let overflow = IndexEntry {
+                    hash: h_overflow,
+                    volume_id: VolumeId::new(),
+                    block_id: BlockId::new(0),
+                    offset: u32::MAX - 4,
+                    length: 16,
+                };
+                let overflow_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&overflow).unwrap();
+                table
+                    .insert(h_overflow.as_bytes(), overflow_bytes.as_slice())
+                    .unwrap();
+            }
+            txn.commit().unwrap();
+        }
+
+        let store = IndexStore::open_readonly(&db_path).unwrap();
+        assert!(
+            store.get(&h_zero).is_err(),
+            "R4-H06: zero-length Redb entry must be rejected on get"
+        );
+        assert!(
+            store.get(&h_overflow).is_err(),
+            "R4-H06: offset+length overflowing Redb entry must be rejected on get"
+        );
+        assert!(
+            store.for_each_sorted_page(|_, _| Ok(())).is_err(),
+            "R4-H06: corrupt Redb entries must be rejected during sorted page scan"
+        );
     }
 }

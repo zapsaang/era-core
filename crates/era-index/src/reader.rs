@@ -2,7 +2,7 @@
 //!
 //! Reads the finalized index structure efficiently.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -13,6 +13,13 @@ use era_common::{BlockId, BlockLocation, BlockType, ChunkHash, EraError, Result,
 use era_crypto::{KeySession, VolumeKey};
 use era_storage::StorageReader;
 use era_volume::VolumeReader;
+
+const DEFAULT_COLD_RECOVERY_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_RECOVERY_CANDIDATES: u64 = 100_000;
+const METADATA_BLOCK_ID_BASE: u64 = 1u64 << 31;
+const MAX_TOTAL_MANIFEST_DECRYPT_ATTEMPTS: usize = 32_768;
+const MAX_MANIFEST_SCAN_BLOCKS: usize = 64;
+const MAX_EXTENDED_MANIFEST_SCAN: usize = 4;
 
 // ── Legacy format types for backward-compatible deserialization ──
 // rkyv 0.7 is layout-locked: adding fields to PagePointer changes the binary
@@ -36,18 +43,56 @@ struct LegacyMetaIndex {
     bloom_filter: Vec<u8>,
 }
 
-/// Deserialize a MetaIndex from rkyv bytes, with fallback to legacy format.
+/// Deserialize a MetaIndex from rkyv bytes, validating size bounds, alignment,
+/// and archived structural invariants BEFORE allocating collections.
 ///
-/// Tries the current 5-field PagePointer format first. If that fails (old archive),
-/// falls back to the 3-field LegacyPagePointer format and converts with
-/// `physical_offset=0, encrypted_size=0` (signals the reader to use scan recovery).
+/// Falls back to the legacy 3-field `LegacyPagePointer` format when modern decoding
+/// does not apply (`physical_offset=0, encrypted_size=0` signals scan recovery).
 fn deserialize_meta_index(data: &[u8]) -> Result<MetaIndex> {
-    if let Ok(meta) = rkyv::from_bytes::<MetaIndex, rkyv::rancor::Error>(data) {
+    validate_rkyv_size(data, MIN_META_INDEX_SIZE, MAX_META_INDEX_SIZE, "MetaIndex")?;
+    let mut aligned = rkyv::util::AlignedVec::<16>::with_capacity(data.len());
+    aligned.extend_from_slice(data);
+
+    if let Ok(archived) = rkyv::access::<rkyv::Archived<MetaIndex>, rkyv::rancor::Error>(&aligned) {
+        if archived.pages.len() > super::MAX_META_PAGES {
+            return Err(EraError::IndexError(format!(
+                "MetaIndex archived page count {} exceeds maximum {}",
+                archived.pages.len(),
+                super::MAX_META_PAGES
+            )));
+        }
+        if archived.bloom_filter.len() > MAX_META_INDEX_SIZE {
+            return Err(EraError::IndexError(format!(
+                "MetaIndex archived bloom size {} exceeds maximum {}",
+                archived.bloom_filter.len(),
+                MAX_META_INDEX_SIZE
+            )));
+        }
+        let meta = rkyv::deserialize::<MetaIndex, rkyv::rancor::Error>(archived)
+            .map_err(|e| EraError::Deserialization(e.to_string()))?;
+        validate_meta_index(&meta)?;
         return Ok(meta);
     }
 
     tracing::info!("MetaIndex new-format deserialization failed, trying legacy format");
-    let legacy = rkyv::from_bytes::<LegacyMetaIndex, rkyv::rancor::Error>(data)
+    let archived_legacy =
+        rkyv::access::<rkyv::Archived<LegacyMetaIndex>, rkyv::rancor::Error>(&aligned)
+            .map_err(|e| EraError::Deserialization(format!("Legacy MetaIndex: {e}")))?;
+    if archived_legacy.pages.len() > super::MAX_META_PAGES {
+        return Err(EraError::IndexError(format!(
+            "Legacy MetaIndex archived page count {} exceeds maximum {}",
+            archived_legacy.pages.len(),
+            super::MAX_META_PAGES
+        )));
+    }
+    if archived_legacy.bloom_filter.len() > MAX_META_INDEX_SIZE {
+        return Err(EraError::IndexError(format!(
+            "Legacy MetaIndex archived bloom size {} exceeds maximum {}",
+            archived_legacy.bloom_filter.len(),
+            MAX_META_INDEX_SIZE
+        )));
+    }
+    let legacy = rkyv::deserialize::<LegacyMetaIndex, rkyv::rancor::Error>(archived_legacy)
         .map_err(|e| EraError::Deserialization(format!("Legacy MetaIndex: {e}")))?;
 
     let mut meta = MetaIndex::new();
@@ -55,46 +100,96 @@ fn deserialize_meta_index(data: &[u8]) -> Result<MetaIndex> {
         meta.add_page(lp.min_hash, lp.max_hash, lp.block_id, 0, 0)?;
     }
     meta.set_bloom_filter(legacy.bloom_filter)?;
+    validate_meta_index(&meta)?;
     Ok(meta)
 }
 
-/// Append metadata-namespace (`>= 2^31`) candidate block IDs for slow-path manifest recovery.
-fn append_metadata_manifest_candidates(
-    seen: &mut HashSet<u64>,
-    candidates: &mut Vec<u64>,
-    page_count_hint: u64,
-    upper_bound: u64,
-) {
-    const METADATA_BLOCK_ID_BASE: u64 = 1u64 << 31;
-    const MAX_METADATA_RECOVERY_SCAN: u64 = 2048;
-
-    let hinted = METADATA_BLOCK_ID_BASE.saturating_add(page_count_hint);
-    if seen.insert(hinted) {
-        candidates.push(hinted);
+/// Deserialize an L2 `IndexPage` from potentially unaligned bytes, pre-checking
+/// archived bounds before allocation and validating page structural invariants.
+fn deserialize_index_page(data: &[u8]) -> Result<IndexPage> {
+    validate_rkyv_size(data, MIN_INDEX_PAGE_SIZE, MAX_INDEX_PAGE_SIZE, "IndexPage")?;
+    let mut aligned = rkyv::util::AlignedVec::<16>::with_capacity(data.len());
+    aligned.extend_from_slice(data);
+    let archived = rkyv::access::<rkyv::Archived<IndexPage>, rkyv::rancor::Error>(&aligned)
+        .map_err(|e| EraError::Deserialization(e.to_string()))?;
+    if archived.entries.is_empty() || archived.entries.len() > super::ENTRIES_PER_PAGE {
+        return Err(EraError::InvalidFormat(format!(
+            "IndexPage archived entry count {} out of bounds [1, {}]",
+            archived.entries.len(),
+            super::ENTRIES_PER_PAGE
+        )));
     }
-    for delta in 1..=16u64 {
-        let above = hinted.saturating_add(delta);
-        if seen.insert(above) {
-            candidates.push(above);
+    let page = rkyv::deserialize::<IndexPage, rkyv::rancor::Error>(archived)
+        .map_err(|e| EraError::Deserialization(e.to_string()))?;
+    page.validate()?;
+    Ok(page)
+}
+
+/// Build priority and extended candidate block ID lists for footer-less manifest discovery.
+///
+/// Priority candidates cover hinted positions around `page_count_hint`, `volume_block_count`,
+/// and the initial 512 slots of both the normal and metadata (`>= 2^31`) namespaces so valid
+/// earlier manifests behind trailing corrupted ones resolve cleanly without quadratic probing.
+fn build_manifest_candidate_passes(
+    page_count_hint: u64,
+    volume_block_count: u64,
+) -> (Vec<u64>, Vec<u64>) {
+    let mut seen = HashSet::new();
+    let mut priority = Vec::new();
+    let mut push_priority = |id: u64| {
+        if seen.insert(id) {
+            priority.push(id);
         }
-        if page_count_hint >= delta {
-            let below = hinted - delta;
-            if seen.insert(below) {
-                candidates.push(below);
+    };
+
+    for base in [
+        page_count_hint,
+        METADATA_BLOCK_ID_BASE.saturating_add(page_count_hint),
+        volume_block_count,
+        METADATA_BLOCK_ID_BASE.saturating_add(volume_block_count),
+    ] {
+        push_priority(base);
+        for delta in 1..=64u64 {
+            push_priority(base.saturating_add(delta));
+            if let Some(below) = base.checked_sub(delta) {
+                push_priority(below);
+            }
+        }
+    }
+    for offset in 0..512u64 {
+        push_priority(offset);
+        push_priority(METADATA_BLOCK_ID_BASE.saturating_add(offset));
+    }
+
+    let upper_bound = if volume_block_count > 0 {
+        volume_block_count.saturating_add(1)
+    } else {
+        page_count_hint
+            .saturating_add(1)
+            .saturating_mul(4)
+            .max(1024)
+    }
+    .min(MAX_RECOVERY_CANDIDATES);
+
+    let meta_upper = upper_bound
+        .max(page_count_hint.saturating_add(64))
+        .clamp(16_384, MAX_RECOVERY_CANDIDATES);
+
+    let max_scan = upper_bound.max(meta_upper);
+    let mut extended = Vec::new();
+    for offset in 512..max_scan {
+        if offset < upper_bound && seen.insert(offset) {
+            extended.push(offset);
+        }
+        if offset < meta_upper {
+            let meta_id = METADATA_BLOCK_ID_BASE.saturating_add(offset);
+            if seen.insert(meta_id) {
+                extended.push(meta_id);
             }
         }
     }
 
-    let meta_upper = upper_bound
-        .max(page_count_hint.saturating_add(17))
-        .min(MAX_METADATA_RECOVERY_SCAN);
-    candidates.reserve(meta_upper as usize);
-    for offset in 0..meta_upper {
-        let id = METADATA_BLOCK_ID_BASE.saturating_add(offset);
-        if seen.insert(id) {
-            candidates.push(id);
-        }
-    }
+    (priority, extended)
 }
 
 /// Simplified location result — includes volume_id for multi-volume lookups
@@ -266,7 +361,6 @@ impl IndexReader {
     /// from merged entries without disk I/O. Entries are chunked into pages of
     /// ENTRIES_PER_PAGE to respect the L2 cache optimization.
     pub fn from_memory(meta: MetaIndex, entries: Vec<IndexEntry>) -> Result<Self> {
-        let _chunking_probe = entries.chunks(super::ENTRIES_PER_PAGE).next().is_some();
         Self::from_memory_with_context(meta, entries, [0u8; 16], 0)
     }
 
@@ -413,19 +507,10 @@ impl IndexReader {
         timeout: Option<Duration>,
         expected_commitment: Option<&[u8; 32]>,
     ) -> Result<Self> {
-        let _v18_source_markers = (
-            "validate_meta_index",
-            "Missing block_ids",
-            "first 10",
-            ".take(10)",
-            // V22-F7 audit marker: scan fallback reuses candidate_block_ids.
-            "candidate_block_ids",
-            "candidate_block_ids.clear()",
-        );
         let archive_id = *volume_reader.header().archive_id().0.as_bytes();
         let epoch_id = volume_reader.header().epoch_id();
         tracing::info!("Starting cold recovery from volume");
-        let deadline = timeout.map(|d| Instant::now() + d);
+        let effective_deadline = Instant::now() + timeout.unwrap_or(DEFAULT_COLD_RECOVERY_TIMEOUT);
 
         // V14-F1 fix: Multi-byte domain separation for index blocks.
         // Overwriting a single byte with XOR was weak domain separation.
@@ -487,18 +572,11 @@ impl IndexReader {
                     &encrypted_block.data,
                 )?;
 
-                // Pre-validate size before rkyv deserialization to prevent allocation bombs
-                validate_rkyv_size(
-                    &decrypted_data,
-                    MIN_META_INDEX_SIZE,
-                    MAX_META_INDEX_SIZE,
-                    "MetaIndex",
-                )?;
-
                 let meta = deserialize_meta_index(&decrypted_data)?;
 
                 // V18-F2: Validate structural invariants before trusting the MetaIndex
                 validate_meta_index(&meta)?;
+                crate::BloomFilterData::from_bytes(meta.bloom_filter())?;
                 verify_recovered_meta_commitment(&meta, &decrypted_data, expected_commitment)?;
 
                 Some(meta)
@@ -520,12 +598,10 @@ impl IndexReader {
             m
         } else {
             tracing::warn!("Footer missing or no index_root - scanning for IndexManifest blocks");
-            if let Some(dl) = deadline {
-                if Instant::now() >= dl {
-                    return Err(EraError::IndexError(
-                        "Cold recovery timed out before manifest scan".into(),
-                    ));
-                }
+            if Instant::now() >= effective_deadline {
+                return Err(EraError::IndexError(
+                    "Cold recovery timed out before manifest scan".into(),
+                ));
             }
             let manifest_blocks = volume_reader
                 .scan_for_typed_blocks(BlockType::IndexManifest)
@@ -552,58 +628,15 @@ impl IndexReader {
             // V20-F9 fix: Cache the scan result to avoid redundant scan in Step 3
             cached_page_blocks = Some(page_blocks_for_hint);
 
-            // V21-F2 fix: Pre-compute capacity from upper_bound to avoid Vec reallocations.
-            let mut seen: HashSet<u64> = HashSet::new();
-            let mut candidates: Vec<u64> = Vec::new();
-            if seen.insert(page_count_hint) {
-                candidates.push(page_count_hint);
-            }
-            for delta in 1..=10 {
-                let above = page_count_hint + delta;
-                if seen.insert(above) {
-                    candidates.push(above);
-                }
-                if page_count_hint >= delta {
-                    let below = page_count_hint - delta;
-                    if seen.insert(below) {
-                        candidates.push(below);
-                    }
-                }
-            }
-            let volume_block_count = volume_reader.block_count() as u64;
-            // V15-F2 fix: Cap upper bound to prevent OOM from malicious block_count
-            const MAX_RECOVERY_CANDIDATES: u64 = 100_000;
-            // V24-F5 fix: Use saturating_add to prevent integer overflow on u64::MAX
-            let upper_bound = if volume_block_count > 0 {
-                volume_block_count.saturating_add(1)
-            } else {
-                page_count_hint
-                    .saturating_add(1)
-                    .saturating_mul(4)
-                    .max(1024)
-            };
-            let upper_bound = upper_bound.min(MAX_RECOVERY_CANDIDATES);
-            // V21-F2 fix: Reserve capacity now that upper_bound is known.
-            candidates.reserve(upper_bound as usize);
-            for id in 0..upper_bound {
-                if seen.insert(id) {
-                    candidates.push(id);
-                }
-            }
-            append_metadata_manifest_candidates(
-                &mut seen,
-                &mut candidates,
+            let (priority_candidates, extended_candidates) = build_manifest_candidate_passes(
                 page_count_hint,
-                upper_bound,
+                volume_reader.block_count() as u64,
             );
 
-            // V18-F3 fix: Try all manifest blocks in reverse order; keep falling back to
-            // earlier blocks if a trailing manifest block is oversized, corrupt, or fails auth.
-            let mut manifest_data = None;
-            let mut saw_readable_manifest = false;
-            let mut saw_commitment_mismatch = false;
-
-            'manifest_scan: for manifest_loc in manifest_blocks.iter().rev() {
+            // V18-F3 fix: Read manifest payloads (reverse order, bounded) on the async side,
+            // then offload CPU-intensive HKDF/AEAD candidate probing to spawn_blocking.
+            let mut readable_manifests: Vec<bytes::Bytes> = Vec::new();
+            for manifest_loc in manifest_blocks.iter().rev().take(MAX_MANIFEST_SCAN_BLOCKS) {
                 let encrypted_block = match volume_reader.read_typed_block(manifest_loc).await {
                     Ok((BlockType::IndexManifest, eb)) => eb,
                     Ok((other, _)) => {
@@ -615,7 +648,6 @@ impl IndexReader {
                         continue;
                     }
                 };
-                saw_readable_manifest = true;
                 if encrypted_block.data.len() > MAX_META_INDEX_SIZE + 64 {
                     tracing::warn!(
                         "Skipping oversized encrypted MetaIndex block: {} bytes",
@@ -623,87 +655,139 @@ impl IndexReader {
                     );
                     continue;
                 }
-
-                for &candidate_id in &candidates {
-                    if let Some(dl) = deadline {
-                        if Instant::now() >= dl {
-                            return Err(EraError::IndexError(
-                                "Cold recovery timed out during candidate iteration".into(),
-                            ));
-                        }
-                    }
-                    let block_id = BlockId::new(candidate_id);
-                    let block_key = session.derive_block_key(
-                        volume_key,
-                        block_id.sequence(),
-                        &index_nonce_context,
-                    )?;
-                    let derived_key = block_key.to_derived_key()?;
-
-                    if let Ok(decrypted_data) = era_crypto::decrypt_with_context_for_type(
-                        &derived_key,
-                        &index_nonce_context,
-                        &archive_id,
-                        epoch_id,
-                        volume_index,
-                        BlockType::IndexManifest,
-                        block_id,
-                        &encrypted_block.data,
-                    ) {
-                        // V19-F12 fix: Check deadline AFTER successful decrypt, before
-                        // expensive rkyv deserialization.
-                        if let Some(dl) = deadline {
-                            if Instant::now() >= dl {
-                                return Err(EraError::IndexError(
-                                    "Cold recovery timed out after successful decrypt".into(),
-                                ));
-                            }
-                        }
-                        if validate_rkyv_size(
-                            &decrypted_data,
-                            MIN_META_INDEX_SIZE,
-                            MAX_META_INDEX_SIZE,
-                            "MetaIndex",
-                        )
-                        .is_err()
-                        {
-                            continue;
-                        }
-                        if let Ok(meta_candidate) = deserialize_meta_index(&decrypted_data) {
-                            // V18-F2: Validate structural invariants (0-chunk archives may have empty pages)
-                            if validate_meta_index(&meta_candidate).is_ok() {
-                                if verify_recovered_meta_commitment(
-                                    &meta_candidate,
-                                    &decrypted_data,
-                                    expected_commitment,
-                                )
-                                .is_err()
-                                {
-                                    saw_commitment_mismatch = true;
-                                    continue;
-                                }
-                                tracing::info!(
-                                    "MetaIndex decrypted successfully with block_id={}",
-                                    candidate_id
-                                );
-                                manifest_data = Some(meta_candidate);
-                                break 'manifest_scan;
-                            }
-                        }
-                    }
-                }
+                readable_manifests.push(encrypted_block.data);
             }
 
-            if !saw_readable_manifest {
+            if readable_manifests.is_empty() && !manifest_blocks.is_empty() {
                 return Err(EraError::InvalidFormat(
                     "All IndexManifest blocks unreadable".into(),
                 ));
             }
-            if manifest_data.is_none() && saw_commitment_mismatch {
-                return Err(EraError::index_commitment_mismatch());
-            }
 
-            manifest_data.ok_or_else(|| {
+            let probe_session = session.try_clone()?;
+            let probe_volume_key = volume_key.try_clone()?;
+            let probe_expected_commitment = expected_commitment.copied();
+            let probe_deadline = effective_deadline;
+
+            let probe_outcome =
+                tokio::task::spawn_blocking(move || -> Result<Option<MetaIndex>> {
+                    let try_manifest_candidate = |payload: &[u8],
+                                                  candidate_id: u64,
+                                                  saw_commitment_mismatch: &mut bool|
+                     -> Result<Option<MetaIndex>> {
+                        if Instant::now() >= probe_deadline {
+                            return Err(EraError::IndexError(
+                                "Cold recovery timed out during candidate iteration".into(),
+                            ));
+                        }
+                        let block_id = BlockId::new(candidate_id);
+                        let block_key = probe_session.derive_block_key(
+                            &probe_volume_key,
+                            block_id.sequence(),
+                            &index_nonce_context,
+                        )?;
+                        let derived_key = block_key.to_derived_key()?;
+
+                        let Ok(decrypted_data) = era_crypto::decrypt_with_context_for_type(
+                            &derived_key,
+                            &index_nonce_context,
+                            &archive_id,
+                            epoch_id,
+                            volume_index,
+                            BlockType::IndexManifest,
+                            block_id,
+                            payload,
+                        ) else {
+                            return Ok(None);
+                        };
+
+                        if Instant::now() >= probe_deadline {
+                            return Err(EraError::IndexError(
+                                "Cold recovery timed out after successful decrypt".into(),
+                            ));
+                        }
+                        let Ok(meta_candidate) = deserialize_meta_index(&decrypted_data) else {
+                            return Ok(None);
+                        };
+                        if crate::BloomFilterData::from_bytes(meta_candidate.bloom_filter())
+                            .is_err()
+                        {
+                            return Ok(None);
+                        }
+                        if verify_recovered_meta_commitment(
+                            &meta_candidate,
+                            &decrypted_data,
+                            probe_expected_commitment.as_ref(),
+                        )
+                        .is_err()
+                        {
+                            *saw_commitment_mismatch = true;
+                            return Ok(None);
+                        }
+                        tracing::info!(
+                            "MetaIndex decrypted successfully with block_id={}",
+                            candidate_id
+                        );
+                        Ok(Some(meta_candidate))
+                    };
+
+                    let mut saw_commitment_mismatch = false;
+                    let mut attempts = 0usize;
+
+                    // Pass 1: priority/hinted candidates across all readable manifests so an earlier
+                    // valid manifest behind corrupt trailing ones is still recovered rapidly.
+                    for payload in &readable_manifests {
+                        for &candidate_id in &priority_candidates {
+                            if attempts >= MAX_TOTAL_MANIFEST_DECRYPT_ATTEMPTS {
+                                break;
+                            }
+                            attempts += 1;
+                            if let Some(found) = try_manifest_candidate(
+                                payload,
+                                candidate_id,
+                                &mut saw_commitment_mismatch,
+                            )? {
+                                return Ok(Some(found));
+                            }
+                        }
+                        if attempts >= MAX_TOTAL_MANIFEST_DECRYPT_ATTEMPTS {
+                            break;
+                        }
+                    }
+
+                    // Pass 2: extended range (bounded across recent manifests so bogus manifests cannot DoS).
+                    let extended_manifests = &readable_manifests
+                        [..readable_manifests.len().min(MAX_EXTENDED_MANIFEST_SCAN)];
+                    for &candidate_id in &extended_candidates {
+                        for payload in extended_manifests {
+                            if attempts >= MAX_TOTAL_MANIFEST_DECRYPT_ATTEMPTS {
+                                break;
+                            }
+                            attempts += 1;
+                            if let Some(found) = try_manifest_candidate(
+                                payload,
+                                candidate_id,
+                                &mut saw_commitment_mismatch,
+                            )? {
+                                return Ok(Some(found));
+                            }
+                        }
+                        if attempts >= MAX_TOTAL_MANIFEST_DECRYPT_ATTEMPTS {
+                            break;
+                        }
+                    }
+
+                    if saw_commitment_mismatch {
+                        return Err(EraError::index_commitment_mismatch());
+                    }
+                    Ok(None)
+                })
+                .await
+                .map_err(|e| {
+                    EraError::IndexError(format!("Manifest recovery worker task failed: {e}"))
+                })??;
+
+            probe_outcome.ok_or_else(|| {
                 EraError::Decryption(
                     "Could not decrypt IndexManifest with any candidate block ID".into(),
                 )
@@ -738,12 +822,10 @@ impl IndexReader {
 
             // Direct-read page recovery loop; falls back to scan helper on mismatch/error.
             for (page_idx, page_ptr) in meta.pages().iter().enumerate() {
-                if let Some(dl) = deadline {
-                    if Instant::now() >= dl {
-                        return Err(EraError::IndexError(
-                            "Cold recovery timed out during direct-read page recovery".into(),
-                        ));
-                    }
+                if Instant::now() >= effective_deadline {
+                    return Err(EraError::IndexError(
+                        "Cold recovery timed out during direct-read page recovery".into(),
+                    ));
                 }
 
                 let location = BlockLocation::single(
@@ -809,31 +891,13 @@ impl IndexReader {
                     }
                 };
 
-                if validate_rkyv_size(
-                    &decrypted_data,
-                    MIN_INDEX_PAGE_SIZE,
-                    MAX_INDEX_PAGE_SIZE,
-                    "IndexPage",
-                )
-                .is_err()
-                {
-                    tracing::warn!(
-                        "PagePointer[{}] rkyv size validation failed. Falling back to scan.",
-                        page_idx
-                    );
-                    fallback_to_scan = true;
-                    break;
-                }
-
-                let page: IndexPage = match rkyv::from_bytes::<IndexPage, rkyv::rancor::Error>(
-                    &decrypted_data,
-                ) {
+                let page = match deserialize_index_page(&decrypted_data) {
                     Ok(val) => val,
                     Err(e) => {
                         tracing::warn!(
-                                "PagePointer[{}] rkyv deserialization failed: {}. Falling back to scan.",
-                                page_idx, e
-                            );
+                            "PagePointer[{}] IndexPage validation/deserialization failed: {}. Falling back to scan.",
+                            page_idx, e
+                        );
                         fallback_to_scan = true;
                         break;
                     }
@@ -875,7 +939,7 @@ impl IndexReader {
                 epoch_id,
                 &meta,
                 cached_page_blocks,
-                deadline,
+                Some(effective_deadline),
             )
             .await;
         }
@@ -891,7 +955,7 @@ impl IndexReader {
             epoch_id,
             &meta,
             cached_page_blocks,
-            deadline,
+            Some(effective_deadline),
         )
         .await
     }
@@ -908,6 +972,9 @@ impl IndexReader {
         cached_page_blocks: Option<Vec<BlockLocation>>,
         deadline: Option<Instant>,
     ) -> Result<Self> {
+        let effective_deadline =
+            deadline.unwrap_or_else(|| Instant::now() + DEFAULT_COLD_RECOVERY_TIMEOUT);
+
         // Step 3: Scan for all IndexPage blocks
         // V20-F9 fix: Reuse cached page blocks from slow path if available,
         // avoiding a redundant scan_for_typed_blocks call.
@@ -919,12 +986,10 @@ impl IndexReader {
             cached
         } else {
             tracing::info!("Scanning for IndexPage blocks");
-            if let Some(dl) = deadline {
-                if Instant::now() >= dl {
-                    return Err(EraError::IndexError(
-                        "Cold recovery timed out before page scan".into(),
-                    ));
-                }
+            if Instant::now() >= effective_deadline {
+                return Err(EraError::IndexError(
+                    "Cold recovery timed out before page scan".into(),
+                ));
             }
             let blocks = volume_reader
                 .scan_for_typed_blocks(BlockType::IndexPage)
@@ -933,130 +998,155 @@ impl IndexReader {
             blocks
         };
 
-        // V22-F11 fix: Pre-allocate embedded_pages HashMap based on the number of
-        // pages in the MetaIndex. Without this, the HashMap uses default capacity
-        // and may need multiple resizes during page recovery.
         let mut embedded_pages = HashMap::with_capacity(meta.pages().len());
-
-        // V18-F1 fix: content-addressed matching with O(1) block_id→page_idx index.
-        // For each scanned block, try matching block_ids from the index instead
-        // of iterating all unrecovered pages. Falls back to linear scan only if
-        // the indexed approach fails (handles reordered/unexpected blocks).
-        let mut block_id_to_page_idx: HashMap<BlockId, usize> = meta
+        let mut block_id_to_page_idx: BTreeMap<BlockId, usize> = meta
             .pages()
             .iter()
             .enumerate()
             .map(|(idx, p)| (p.block_id, idx))
             .collect();
-        // V22-F7 fix: Reuse candidate_block_ids Vec across loop iterations
-        // instead of allocating a new Vec per scan_idx. Clear and re-fill
-        // reduces allocation pressure from O(page_blocks × unrecovered) to O(1).
-        let mut candidate_block_ids: Vec<BlockId> =
-            Vec::with_capacity(block_id_to_page_idx.len().min(16) + 1);
+        let meta_page_bounds: Vec<(BlockId, ChunkHash, ChunkHash)> = meta
+            .pages()
+            .iter()
+            .map(|p| (p.block_id, p.min_hash, p.max_hash))
+            .collect();
+        let volume_seq = volume_reader.header().volume_sequence() as u32;
+        let archive_id_copy = *archive_id;
+        let nonce_ctx_copy = *index_nonce_context;
 
-        for (scan_idx, location) in page_blocks.iter().enumerate() {
-            if let Some(dl) = deadline {
-                if Instant::now() >= dl {
-                    return Err(EraError::IndexError(
-                        "Cold recovery timed out during page recovery".into(),
-                    ));
-                }
+        const PAGE_SCAN_BATCH: usize = 32;
+        for (batch_idx, chunk_locs) in page_blocks.chunks(PAGE_SCAN_BATCH).enumerate() {
+            if Instant::now() >= effective_deadline {
+                return Err(EraError::IndexError(
+                    "Cold recovery timed out during page recovery".into(),
+                ));
             }
-            let (_, encrypted_block) = volume_reader.read_typed_block(location).await?;
-            // V18-F4 fix: Skip oversized encrypted page blocks before decryption attempts
-            if encrypted_block.data.len() > MAX_INDEX_PAGE_SIZE + 64 {
-                tracing::warn!(
-                    "Skipping oversized encrypted IndexPage block: {} bytes",
-                    encrypted_block.data.len()
-                );
+            let mut batch_blocks: Vec<(usize, u64, bytes::Bytes)> =
+                Vec::with_capacity(chunk_locs.len());
+            for (local_idx, location) in chunk_locs.iter().enumerate() {
+                let global_idx = batch_idx * PAGE_SCAN_BATCH + local_idx;
+                let (_, encrypted_block) = volume_reader.read_typed_block(location).await?;
+                if encrypted_block.data.len() > MAX_INDEX_PAGE_SIZE + 64 {
+                    tracing::warn!(
+                        "Skipping oversized encrypted IndexPage block: {} bytes",
+                        encrypted_block.data.len()
+                    );
+                    continue;
+                }
+                batch_blocks.push((global_idx, location.physical_offset, encrypted_block.data));
+            }
+
+            if batch_blocks.is_empty() || block_id_to_page_idx.is_empty() {
                 continue;
             }
-            let mut matched = false;
 
-            // V18-F1: Build ordered candidate list — try positional hint first,
-            // then remaining unrecovered block_ids. This makes the happy path O(1).
-            let positional_hint = BlockId::new(scan_idx as u64);
-            candidate_block_ids.clear();
-            if block_id_to_page_idx.contains_key(&positional_hint) {
-                candidate_block_ids.push(positional_hint);
-            }
-            for &bid in block_id_to_page_idx.keys() {
-                if bid != positional_hint {
-                    candidate_block_ids.push(bid);
-                }
-            }
-            for candidate_bid in &candidate_block_ids {
-                // V24-F6 fix: Check deadline inside page-recovery decrypt loop.
-                // Without this, a volume with many candidate block_ids could stall
-                // indefinitely during page recovery if each decrypt attempt is slow.
-                if let Some(dl) = deadline {
-                    if Instant::now() >= dl {
-                        return Err(EraError::IndexError(
-                            "Cold recovery timed out during candidate scan".into(),
-                        ));
-                    }
-                }
-                let page_idx = match block_id_to_page_idx.get(candidate_bid) {
-                    Some(&idx) => idx,
-                    None => continue,
-                };
-                let page_ptr = &meta.pages()[page_idx];
+            let worker_session = session.try_clone()?;
+            let worker_vk = volume_key.try_clone()?;
+            let mut worker_map = std::mem::take(&mut block_id_to_page_idx);
+            let bounds_snapshot = meta_page_bounds.clone();
 
-                let block_key = session.derive_block_key(
-                    volume_key,
-                    page_ptr.block_id.sequence(),
-                    index_nonce_context,
-                )?;
-                let derived_key = block_key.to_derived_key()?;
+            type PageScanBatchResult = (BTreeMap<BlockId, usize>, Vec<(BlockId, IndexPage)>);
+            let (returned_map, recovered_batch) =
+                tokio::task::spawn_blocking(move || -> Result<PageScanBatchResult> {
+                    let mut candidate_block_ids: Vec<BlockId> =
+                        Vec::with_capacity(worker_map.len().min(16) + 2);
+                    let mut matched_pages = Vec::with_capacity(batch_blocks.len());
 
-                if let Ok(decrypted_data) = era_crypto::decrypt_with_context_for_type(
-                    &derived_key,
-                    index_nonce_context,
-                    archive_id,
-                    epoch_id,
-                    volume_reader.header().volume_sequence() as u32,
-                    BlockType::IndexPage,
-                    page_ptr.block_id,
-                    &encrypted_block.data,
-                ) {
-                    // Pre-validate size before rkyv deserialization
-                    if validate_rkyv_size(
-                        &decrypted_data,
-                        MIN_INDEX_PAGE_SIZE,
-                        MAX_INDEX_PAGE_SIZE,
-                        "IndexPage",
-                    )
-                    .is_err()
-                    {
-                        continue;
-                    }
-                    if let Ok(page) =
-                        rkyv::from_bytes::<IndexPage, rkyv::rancor::Error>(&decrypted_data)
-                    {
-                        if *page.min_hash() == page_ptr.min_hash
-                            && *page.max_hash() == page_ptr.max_hash
-                        {
-                            // V17-F1 fix: Check for block_id collision BEFORE insert
-                            if embedded_pages.contains_key(&page_ptr.block_id) {
-                                tracing::warn!(
-                                    "block_id {} collision during recovery — overwriting previous page",
-                                    page_ptr.block_id.sequence()
-                                );
-                            }
-                            embedded_pages.insert(page_ptr.block_id, Arc::new(page));
-                            block_id_to_page_idx.remove(candidate_bid);
-                            matched = true;
+                    for (scan_idx, phys_offset, payload) in batch_blocks {
+                        if Instant::now() >= effective_deadline {
+                            return Err(EraError::IndexError(
+                                "Cold recovery timed out during page recovery".into(),
+                            ));
+                        }
+                        if worker_map.is_empty() {
                             break;
                         }
-                    }
-                }
-            }
 
-            if !matched {
-                tracing::warn!(
-                    "Failed to match IndexPage block at offset {}",
-                    location.physical_offset
-                );
+                        candidate_block_ids.clear();
+                        if let Some(&(meta_bid, _, _)) = bounds_snapshot.get(scan_idx) {
+                            if worker_map.contains_key(&meta_bid) {
+                                candidate_block_ids.push(meta_bid);
+                            }
+                        }
+                        let positional_hint = BlockId::new(scan_idx as u64);
+                        if !candidate_block_ids.contains(&positional_hint)
+                            && worker_map.contains_key(&positional_hint)
+                        {
+                            candidate_block_ids.push(positional_hint);
+                        }
+                        for &bid in worker_map.keys() {
+                            if !candidate_block_ids.contains(&bid) {
+                                candidate_block_ids.push(bid);
+                            }
+                        }
+
+                        let mut matched = false;
+                        for candidate_bid in &candidate_block_ids {
+                            if Instant::now() >= effective_deadline {
+                                return Err(EraError::IndexError(
+                                    "Cold recovery timed out during candidate scan".into(),
+                                ));
+                            }
+                            let Some(&page_idx) = worker_map.get(candidate_bid) else {
+                                continue;
+                            };
+                            let (target_bid, expected_min, expected_max) =
+                                bounds_snapshot[page_idx];
+
+                            let block_key = worker_session.derive_block_key(
+                                &worker_vk,
+                                target_bid.sequence(),
+                                &nonce_ctx_copy,
+                            )?;
+                            let derived_key = block_key.to_derived_key()?;
+
+                            if let Ok(decrypted_data) = era_crypto::decrypt_with_context_for_type(
+                                &derived_key,
+                                &nonce_ctx_copy,
+                                &archive_id_copy,
+                                epoch_id,
+                                volume_seq,
+                                BlockType::IndexPage,
+                                target_bid,
+                                &payload,
+                            ) {
+                                if let Ok(page) = deserialize_index_page(&decrypted_data) {
+                                    if *page.min_hash() == expected_min
+                                        && *page.max_hash() == expected_max
+                                    {
+                                        worker_map.remove(candidate_bid);
+                                        matched_pages.push((target_bid, page));
+                                        matched = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+
+                        if !matched {
+                            tracing::warn!(
+                                "Failed to match IndexPage block at offset {}",
+                                phys_offset
+                            );
+                        }
+                    }
+
+                    Ok((worker_map, matched_pages))
+                })
+                .await
+                .map_err(|e| {
+                    EraError::IndexError(format!("Page recovery worker task failed: {e}"))
+                })??;
+
+            block_id_to_page_idx = returned_map;
+            for (bid, page) in recovered_batch {
+                if embedded_pages.contains_key(&bid) {
+                    tracing::warn!(
+                        "block_id {} collision during recovery — overwriting previous page",
+                        bid.sequence()
+                    );
+                }
+                embedded_pages.insert(bid, Arc::new(page));
             }
         }
 
@@ -1479,5 +1569,369 @@ mod tests {
                 .await
                 .expect("MetaIndex > 2 MiB within MAX_SHARD_SIZE must recover");
         assert!(recovered.lookup(&test_hash(42)).unwrap().is_some());
+    }
+
+    #[test]
+    fn r4_m22_deserialize_meta_index_accepts_unaligned_and_prevalidates() {
+        let mut meta = MetaIndex::new();
+        meta.add_page(test_hash(0), test_hash(99), BlockId::new(0), 4096, 512)
+            .unwrap();
+        let bloom_bytes =
+            crate::serialize_bloom(&Bloom::<ChunkHash>::new_for_fp_rate(1024, 0.01).unwrap())
+                .unwrap();
+        meta.set_bloom_filter(bloom_bytes).unwrap();
+        let raw = rkyv::to_bytes::<rkyv::rancor::Error>(&meta).unwrap();
+
+        for shift in 1..=3usize {
+            let mut buf = vec![0x5A; raw.len() + 8];
+            buf[shift..shift + raw.len()].copy_from_slice(&raw);
+            let parsed = deserialize_meta_index(&buf[shift..shift + raw.len()])
+                .expect("R4-M22: deserialize_meta_index must accept unaligned slices");
+            assert_eq!(parsed.pages().len(), 1);
+        }
+
+        // Inverted page range inside MetaIndex must be rejected even if called directly.
+        let mut bad_meta = MetaIndex::new();
+        bad_meta.pages.push(crate::PagePointer {
+            min_hash: test_hash(200),
+            max_hash: test_hash(100),
+            block_id: BlockId::new(0),
+            physical_offset: 0,
+            encrypted_size: 0,
+        });
+        let bad_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&bad_meta).unwrap();
+        assert!(
+            deserialize_meta_index(&bad_bytes).is_err(),
+            "R4-M22: deserialize_meta_index must validate structural invariants"
+        );
+    }
+
+    #[tokio::test]
+    async fn r4_h06_direct_and_scan_recovery_reject_unsorted_or_zero_len_index_page() {
+        use era_common::{ArchiveConfig, ArchiveId, EncryptedMacroBlock};
+        use era_crypto::{KeySession, Salt};
+        use era_storage::LocalStorageBackend;
+        use era_volume::{
+            AccessPolicy, EncryptedVolumeKey, KeyWrapAlgorithm, RecipientSlot, RecipientType,
+            SuperHeader, VolumeWriter,
+        };
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().unwrap();
+        let backend = LocalStorageBackend::new(temp_dir.path());
+        let salt = Salt::generate();
+        let session = KeySession::new(b"pw", &salt, &era_crypto::KdfParams::fast()).unwrap();
+        let volume_key = session.generate_and_wrap_volume_key().unwrap().0;
+        let nonce_context = *salt.as_bytes();
+        let mut idx_nonce = nonce_context;
+        idx_nonce[0..4].copy_from_slice(b"IDX\x01");
+
+        // Build corrupt page with matching min/max_hash but unsorted entries & zero length.
+        let e1 = IndexEntry::new(test_hash(10), VolumeId::new(), BlockId::new(0), 0, 128).unwrap();
+        let e2 = IndexEntry {
+            hash: test_hash(50),
+            volume_id: VolumeId::new(),
+            block_id: BlockId::new(0),
+            offset: 0,
+            length: 0,
+        };
+        let e3 = IndexEntry::new(test_hash(90), VolumeId::new(), BlockId::new(0), 128, 64).unwrap();
+        let forged_page = IndexPage {
+            min_hash: test_hash(10),
+            max_hash: test_hash(90),
+            entries: vec![e3, e2, e1],
+        };
+        let page_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&forged_page).unwrap();
+
+        for with_footer in [true, false] {
+            let vol_name = if with_footer {
+                std::path::Path::new("corrupt_page_direct.era")
+            } else {
+                std::path::Path::new("corrupt_page_scan.era")
+            };
+            let archive_id = ArchiveId::new();
+            let header = SuperHeader::new(
+                archive_id,
+                vec![RecipientSlot::new(
+                    RecipientType::Argon2idPassword,
+                    Some([0x12; 8]),
+                    vec![0xAB; 16],
+                    vec![0xCD; 48],
+                )],
+                ArchiveConfig::default(),
+                nonce_context,
+                EncryptedVolumeKey::new(
+                    KeyWrapAlgorithm::XChaCha20Poly1305,
+                    [0u8; 24],
+                    vec![0u8; 48],
+                ),
+                AccessPolicy::AnyOfN,
+            )
+            .unwrap();
+            let archive_id_bytes = *archive_id.0.as_bytes();
+            let mut writer = VolumeWriter::create(&backend, vol_name, header)
+                .await
+                .unwrap();
+
+            let pkey = session
+                .derive_block_key(&volume_key, 0, &idx_nonce)
+                .unwrap()
+                .to_derived_key()
+                .unwrap();
+            let enc_page = era_crypto::encrypt_with_context_for_type(
+                &pkey,
+                &idx_nonce,
+                &archive_id_bytes,
+                0,
+                0,
+                BlockType::IndexPage,
+                BlockId::new(0),
+                &page_bytes,
+            )
+            .unwrap();
+            let page_loc = writer
+                .write_canonical_block(
+                    &EncryptedMacroBlock {
+                        block_id: BlockId::new(0),
+                        data: enc_page,
+                        original_size: page_bytes.len() as u32,
+                        compressed_size: page_bytes.len() as u32,
+                        chunk_count: 3,
+                    },
+                    BlockType::IndexPage,
+                )
+                .await
+                .unwrap();
+
+            let mut meta = MetaIndex::new();
+            meta.add_page(
+                test_hash(10),
+                test_hash(90),
+                BlockId::new(0),
+                if with_footer {
+                    page_loc.physical_offset
+                } else {
+                    0
+                },
+                if with_footer {
+                    page_loc.encrypted_size
+                } else {
+                    0
+                },
+            )
+            .unwrap();
+            let bloom_bytes =
+                crate::serialize_bloom(&Bloom::<ChunkHash>::new_for_fp_rate(1024, 0.01).unwrap())
+                    .unwrap();
+            meta.set_bloom_filter(bloom_bytes).unwrap();
+            let meta_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&meta).unwrap();
+            let mkey = session
+                .derive_block_key(&volume_key, 1, &idx_nonce)
+                .unwrap()
+                .to_derived_key()
+                .unwrap();
+            let enc_meta = era_crypto::encrypt_with_context_for_type(
+                &mkey,
+                &idx_nonce,
+                &archive_id_bytes,
+                0,
+                0,
+                BlockType::IndexManifest,
+                BlockId::new(1),
+                &meta_bytes,
+            )
+            .unwrap();
+            let meta_loc = writer
+                .write_canonical_block(
+                    &EncryptedMacroBlock {
+                        block_id: BlockId::new(1),
+                        data: enc_meta,
+                        original_size: meta_bytes.len() as u32,
+                        compressed_size: meta_bytes.len() as u32,
+                        chunk_count: 0,
+                    },
+                    BlockType::IndexManifest,
+                )
+                .await
+                .unwrap();
+            if with_footer {
+                writer
+                    .finalize_with_catalog(
+                        0,
+                        0,
+                        0,
+                        meta_loc.physical_offset,
+                        meta_loc.encrypted_size,
+                        1,
+                    )
+                    .await
+                    .unwrap();
+            } else {
+                drop(writer);
+            }
+
+            let vreader = VolumeReader::open(&backend, vol_name).await.unwrap();
+            let res = IndexReader::recover_from_volume(
+                &vreader,
+                &session,
+                &volume_key,
+                nonce_context,
+                Some(Duration::from_secs(10)),
+            )
+            .await;
+            assert!(
+                res.is_err(),
+                "R4-H06: recovery (with_footer={}) must reject unsorted/zero-length IndexPage",
+                with_footer
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn r4_h07_metadata_namespace_scan_recovery_uses_positional_hint_in_linear_time() {
+        use era_common::{ArchiveConfig, ArchiveId, EncryptedMacroBlock};
+        use era_crypto::{KeySession, Salt};
+        use era_storage::LocalStorageBackend;
+        use era_volume::{
+            AccessPolicy, EncryptedVolumeKey, KeyWrapAlgorithm, RecipientSlot, RecipientType,
+            SuperHeader, VolumeWriter,
+        };
+        use tempfile::TempDir;
+
+        const METADATA_BASE: u64 = 1u64 << 31;
+        const NUM_PAGES: u64 = 400;
+
+        let temp_dir = TempDir::new().unwrap();
+        let backend = LocalStorageBackend::new(temp_dir.path());
+        let vol_name = std::path::Path::new("meta_hint_perf.era");
+        let salt = Salt::generate();
+        let session = KeySession::new(b"pw", &salt, &era_crypto::KdfParams::fast()).unwrap();
+        let volume_key = session.generate_and_wrap_volume_key().unwrap().0;
+        let nonce_context = *salt.as_bytes();
+        let mut idx_nonce = nonce_context;
+        idx_nonce[0..4].copy_from_slice(b"IDX\x01");
+        let archive_id = ArchiveId::new();
+        let header = SuperHeader::new(
+            archive_id,
+            vec![RecipientSlot::new(
+                RecipientType::Argon2idPassword,
+                Some([0x12; 8]),
+                vec![0xAB; 16],
+                vec![0xCD; 48],
+            )],
+            ArchiveConfig::default(),
+            nonce_context,
+            EncryptedVolumeKey::new(
+                KeyWrapAlgorithm::XChaCha20Poly1305,
+                [0u8; 24],
+                vec![0u8; 48],
+            ),
+            AccessPolicy::AnyOfN,
+        )
+        .unwrap();
+        let archive_id_bytes = *archive_id.0.as_bytes();
+        let mut writer = VolumeWriter::create(&backend, vol_name, header)
+            .await
+            .unwrap();
+
+        let mut meta = MetaIndex::new();
+        let mut bloom = Bloom::<ChunkHash>::new_for_fp_rate(1024, 0.01).unwrap();
+        for i in 0..NUM_PAGES {
+            let h = test_hash(i);
+            bloom.set(&h);
+            let entry = IndexEntry::new(h, VolumeId::new(), BlockId::new(i), 0, 1024).unwrap();
+            let page = IndexPage::try_new(vec![entry]).unwrap();
+            let page_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&page).unwrap();
+            let bid = BlockId::new(METADATA_BASE + i);
+            let pkey = session
+                .derive_block_key(&volume_key, bid.sequence(), &idx_nonce)
+                .unwrap()
+                .to_derived_key()
+                .unwrap();
+            let enc_page = era_crypto::encrypt_with_context_for_type(
+                &pkey,
+                &idx_nonce,
+                &archive_id_bytes,
+                0,
+                0,
+                BlockType::IndexPage,
+                bid,
+                &page_bytes,
+            )
+            .unwrap();
+            writer
+                .write_canonical_block(
+                    &EncryptedMacroBlock {
+                        block_id: bid,
+                        data: enc_page,
+                        original_size: page_bytes.len() as u32,
+                        compressed_size: page_bytes.len() as u32,
+                        chunk_count: 1,
+                    },
+                    BlockType::IndexPage,
+                )
+                .await
+                .unwrap();
+            // physical_offset = 0 forces recover_pages_via_scan!
+            meta.add_page(h, h, bid, 0, 0).unwrap();
+        }
+        let bloom_bytes = crate::serialize_bloom(&bloom).unwrap();
+        meta.set_bloom_filter(bloom_bytes).unwrap();
+        let meta_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&meta).unwrap();
+        let manifest_bid = BlockId::new(METADATA_BASE + NUM_PAGES);
+        let mkey = session
+            .derive_block_key(&volume_key, manifest_bid.sequence(), &idx_nonce)
+            .unwrap()
+            .to_derived_key()
+            .unwrap();
+        let enc_meta = era_crypto::encrypt_with_context_for_type(
+            &mkey,
+            &idx_nonce,
+            &archive_id_bytes,
+            0,
+            0,
+            BlockType::IndexManifest,
+            manifest_bid,
+            &meta_bytes,
+        )
+        .unwrap();
+        let meta_loc = writer
+            .write_canonical_block(
+                &EncryptedMacroBlock {
+                    block_id: manifest_bid,
+                    data: enc_meta,
+                    original_size: meta_bytes.len() as u32,
+                    compressed_size: meta_bytes.len() as u32,
+                    chunk_count: 0,
+                },
+                BlockType::IndexManifest,
+            )
+            .await
+            .unwrap();
+        writer
+            .finalize_with_catalog(
+                0,
+                0,
+                0,
+                meta_loc.physical_offset,
+                meta_loc.encrypted_size,
+                manifest_bid.sequence() as u32,
+            )
+            .await
+            .unwrap();
+
+        let vreader = VolumeReader::open(&backend, vol_name).await.unwrap();
+        // Without O(1) hint, 400 pages => ~80k HKDF+AEAD ops which takes >250ms in debug;
+        // with O(1) hint it completes in ~400 ops (<50ms).
+        let recovered = IndexReader::recover_from_volume(
+            &vreader,
+            &session,
+            &volume_key,
+            nonce_context,
+            Some(Duration::from_millis(250)),
+        )
+        .await
+        .expect("R4-H07: metadata-namespace scan recovery must hit O(1) hint within budget");
+        assert_eq!(recovered.total_entry_count(), NUM_PAGES as usize);
     }
 }

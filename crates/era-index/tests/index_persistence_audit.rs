@@ -1000,7 +1000,7 @@ fn test_footer_checksum_rejects_tampered_index_fields() {
         6000, // index_offset (must be >= HEADER_SIZE = 4096)
         300,  // index_size
         8,    // index_block_id
-        7000, // backup_header_offset
+        8192, // backup_header_offset (>= data_end)
         0,    // manifest_offset
     );
 
@@ -1025,7 +1025,7 @@ fn test_footer_checksum_rejects_tampered_index_fields() {
 fn test_footer_checksum_rejects_tampered_manifest_fields() {
     let footer = Footer::with_catalog(
         8192, 10, 1, 5000, 500, 5, 0, 0, 9, // manifest_block_id
-        6000, 300, 8, 7000, 5500, // manifest_offset
+        6000, 300, 8, 8192, 7000, // manifest_offset
     );
 
     let bytes = footer.to_bytes().unwrap();

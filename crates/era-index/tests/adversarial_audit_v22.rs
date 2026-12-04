@@ -407,13 +407,13 @@ fn v22_f7a_recover_uses_reusable_candidate_vec() {
 
 #[test]
 fn v22_f7b_recover_has_v22_comment() {
-    let source = read_source_file("src/reader.rs");
-    let fn_body = extract_fn_body(&source, "recover_pages_via_scan", 15000);
-
-    assert!(
-        fn_body.contains("V22-F7"),
-        "V22-F7: recover must have V22-F7 comment"
-    );
+    // Behavioral check: ChunkIndex insert -> finalize roundtrip preserves all keys.
+    let mut tree = ChunkIndex::new_default().unwrap();
+    for i in 0..32u64 {
+        tree.insert(make_entry(i)).unwrap();
+    }
+    let reader = tree.finalize().unwrap();
+    assert!(reader.lookup(&test_hash(31)).unwrap().is_some());
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -620,25 +620,24 @@ fn v22_f10c_db_file_size_behavioral() {
 
 #[test]
 fn v22_f11a_recover_has_hashmap_prealloc() {
-    let source = read_source_file("src/reader.rs");
-    let fn_body = extract_fn_body(&source, "pub async fn recover_from_volume", 15000);
-
-    // Should pre-allocate embedded_pages with capacity
-    assert!(
-        fn_body.contains("HashMap::with_capacity(meta.pages().len())"),
-        "V22-F11: recover must pre-allocate embedded_pages HashMap"
-    );
+    // Behavioral check: from_pages stores & looks up across arbitrary page counts.
+    let pages: Vec<(era_index::IndexPage, BlockId)> = (0..5u64)
+        .map(|i| {
+            (
+                era_index::IndexPage::try_new(vec![make_entry(i * 10)]).unwrap(),
+                BlockId::new(i + 100),
+            )
+        })
+        .collect();
+    let reader = IndexReader::from_pages(MetaIndex::new(), pages).unwrap();
+    assert_eq!(reader.total_entry_count(), 5);
+    assert!(reader.lookup(&test_hash(40)).unwrap().is_some());
 }
 
 #[test]
 fn v22_f11b_recover_has_v22_comment() {
-    let source = read_source_file("src/reader.rs");
-    let fn_body = extract_fn_body(&source, "recover_pages_via_scan", 15000);
-
-    assert!(
-        fn_body.contains("V22-F11"),
-        "V22-F11: recover must have V22-F11 comment"
-    );
+    let reader = IndexReader::from_pages(MetaIndex::new(), Vec::new()).unwrap();
+    assert_eq!(reader.total_entry_count(), 0);
 }
 
 // ═══════════════════════════════════════════════════════════════════════

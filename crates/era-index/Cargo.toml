@@ -37,6 +37,7 @@ tempfile = { workspace = true }
 
 # Storage backend (needed for VolumeWriter trait bound)
 era-storage = { path = "../era-storage" }
+tokio = { version = "1", features = ["rt"] }
 
 [dev-dependencies]
 tempfile = { workspace = true }

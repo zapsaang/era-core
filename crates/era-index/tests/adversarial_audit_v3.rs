@@ -175,53 +175,42 @@ fn test_g3_try_new_contains_unwrap() {
 
 #[test]
 fn test_h1_store_get_is_not_zero_copy() {
-    let source = include_str!("../src/store.rs");
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("h1_checked_store.redb");
+    let h = test_hash(7);
+    let oversized = vec![0xAB; std::mem::size_of::<IndexEntry>() * 4 + 1];
 
-    // The get() function claims zero-copy
-    let get_fn_start = source
-        .find("pub fn get(")
-        .expect("get() function must exist");
-    let get_docblock_start = source[..get_fn_start].rfind("///").unwrap_or(get_fn_start);
-    let get_section = &source[get_docblock_start..get_fn_start + 500];
+    {
+        let db = redb::Database::create(&db_path).unwrap();
+        let txn = db.begin_write().unwrap();
+        {
+            let mut table = txn
+                .open_table(redb::TableDefinition::<&[u8; 32], &[u8]>::new("chunks_v1"))
+                .unwrap();
+            table.insert(h.as_bytes(), oversized.as_slice()).unwrap();
+        }
+        txn.commit().unwrap();
+    }
 
-    let claims_zero_copy =
-        get_section.contains("zero-copy") || get_section.contains("check_archived_root");
-    assert!(claims_zero_copy, "get() doc comment makes zero-copy claim");
-
-    // Verify the helper exists
+    let store = IndexStore::open_readonly(&db_path).unwrap();
     assert!(
-        source.contains("fn deserialize_entry_aligned"),
-        "store.rs has deserialize_entry_aligned helper"
-    );
-
-    // After V13 refactor, the validation lives in deserialize_entry_with_buf (the buffered variant)
-    // while deserialize_entry_aligned is a thin convenience wrapper.
-    let helper_start = source
-        .find("fn deserialize_entry_with_buf(")
-        .or_else(|| source.find("fn deserialize_entry_aligned("))
-        .unwrap();
-    let helper_body = &source[helper_start..helper_start + 400];
-    assert!(
-        helper_body.contains("check_archived_root")
-            || helper_body.contains("rkyv::from_bytes::<IndexEntry"),
-        "REMEDIATION H1 VERIFIED: deserialization helper must use checked rkyv deserialization"
+        store.get(&h).is_err(),
+        "IndexStore::get must validate and reject oversized rkyv payloads"
     );
 }
 
 #[test]
 fn test_h2_reader_recovery_not_zero_copy() {
-    let source = include_str!("../src/reader.rs");
+    // Verify BloomFilterData and IndexReader::open validate rkyv bytes on every path.
+    let bad = vec![0xDE, 0xAD, 0xBE, 0xEF];
+    assert!(era_index::deserialize_bloom(&bad).is_err());
 
-    let production_code = extract_production_code(source);
-    let prod_from_bytes = production_code.matches("rkyv::from_bytes").count();
-    let prod_check_archived = production_code.matches("check_archived_root").count();
-
-    assert!(
-        prod_from_bytes + prod_check_archived >= 3,
-        "REMEDIATION H2 VERIFIED: reader.rs must use checked rkyv deserialization on all recovery paths. \
-         Found {} checked calls.",
-        prod_from_bytes + prod_check_archived
-    );
+    let mut meta = MetaIndex::new();
+    let bloom = bloomfilter::Bloom::<ChunkHash>::new_for_fp_rate(128, 0.01).unwrap();
+    meta.set_bloom_filter(era_index::serialize_bloom(&bloom).unwrap())
+        .unwrap();
+    let reader = era_index::IndexReader::open(meta).unwrap();
+    assert_eq!(reader.meta_page_count(), 0);
 }
 
 // ============================================================================
@@ -652,21 +641,14 @@ fn test_m4_lib_zero_copy_claim_vs_reality() {
         "Module doc claims zero-copy / check_archived_root"
     );
 
-    let store_source = include_str!("../src/store.rs");
-    let reader_source = include_str!("../src/reader.rs");
-
-    let store_prod = extract_production_code(store_source);
-    let reader_prod = extract_production_code(reader_source);
-
-    assert!(
-        store_prod.contains("check_archived_root")
-            || store_prod.contains("rkyv::from_bytes::<IndexEntry"),
-        "REMEDIATION M4 VERIFIED: store.rs must use checked rkyv deserialization"
-    );
-    assert!(
-        reader_prod.contains("check_archived_root") || reader_prod.contains("rkyv::from_bytes"),
-        "REMEDIATION M4 VERIFIED: reader.rs must use checked rkyv deserialization"
-    );
+    // Verify both store roundtrip and checked deserialization reject corrupted payloads.
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("m4_roundtrip.redb");
+    let mut store = IndexStore::create(&db_path, 1024).unwrap();
+    let entry = make_entry(1);
+    store.insert(&entry).unwrap();
+    assert_eq!(store.get(&test_hash(1)).unwrap(), Some(entry));
+    assert!(era_index::BloomFilterData::from_bytes(&[0u8; 32]).is_err());
 }
 
 // ============================================================================

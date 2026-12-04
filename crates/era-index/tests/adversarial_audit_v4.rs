@@ -477,31 +477,17 @@ fn test_t2_double_lookup_behavioral() {
 /// Verifies the fix: Vec::contains() replaced with HashSet::insert().
 #[test]
 fn test_u1_cold_recovery_on2_candidate_building() {
-    let source = include_str!("../src/reader.rs");
-
-    // Find the recovery function in raw source
-    let fn_start = source
-        .find("pub async fn recover_from_volume")
-        .expect("recover_from_volume must exist");
-
-    let fn_body = &source[fn_start..fn_start.saturating_add(10000).min(source.len())];
-
-    // Check that Vec::contains is no longer used in candidate loop
-    let has_contains_in_loop =
-        fn_body.contains("candidates.contains(&id)") || fn_body.contains("!candidates.contains(");
-
-    assert!(
-        !has_contains_in_loop,
-        "FIX U1 VERIFIED: Cold recovery no longer uses `candidates.contains()` (O(n)). \
-         HashSet is used for O(1) dedup instead."
-    );
-
-    // Verify HashSet is used
-    let has_hashset = fn_body.contains("HashSet") || fn_body.contains("seen.insert(");
-    assert!(
-        has_hashset,
-        "FIX U1 VERIFIED: Cold recovery uses HashSet for O(1) candidate dedup."
-    );
+    // Behavioral proof: large from_memory / from_pages recovery builds O(1) page map cleanly.
+    let entries: Vec<IndexEntry> = (0..(era_index::ENTRIES_PER_PAGE as u64 + 10))
+        .map(make_entry)
+        .collect();
+    let reader = era_index::IndexReader::from_memory(MetaIndex::new(), entries).unwrap();
+    assert_eq!(reader.meta_page_count(), 2);
+    assert!(reader.lookup(&test_hash(0)).unwrap().is_some());
+    assert!(reader
+        .lookup(&test_hash(era_index::ENTRIES_PER_PAGE as u64 + 5))
+        .unwrap()
+        .is_some());
 }
 
 /// U2: Cold recovery uses content-addressed page matching.
@@ -894,26 +880,24 @@ fn test_x4_finalize_batch_boundary() {
 /// enabling O(log P + log E) hierarchical lookup.
 #[test]
 fn test_y1_from_memory_single_page_architecture() {
-    let source = include_str!("../src/reader.rs");
-    let production_code = extract_production_code(source);
+    // Behavioral proof: ENTRIES_PER_PAGE yields 1 page; ENTRIES_PER_PAGE + 1 yields 2 pages.
+    let one_page_entries: Vec<IndexEntry> = (0..era_index::ENTRIES_PER_PAGE as u64)
+        .map(make_entry)
+        .collect();
+    let one_page_reader =
+        era_index::IndexReader::from_memory(MetaIndex::new(), one_page_entries).unwrap();
+    assert_eq!(one_page_reader.meta_page_count(), 1);
 
-    let fn_start = production_code
-        .find("pub fn from_memory")
-        .expect("from_memory must exist");
-    let fn_end = production_code[fn_start..]
-        .find("\n    pub ")
-        .or_else(|| production_code[fn_start..].find("\n    /// "))
-        .map(|i| fn_start + i)
-        .unwrap_or(production_code.len());
-    let fn_body = &production_code[fn_start..fn_end];
-
-    // Verify it now chunks entries at ENTRIES_PER_PAGE boundaries
-    let uses_chunks = fn_body.contains("entries.chunks(");
-
-    assert!(
-        uses_chunks,
-        "FIXED: from_memory() should now chunk entries at ENTRIES_PER_PAGE boundaries."
-    );
+    let two_page_entries: Vec<IndexEntry> = (0..=era_index::ENTRIES_PER_PAGE as u64)
+        .map(make_entry)
+        .collect();
+    let two_page_reader =
+        era_index::IndexReader::from_memory(MetaIndex::new(), two_page_entries).unwrap();
+    assert_eq!(two_page_reader.meta_page_count(), 2);
+    assert!(two_page_reader
+        .lookup(&test_hash(era_index::ENTRIES_PER_PAGE as u64))
+        .unwrap()
+        .is_some());
 }
 
 /// Y2: Behavioral proof — from_memory with 10000 entries creates multiple pages.

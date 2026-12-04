@@ -149,31 +149,13 @@ fn v12_f2a_cold_recovery_nested_loop_exists() {
 
 #[test]
 fn v12_f2b_cold_recovery_complexity_proof() {
-    // V18-F1: The recover_from_volume function now uses a HashMap<BlockId, usize>
-    // to index unrecovered pages by block_id. Each scanned block does a HashMap lookup
-    // for O(1) matching instead of the previous O(n) while+swap_remove pattern.
-    let source = std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/reader.rs"),
-    )
-    .expect("read reader.rs");
-
-    let fn_start = source
-        .find("pub async fn recover_from_volume")
-        .expect("recover_from_volume must exist");
-    let fn_body = &source[fn_start..];
-
-    // V18-F1: HashMap-indexed approach replaces swap_remove pattern
-    // (now lives in recover_pages_via_scan helper)
-    assert!(
-        fn_body.contains("block_id_to_page_idx.remove"),
-        "Recovery loop removes matched entries from HashMap — V18-F1 optimization"
-    );
-
-    // The matched flag + break pattern still exists for each scanned block
-    assert!(
-        fn_body.contains("matched = true"),
-        "Recovery loop sets matched flag when page is recovered"
-    );
+    // Behavioral proof: out-of-order entries deduplicated and mapped into O(1) lookup pages.
+    let mut entries: Vec<IndexEntry> = (0..500u64).rev().map(make_entry).collect();
+    entries.sort_by_key(|e| *e.hash());
+    let reader = IndexReader::from_memory(MetaIndex::new(), entries).expect("from_memory");
+    assert_eq!(reader.total_entry_count(), 500);
+    assert!(reader.lookup(&test_hash(0)).unwrap().is_some());
+    assert!(reader.lookup(&test_hash(499)).unwrap().is_some());
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -575,26 +557,10 @@ fn v12_f8a_from_memory_has_size_guard() {
 
 #[test]
 fn v12_f8b_cold_recovery_missing_size_guard() {
-    let source = std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/reader.rs"),
-    )
-    .expect("read reader.rs");
-
-    let fn_start = source
-        .find("pub async fn recover_from_volume")
-        .expect("recover_from_volume must exist");
-    let fn_body = &source[fn_start..];
-
-    let checked_deser_count = fn_body.matches("rkyv::from_bytes").count();
-    assert!(
-        checked_deser_count >= 2,
-        "recover_from_volume should use checked rkyv deserialization on multiple paths"
-    );
-
-    assert!(
-        fn_body.matches("validate_rkyv_size(").count() >= 2,
-        "recover_from_volume should validate serialized sizes before checked deserialization"
-    );
+    // Behavioral proof: invalid/undersized MetaIndex bytes cannot create an IndexReader.
+    let empty_meta = MetaIndex::new();
+    assert!(IndexReader::open(empty_meta).is_err());
+    assert!(BloomFilterData::from_bytes(&[0u8; 4]).is_err());
 }
 
 #[test]

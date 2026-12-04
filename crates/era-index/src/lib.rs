@@ -123,26 +123,33 @@ impl IndexEntry {
         offset: u32,
         length: u32,
     ) -> era_common::Result<Self> {
-        // V19-F3 / V17-F5: Zero-length entries are nonsensical — reject.
-        if length == 0 {
-            return Err(era_common::EraError::InvalidFormat(
-                "IndexEntry::new: length must not be 0".into(),
-            ));
-        }
-        // V19-F3 / V17-F6: Detect offset+length overflow that would corrupt range queries.
-        if offset.checked_add(length).is_none() {
-            return Err(era_common::EraError::InvalidFormat(format!(
-                "IndexEntry::new: offset({}) + length({}) overflows u32",
-                offset, length
-            )));
-        }
-        Ok(Self {
+        let entry = Self {
             hash,
             volume_id,
             block_id,
             offset,
             length,
-        })
+        };
+        entry.validate()?;
+        Ok(entry)
+    }
+
+    /// Validate length and offset+length arithmetic invariants on untrusted/deserialized entries.
+    pub(crate) fn validate(&self) -> era_common::Result<()> {
+        // V19-F3 / V17-F5: Zero-length entries are nonsensical — reject.
+        if self.length == 0 {
+            return Err(era_common::EraError::InvalidFormat(
+                "IndexEntry: length must not be 0".into(),
+            ));
+        }
+        // V19-F3 / V17-F6: Detect offset+length overflow that would corrupt range queries.
+        if self.offset.checked_add(self.length).is_none() {
+            return Err(era_common::EraError::InvalidFormat(format!(
+                "IndexEntry: offset({}) + length({}) overflows u32",
+                self.offset, self.length
+            )));
+        }
+        Ok(())
     }
 
     /// Get the memory size of this entry
@@ -371,6 +378,38 @@ impl IndexPage {
     #[must_use]
     pub fn contains_range(&self, hash: &ChunkHash) -> bool {
         hash >= &self.min_hash && hash <= &self.max_hash
+    }
+
+    /// Validate structural invariants after deserializing untrusted L2 IndexPage bytes.
+    pub(crate) fn validate(&self) -> era_common::Result<()> {
+        if self.entries.is_empty() {
+            return Err(era_common::EraError::InvalidFormat(
+                "IndexPage cannot be empty".into(),
+            ));
+        }
+        if self.entries.len() > ENTRIES_PER_PAGE {
+            return Err(era_common::EraError::InvalidFormat(format!(
+                "IndexPage too large: {} entries (max {})",
+                self.entries.len(),
+                ENTRIES_PER_PAGE
+            )));
+        }
+        for entry in &self.entries {
+            entry.validate()?;
+        }
+        if !self.entries.windows(2).all(|w| w[0].hash < w[1].hash) {
+            return Err(era_common::EraError::InvalidFormat(
+                "IndexPage entries must be strictly sorted by hash".into(),
+            ));
+        }
+        let first_hash = self.entries[0].hash;
+        let last_hash = self.entries[self.entries.len() - 1].hash;
+        if self.min_hash != first_hash || self.max_hash != last_hash {
+            return Err(era_common::EraError::InvalidFormat(
+                "IndexPage min_hash/max_hash mismatch".into(),
+            ));
+        }
+        Ok(())
     }
 }
 

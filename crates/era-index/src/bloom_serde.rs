@@ -13,6 +13,8 @@ use std::hash::Hash;
 /// Maximum allowed bloom data size in bytes (128 MiB). Used by both
 /// `from_bytes()` and `validate_archived()` to reject oversized bitmaps.
 const MAX_BLOOM_DATA_SIZE: usize = 128 * 1024 * 1024;
+/// Upper bound on serialized rkyv wrapper length before copying into aligned buffer.
+const MAX_SERIALIZED_BLOOM_ENVELOPE: usize = MAX_BLOOM_DATA_SIZE + 1024;
 
 /// Serializable representation of a Bloom filter
 ///
@@ -36,6 +38,12 @@ impl BloomFilterData {
     ///
     /// Checks that data is not empty and within size limits.
     fn validate(&self) -> Result<()> {
+        if self.version != 2 {
+            return Err(EraError::IndexError(format!(
+                "unsupported bloom filter version: {}",
+                self.version
+            )));
+        }
         if self.data.is_empty() {
             return Err(EraError::IndexError(
                 "BloomFilterData: data is empty".into(),
@@ -103,10 +111,22 @@ impl BloomFilterData {
 
     /// Deserialize from bytes using rkyv (check_archived_root + deserialize).
     ///
-    /// Validates the schema version on the archived (zero-copy) view
-    /// BEFORE performing the full deserialization.
+    /// Validates payload length BEFORE copying into an aligned buffer and checks
+    /// schema version & data bounds on the archived view BEFORE full deserialization.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
-        let archived = rkyv::access::<rkyv::Archived<Self>, rkyv::rancor::Error>(bytes)
+        if bytes.is_empty() {
+            return Err(EraError::IndexError("bloom data empty (pre-deser)".into()));
+        }
+        if bytes.len() > MAX_SERIALIZED_BLOOM_ENVELOPE {
+            return Err(EraError::IndexError(format!(
+                "serialized bloom payload too large: {} B (max {})",
+                bytes.len(),
+                MAX_SERIALIZED_BLOOM_ENVELOPE
+            )));
+        }
+        let mut aligned = rkyv::util::AlignedVec::<16>::with_capacity(bytes.len());
+        aligned.extend_from_slice(bytes);
+        let archived = rkyv::access::<rkyv::Archived<Self>, rkyv::rancor::Error>(&aligned)
             .map_err(|e| EraError::Deserialization(e.to_string()))?;
         // Version check: accept version 2 (bloomfilter v3 format)
         if archived.version != 2 {
