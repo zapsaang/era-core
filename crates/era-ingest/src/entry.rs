@@ -175,7 +175,16 @@ impl FileEntry {
         relative_to: &std::path::Path,
     ) -> std::io::Result<Self> {
         let metadata = std::fs::symlink_metadata(path)?;
-        let relative_path = path.strip_prefix(relative_to).unwrap_or(path).to_path_buf();
+        let rel = path.strip_prefix(relative_to).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "path {} is outside archive root {}",
+                    path.display(),
+                    relative_to.display()
+                ),
+            )
+        })?;
 
         let ft = metadata.file_type();
         let file_type = if ft.is_file() {
@@ -189,6 +198,17 @@ impl FileEntry {
                 std::io::ErrorKind::InvalidInput,
                 format!("unsupported special file type: {}", path.display()),
             ));
+        };
+
+        let relative_path = if rel.as_os_str().is_empty() && file_type == FileType::File {
+            path.file_name().map(PathBuf::from).ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("single-file path has no filename: {}", path.display()),
+                )
+            })?
+        } else {
+            rel.to_path_buf()
         };
 
         #[cfg(unix)]
@@ -377,14 +397,14 @@ impl Catalog {
         self.entries.push(entry);
         match file_type {
             FileType::File => {
-                self.total_size += size;
-                self.file_count += 1;
+                self.total_size = self.total_size.saturating_add(size);
+                self.file_count = self.file_count.saturating_add(1);
             }
             FileType::Directory => {
-                self.dir_count += 1;
+                self.dir_count = self.dir_count.saturating_add(1);
             }
             FileType::Symlink => {
-                self.file_count += 1;
+                self.file_count = self.file_count.saturating_add(1);
             }
         }
     }
@@ -479,5 +499,29 @@ impl TryFrom<ProtoCatalog> for Catalog {
 impl Default for Catalog {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn r4_m20_from_path_rejects_outside_root_and_catalog_add_no_overflow() {
+        let dir_a = tempfile::TempDir::new().unwrap();
+        let dir_b = tempfile::TempDir::new().unwrap();
+        let file = dir_a.path().join("outside.txt");
+        std::fs::write(&file, b"hello").unwrap();
+
+        assert!(
+            FileEntry::from_path(&file, dir_b.path()).is_err(),
+            "FileEntry::from_path outside relative_to must fail rather than leak host path"
+        );
+
+        let mut catalog = Catalog::new();
+        catalog.add(FileEntry::file(PathBuf::from("big"), u64::MAX));
+        catalog.add(FileEntry::file(PathBuf::from("one"), 1));
+        assert_eq!(catalog.total_size, u64::MAX);
+        assert_eq!(catalog.file_count, 2);
     }
 }

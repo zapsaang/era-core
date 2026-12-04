@@ -876,6 +876,7 @@ dependencies = [
  "futures",
  "glob",
  "ignore",
+ "libc",
  "prost",
  "rkyv",
  "serde",

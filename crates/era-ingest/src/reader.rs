@@ -94,18 +94,25 @@ impl DirectoryScanner {
                     }
                 };
 
-                // Skip root directory itself if desired, or include it?
-                // Usually archive includes content of the root.
+                // Skip the root directory itself so we never emit an empty relative path entry.
                 if entry.path() == self.options.root {
-                    // We generally don't archive the root folder as an entry unless asked.
-                    // But for proper restoration of root permissions, we might want it.
-                    // Let's include it.
+                    return None;
                 }
 
                 let path = entry.path();
+                let Ok(rel_path) = path.strip_prefix(&self.options.root) else {
+                    return Some(Err(EraError::Io(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!(
+                            "scanned path {} escaped root {}",
+                            path.display(),
+                            self.options.root.display()
+                        ),
+                    ))));
+                };
 
-                // Skip if filtering rules apply
-                if !self.should_include(path) {
+                // Match globs against the relative path (never exposing host parent components).
+                if !self.should_include(rel_path) {
                     return None;
                 }
 
@@ -117,64 +124,123 @@ impl DirectoryScanner {
             })
     }
 
-    /// Check if a path should be included based on globs
-    fn should_include(&self, path: &Path) -> bool {
+    /// Check if a relative path should be included based on globs.
+    fn should_include(&self, rel_path: &Path) -> bool {
+        let dotted = Path::new(".").join(rel_path);
         // If includes are specified, path must match at least one
         if !self.include_globs.is_empty() {
-            let mut matched = false;
-            for pattern in &self.include_globs {
-                if pattern.matches_path(path) {
-                    matched = true;
-                    break;
-                }
-            }
+            let matched = self
+                .include_globs
+                .iter()
+                .any(|p| p.matches_path(rel_path) || p.matches_path(&dotted));
             if !matched {
                 return false;
             }
         }
 
         // Must not match any excludes
-        for pattern in &self.exclude_globs {
-            if pattern.matches_path(path) {
-                return false;
-            }
-        }
-
-        true
+        !self
+            .exclude_globs
+            .iter()
+            .any(|p| p.matches_path(rel_path) || p.matches_path(&dotted))
     }
 
     /// Create a FileEntry with full metadata
     fn create_file_entry(&self, path: &Path) -> Result<FileEntry> {
-        // Basic metadata from FileEntry::from_path
+        // Basic metadata from FileEntry::from_path (using symlink_metadata)
         let mut entry = FileEntry::from_path(path, &self.options.root).map_err(EraError::Io)?;
 
-        // Skip xattrs/ACLs for symlinks: getfacl/xattr follow symlink targets on some platforms.
-        if entry.file_type != FileType::Symlink {
-            if self.options.extract_xattrs {
-                entry.xattrs = self.extract_xattrs(path);
+        // Skip xattrs/ACLs for symlinks and eliminate symlink-swap TOCTOU via FD-pinned extraction on Unix.
+        if entry.file_type != FileType::Symlink
+            && (self.options.extract_xattrs || self.options.extract_acls)
+        {
+            #[cfg(unix)]
+            {
+                self.extract_unix_metadata_pinned(path, &mut entry);
             }
-
-            if self.options.extract_acls {
-                entry.acl = self.extract_acls(path);
+            #[cfg(not(unix))]
+            {
+                if self.options.extract_xattrs {
+                    entry.xattrs = self.extract_xattrs(path);
+                }
+                if self.options.extract_acls {
+                    entry.acl = self.extract_acls(path);
+                }
             }
         }
-
-        // Special handling for directories:
-        // "Generate DirEntry structure as special small files injected into data stream"
-        // If it's a directory, we can potentially add a "content block" that lists children.
-        // For now, the FileEntry itself identifies it as a directory.
-        // If we want to inject it as a "data stream", we would generate a chunk for it.
-        // But FileEntry has `chunks`.
 
         Ok(entry)
     }
 
+    #[cfg(unix)]
+    fn extract_unix_metadata_pinned(&self, path: &Path, entry: &mut FileEntry) {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let Ok(lmeta) = std::fs::symlink_metadata(path) else {
+            return;
+        };
+        if lmeta.file_type().is_symlink() {
+            return;
+        }
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        let flags = libc::O_NOFOLLOW
+            | libc::O_NONBLOCK
+            | if entry.file_type == FileType::Directory {
+                libc::O_DIRECTORY
+            } else {
+                0
+            };
+        opts.custom_flags(flags);
+        let Ok(file) = opts.open(path) else {
+            return;
+        };
+        let Ok(fmeta) = file.metadata() else {
+            return;
+        };
+        if fmeta.dev() != lmeta.dev() || fmeta.ino() != lmeta.ino() {
+            return;
+        }
+
+        if self.options.extract_xattrs {
+            use xattr::FileExt;
+            let mut xattrs = BTreeMap::new();
+            if let Ok(iter) = file.list_xattr() {
+                for name in iter {
+                    if let Some(name_str) = name.to_str() {
+                        if let Ok(Some(val)) = file.get_xattr(name_str) {
+                            xattrs.insert(name_str.to_string(), val);
+                        }
+                    }
+                }
+            }
+            entry.xattrs = xattrs;
+        }
+
+        if self.options.extract_acls {
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::fd::AsRawFd;
+                let fd_path = PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
+                entry.acl = self.extract_acls(&fd_path);
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let acl = self.extract_acls(path);
+                if let Ok(post_lmeta) = std::fs::symlink_metadata(path) {
+                    if post_lmeta.dev() == fmeta.dev() && post_lmeta.ino() == fmeta.ino() {
+                        entry.acl = acl;
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
     fn extract_xattrs(&self, path: &Path) -> BTreeMap<String, Vec<u8>> {
         let mut xattrs = BTreeMap::new();
         if let Ok(iter) = xattr::list(path) {
             for name in iter {
                 if let Some(name_str) = name.to_str() {
-                    // Filter system xattrs if needed?
                     if let Ok(Some(val)) = xattr::get(path, name_str) {
                         xattrs.insert(name_str.to_string(), val);
                     }
@@ -189,7 +255,6 @@ impl DirectoryScanner {
         use crate::acl::AclData;
         use exacl::{getfacl, AclOption};
 
-        // Use getfacl which is the high-level API for exacl
         match getfacl(path, AclOption::ACCESS_ACL) {
             Ok(entries) => {
                 if entries.is_empty() {
@@ -200,6 +265,26 @@ impl DirectoryScanner {
             Err(_) => None,
         }
     }
+}
+
+/// Open a regular file safely without following symlinks or blocking on FIFOs/devices.
+pub(crate) fn open_regular_file_std(path: &Path) -> std::io::Result<(std::fs::File, u64)> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = opts.open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("not a regular file: {}", path.display()),
+        ));
+    }
+    Ok((file, metadata.len()))
 }
 
 /// Reader for ingesting files
@@ -260,22 +345,12 @@ impl FileReader {
     /// Note: Hashing is offloaded to a blocking thread to avoid blocking
     /// the async runtime with CPU-intensive work.
     async fn open_regular_file(path: &Path) -> Result<(File, u64)> {
-        let pre_meta = tokio::fs::metadata(path).await.map_err(EraError::Io)?;
-        if !pre_meta.is_file() {
-            return Err(EraError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("not a regular file: {}", path.display()),
-            )));
-        }
-        let file = File::open(path).await.map_err(EraError::Io)?;
-        let metadata = file.metadata().await.map_err(EraError::Io)?;
-        if !metadata.is_file() {
-            return Err(EraError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("not a regular file: {}", path.display()),
-            )));
-        }
-        Ok((file, metadata.len()))
+        let owned = path.to_path_buf();
+        let (std_file, len) = tokio::task::spawn_blocking(move || open_regular_file_std(&owned))
+            .await
+            .map_err(|e| EraError::AsyncError(format!("Open task failed: {e}")))?
+            .map_err(EraError::Io)?;
+        Ok((File::from_std(std_file), len))
     }
 
     async fn read_opened_bytes(&self, file: File, file_len: u64) -> Result<Vec<u8>> {
@@ -363,16 +438,17 @@ impl FileReader {
         .map_err(|e| EraError::AsyncError(format!("Chunking task failed: {}", e)))?
     }
 
-    /// Read a file and compute its hash without loading all data at once
+    /// Read and hash a regular file in streaming fashion without loading all data into memory.
     ///
-    /// Note: Hashing is offloaded to a blocking thread.
+    /// Note: I/O and hashing are offloaded to a blocking thread.
     pub async fn hash_file(&self, path: &Path) -> Result<ChunkHash> {
-        let bytes = self.read_bytes(path).await?;
-
-        // Offload CPU-bound hashing to blocking thread
-        tokio::task::spawn_blocking(move || era_crypto::hash(&bytes))
-            .await
-            .map_err(|e| EraError::AsyncError(format!("Hash task failed: {}", e)))
+        let owned = path.to_path_buf();
+        tokio::task::spawn_blocking(move || -> Result<ChunkHash> {
+            let (file, _) = open_regular_file_std(&owned).map_err(EraError::Io)?;
+            era_crypto::hash_reader(file).map_err(EraError::Io)
+        })
+        .await
+        .map_err(|e| EraError::AsyncError(format!("Hash task failed: {e}")))?
     }
 
     /// Read file contents into memory
@@ -522,5 +598,94 @@ mod scanner_tests {
             .expect("symlink entry");
         assert!(sym_entry.acl.is_none());
         assert!(sym_entry.xattrs.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn r4_h04_reader_and_chunker_reject_symlinks_and_nonblocking_fifo() {
+        use std::time::Duration;
+
+        let temp = TempDir::new().unwrap();
+        let target = temp.path().join("real.txt");
+        std::fs::write(&target, b"secret target bytes").unwrap();
+
+        let sym = temp.path().join("link.txt");
+        std::os::unix::fs::symlink(&target, &sym).unwrap();
+
+        let reader = FileReader::new();
+        assert!(
+            reader.read_file(&sym).await.is_err(),
+            "FileReader::read_file must reject symlink via O_NOFOLLOW"
+        );
+        assert!(
+            reader.hash_file(&sym).await.is_err(),
+            "FileReader::hash_file must reject symlink via O_NOFOLLOW"
+        );
+        let chunker = Chunker::default_config();
+        assert!(
+            chunker.chunk_file(&sym).await.is_err(),
+            "Chunker::chunk_file must reject symlink via O_NOFOLLOW"
+        );
+
+        let fifo = temp.path().join("pipe.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo command failed");
+        assert!(status.success(), "mkfifo failed with status {status}");
+
+        let read_res = tokio::time::timeout(Duration::from_millis(500), reader.read_file(&fifo))
+            .await
+            .expect("FileReader::read_file timed out on FIFO (missing O_NONBLOCK)");
+        assert!(read_res.is_err(), "FileReader must reject FIFO");
+
+        let chunk_res = tokio::time::timeout(Duration::from_millis(500), chunker.chunk_file(&fifo))
+            .await
+            .expect("Chunker::chunk_file timed out on FIFO");
+        assert!(chunk_res.is_err(), "Chunker must reject FIFO");
+    }
+
+    #[test]
+    fn r4_m20_scanner_skips_empty_root_and_matches_globs_rel_only() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().join("archive_root_marker");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("README.md"), b"hi").unwrap();
+        std::fs::create_dir(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub/nested.md"), b"nested").unwrap();
+
+        let rel_scanner = DirectoryScanner::new(ScanOptions {
+            root: root.clone(),
+            include_patterns: vec!["**/*.md".to_string()],
+            exclude_patterns: vec![],
+            extract_xattrs: false,
+            extract_acls: false,
+        })
+        .unwrap();
+        let rel_entries: Vec<FileEntry> = rel_scanner.scan().map(|r| r.unwrap()).collect();
+        assert!(
+            !rel_entries.iter().any(|e| e.path.as_os_str().is_empty()),
+            "DirectoryScanner must not emit empty root entry"
+        );
+        assert!(rel_entries.iter().any(|e| e.path == Path::new("README.md")));
+        assert!(rel_entries
+            .iter()
+            .any(|e| e.path == Path::new("sub/nested.md")));
+
+        // Host parent directory component must NEVER match relative include patterns.
+        let host_glob_scanner = DirectoryScanner::new(ScanOptions {
+            root: root.clone(),
+            include_patterns: vec!["**/archive_root_marker/**".to_string()],
+            exclude_patterns: vec![],
+            extract_xattrs: false,
+            extract_acls: false,
+        })
+        .unwrap();
+        let leaked: Vec<FileEntry> = host_glob_scanner.scan().map(|r| r.unwrap()).collect();
+        assert!(
+            leaked.is_empty(),
+            "host path outside root matched relative glob: {:?}",
+            leaked.iter().map(|e| &e.path).collect::<Vec<_>>()
+        );
     }
 }

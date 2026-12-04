@@ -177,9 +177,21 @@ impl AclData {
             .map(|v| v.to_vec())
     }
 
-    /// Deserialize from bytes using rkyv
+    /// Deserialize from bytes using rkyv with size bounds and alignment normalization.
     pub fn from_bytes(data: &[u8]) -> Option<Self> {
-        rkyv::from_bytes::<Self, rkyv::rancor::Error>(data).ok()
+        const MAX_ACL_BYTES: usize = 64 * 1024;
+        const MAX_ACL_ENTRIES: usize = 1024;
+
+        if data.is_empty() || data.len() > MAX_ACL_BYTES {
+            return None;
+        }
+        let mut aligned = rkyv::util::AlignedVec::<16>::with_capacity(data.len());
+        aligned.extend_from_slice(data);
+        let acl = rkyv::from_bytes::<Self, rkyv::rancor::Error>(&aligned).ok()?;
+        if acl.entries.len() > MAX_ACL_ENTRIES {
+            return None;
+        }
+        Some(acl)
     }
 }
 
@@ -222,5 +234,34 @@ mod tests {
         assert_eq!(restored.entries.len(), 2);
         assert_eq!(restored.entries[0].name, "testuser");
         assert_eq!(restored.entries[1].name, "testgroup");
+    }
+
+    #[test]
+    fn r4_m20_acl_from_bytes_handles_unaligned_slice_and_bounds() {
+        let acl_data = AclData {
+            entries: vec![AclEntry {
+                kind: AclEntryKind::User,
+                name: "alice".to_string(),
+                perms: AclPerms {
+                    read: true,
+                    write: false,
+                    execute: true,
+                },
+                flags: AclFlags { bits: 0 },
+                allow: true,
+            }],
+        };
+        let bytes = acl_data.to_bytes().unwrap();
+        let mut unaligned = vec![0xAAu8];
+        unaligned.extend_from_slice(&bytes);
+        let decoded = AclData::from_bytes(&unaligned[1..])
+            .expect("AclData::from_bytes must succeed on unaligned slice");
+        assert_eq!(decoded.entries.len(), 1);
+        assert_eq!(decoded.entries[0].name, "alice");
+
+        assert!(
+            AclData::from_bytes(&vec![0u8; 65_537]).is_none(),
+            "oversized ACL payload must be rejected"
+        );
     }
 }

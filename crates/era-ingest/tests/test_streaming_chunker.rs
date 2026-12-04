@@ -6,17 +6,19 @@ use std::io::Cursor;
 
 #[tokio::test]
 async fn test_streaming_chunker_directly() {
-    // Create 1MB of TRULY random data
+    // Create 1MB of deterministic high-entropy (incompressible) pseudo-random data via SplitMix64.
     let data_size = 1024 * 1024;
-    let mut data = vec![0u8; data_size];
-
-    // Use /dev/urandom for true randomness (incompressible and proper entropy)
-    use std::fs::File;
-    use std::io::Read;
-    let mut urandom = File::open("/dev/urandom").expect("Failed to open /dev/urandom");
-    urandom
-        .read_exact(&mut data)
-        .expect("Failed to read random data");
+    let mut data = Vec::with_capacity(data_size);
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+    while data.len() < data_size {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        data.extend_from_slice(&z.to_le_bytes());
+    }
+    data.truncate(data_size);
 
     println!("\nDirect StreamingChunker Test");
     println!("Data size: {:.2} MB", data_size as f64 / 1024.0 / 1024.0);

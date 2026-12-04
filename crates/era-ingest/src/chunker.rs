@@ -112,14 +112,23 @@ impl Chunker {
         .map_err(|e| era_common::EraError::AsyncError(format!("Chunking task failed: {}", e)))?
     }
 
-    /// Chunk a file into UniqueChunks
-    ///
-    /// Reads the entire file into memory first. For very large files,
-    /// consider using streaming chunking.
+    /// Chunk a regular file into UniqueChunks without following symlinks or blocking the async runtime.
     pub async fn chunk_file(&self, path: &std::path::Path) -> Result<Vec<UniqueChunk>> {
         self.config.validate()?;
-        let data = tokio::fs::read(path).await?;
-        Ok(self.chunk_all(&data))
+        let owned = path.to_path_buf();
+        let config = self.config.clone();
+        tokio::task::spawn_blocking(move || -> Result<Vec<UniqueChunk>> {
+            use std::io::Read;
+            let (mut file, _) =
+                crate::reader::open_regular_file_std(&owned).map_err(era_common::EraError::Io)?;
+            let mut data = Vec::new();
+            file.read_to_end(&mut data)
+                .map_err(era_common::EraError::Io)?;
+            let chunker = Chunker::try_new(config)?;
+            Ok(chunker.chunk_all(&data))
+        })
+        .await
+        .map_err(|e| era_common::EraError::AsyncError(format!("Chunking task failed: {e}")))?
     }
 }
 
