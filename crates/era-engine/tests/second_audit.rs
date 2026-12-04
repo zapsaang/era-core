@@ -478,11 +478,15 @@ fn nv3b_reader_shares_not_zeroized() {
     let threshold_section = source[unlock_fn..]
         .find("AccessPolicy::Threshold(t)")
         .expect("Threshold handling must exist");
-    let threshold_body =
-        &source[unlock_fn + threshold_section..unlock_fn + threshold_section + 1000];
+    let threshold_rest = &source[unlock_fn + threshold_section..];
+    let threshold_end = threshold_rest
+        .find("let session = era_crypto::KeySession")
+        .expect("session creation must follow Threshold handling");
+    let threshold_body = &threshold_rest[..threshold_end];
 
     // Check if shares are zeroized
-    let has_shares_zeroize = threshold_body.contains("shares.zeroize()")
+    let has_shares_zeroize = threshold_body.contains("Vec<Zeroizing<")
+        || threshold_body.contains("shares.zeroize()")
         || threshold_body.contains("shares.iter_mut().for_each")
         || threshold_body.contains("share.zeroize()");
 

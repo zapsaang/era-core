@@ -115,7 +115,10 @@ pub struct RecoveryManager {
 impl RecoveryManager {
     /// Analyze the recovery situation for an archive
     pub async fn analyze(archive_path: &Path) -> Result<RecoveryStatus> {
-        let archive_exists = tokio::fs::try_exists(archive_path).await?;
+        let archive_exists = match tokio::fs::symlink_metadata(archive_path).await {
+            Ok(meta) => meta.file_type().is_file(),
+            Err(_) => false,
+        };
         let checkpoint_hit = if archive_exists {
             CheckpointManager::find_checkpoint_volume(archive_path).await?
         } else {
@@ -134,11 +137,21 @@ impl RecoveryManager {
             });
         };
 
-        let vol0_finalized = CheckpointManager::read_volume_footer(archive_path.to_path_buf())
-            .await?
-            .is_some_and(|f| f.has_manifest() || f.has_catalog_location());
-        let is_finalized =
-            ckpt_footer.has_manifest() || ckpt_footer.has_catalog_location() || vol0_finalized;
+        let archive_path_owned = archive_path.to_path_buf();
+        let any_volume_finalized = tokio::task::spawn_blocking(move || -> bool {
+            CheckpointManager::discover_archive_volumes_sync(&archive_path_owned)
+                .into_iter()
+                .any(|vol_path| {
+                    CheckpointManager::read_volume_footer_sync(&vol_path)
+                        .is_some_and(|f| f.has_manifest() || f.has_catalog_location())
+                })
+        })
+        .await
+        .map_err(|e| EraError::AsyncError(format!("analyze finalization check failed: {e}")))?;
+
+        let is_finalized = ckpt_footer.has_manifest()
+            || ckpt_footer.has_catalog_location()
+            || any_volume_finalized;
         let bytes_written = ckpt_footer.data_end_offset();
 
         debug!(
@@ -180,8 +193,11 @@ impl RecoveryManager {
     /// Does NOT decrypt the checkpoint (`can_recover()` remains `false` until
     /// `load_checkpoint()` / `open*()` succeeds).
     pub async fn new(archive_path: &Path) -> Result<Self> {
-        let has_ckpt = tokio::fs::try_exists(archive_path).await?
-            && volume_has_checkpoint(archive_path).await?;
+        let is_regular = match tokio::fs::symlink_metadata(archive_path).await {
+            Ok(meta) => meta.file_type().is_file(),
+            Err(_) => false,
+        };
+        let has_ckpt = is_regular && volume_has_checkpoint(archive_path).await?;
         let checkpoint_volume = if has_ckpt {
             CheckpointManager::find_checkpoint_volume(archive_path)
                 .await?
@@ -597,6 +613,15 @@ impl RecoverableWriter {
             ));
         }
 
+        if let Ok(meta) = tokio::fs::symlink_metadata(archive_path).await {
+            if !meta.file_type().is_file() {
+                return Err(EraError::InvalidFormat(format!(
+                    "Refusing non-regular or symlink archive path: {}",
+                    archive_path.display()
+                )));
+            }
+        }
+
         // Determine whether to use existing checkpoint or create new
         let checkpoint = match options.strategy {
             RecoveryStrategy::StartFresh => {
@@ -606,8 +631,15 @@ impl RecoverableWriter {
                         "Starting fresh, deleting existing checkpoint for {:?}",
                         archive_path.display()
                     );
-                    let old = CheckpointManager::load_or_create(archive_path)?;
-                    old.delete()?;
+                    let archive_path_owned = archive_path.to_path_buf();
+                    tokio::task::spawn_blocking(move || -> Result<()> {
+                        let old = CheckpointManager::load_or_create(&archive_path_owned)?;
+                        old.delete()
+                    })
+                    .await
+                    .map_err(|e| {
+                        EraError::AsyncError(format!("checkpoint delete task failed: {e}"))
+                    })??;
                 }
                 CheckpointManager::new(archive_path)
             }
@@ -929,6 +961,47 @@ mod tests {
         assert!(
             msg.contains("cancel"),
             "expected cancellation error message, got: {msg}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn r4_m35_m36_recoverable_writer_refuses_symlinks_without_modifying_target() {
+        use std::os::unix::fs::symlink;
+        let temp = TempDir::new().unwrap();
+        let real = temp.path().join("real_rw.era");
+        let link = temp.path().join("link_rw.era");
+
+        let mut cfg = era_common::ArchiveConfig {
+            erasure: None,
+            ..Default::default()
+        };
+        cfg.encryption.kdf_memory_cost = 1024;
+        cfg.encryption.kdf_time_cost = 1;
+        cfg.compression.algorithm = era_common::CompressionAlgorithm::None;
+
+        {
+            let mut w = crate::ArchiveWriter::builder(&real)
+                .password("pw")
+                .config(cfg)
+                .enable_erasure(false)
+                .enable_checkpoint(true)
+                .build()
+                .await
+                .unwrap();
+            w.add_bytes("a.txt", b"real checkpoint content")
+                .await
+                .unwrap();
+            w.commit_checkpoint().await.unwrap();
+        }
+        symlink(&real, &link).unwrap();
+
+        let real_before = std::fs::read(&real).unwrap();
+        let res = RecoverableWriter::new(&link, RecoveryOptions::start_fresh()).await;
+        assert_eq!(
+            std::fs::read(&real).unwrap(),
+            real_before,
+            "R4-M35/M36: symlinked archive path must NEVER clear/modify target volume footer: {res:?}"
         );
     }
 }

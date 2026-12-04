@@ -253,6 +253,89 @@ impl<W: StorageWriter> VolumeWriter<W> {
         .await
     }
 
+    /// Open an interrupted, unfinalized volume in-place for create-mode resume.
+    ///
+    /// Unlike copy-on-write [`Self::open_append_at`], this sets `staged_base_offset`
+    /// to `None` so resumed `commit_checkpoint()` calls update the backup footer on
+    /// disk across crashes. Requires `resume_offset` to equal the exact readable
+    /// volume end (or padded capacity when fixed-size) so burned nonces/offsets are
+    /// never overwritten or truncated.
+    pub async fn open_resume_at<B: StorageBackend<Writer = W>>(
+        backend: &B,
+        path: &Path,
+        header: SuperHeader,
+        footer: &Footer,
+        resume_offset: u64,
+        initial_block_count: u32,
+    ) -> Result<Self> {
+        let reader = backend.open_read(path).await?;
+        let actual_size = reader.size();
+        drop(reader);
+
+        if footer.data_end_offset() > actual_size {
+            return Err(EraError::CorruptedFooter(format!(
+                "footer data_end_offset {} exceeds actual file size {}",
+                footer.data_end_offset(),
+                actual_size
+            )));
+        }
+        if resume_offset < DATA_REGION_START || resume_offset < footer.data_end_offset() {
+            return Err(EraError::CorruptedFooter(format!(
+                "resume_offset {} out of bounds [{}..]",
+                resume_offset,
+                footer.data_end_offset().max(DATA_REGION_START),
+            )));
+        }
+        let max_size = if footer.backup_header_offset() >= DATA_REGION_START {
+            if resume_offset > footer.backup_header_offset()
+                || actual_size
+                    < footer
+                        .backup_header_offset()
+                        .saturating_add(BACKUP_HEADER_FOOTER_RESERVED)
+            {
+                return Err(EraError::CorruptedFooter(format!(
+                    "resume_offset {resume_offset} invalid against padded backup_header_offset {} and size {actual_size}",
+                    footer.backup_header_offset()
+                )));
+            }
+            Some(actual_size)
+        } else {
+            if resume_offset != actual_size {
+                return Err(EraError::CorruptedFooter(format!(
+                    "create-resume offset {resume_offset} does not match volume file size {actual_size}"
+                )));
+            }
+            None
+        };
+
+        let writer = backend.open_append(path).await?;
+        let (last_checkpoint_offset, last_checkpoint_block_id) = (
+            footer.last_checkpoint_offset(),
+            footer.last_checkpoint_block_id(),
+        );
+
+        Ok(Self {
+            writer,
+            header,
+            position: resume_offset,
+            block_count: initial_block_count,
+            raw_bytes_written: 0,
+            sequence: footer.sequence_number(),
+            max_size,
+            last_checkpoint_offset,
+            last_checkpoint_block_id,
+            last_catalog_offset: 0,
+            last_catalog_size: 0,
+            last_catalog_block_id: 0,
+            last_index_offset: 0,
+            last_index_size: 0,
+            last_index_block_id: 0,
+            last_manifest_offset: 0,
+            last_manifest_block_id: 0,
+            staged_base_offset: None,
+        })
+    }
+
     /// Open an existing volume for copy-on-write appending, copying `[0..append_offset)`
     /// into a staged sibling file and continuing canonical block numbering from
     /// `initial_block_count` until atomic replacement on finalization.

@@ -8,8 +8,8 @@
 //! For production use, migrate to era_index::v2 APIs directly.
 
 use std::any::Any;
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use era_common::{BlockId, BlockLocation, ChunkHash, Result as EraResult};
@@ -159,6 +159,11 @@ pub(crate) struct RedbChunkIndex {
     builder_cv: Condvar,
     /// Bounded fast-path point-lookup cache for dedup during the write session.
     lookup: RwLock<HashMap<ChunkHash, BlockLocation>>,
+    /// Tombstones for entries removed via `delete` so first-write-wins Redb entries cannot resurrect.
+    deleted: RwLock<HashSet<ChunkHash>>,
+    /// Post-delete re-insertions whose latest location supersedes any prior first-write-wins Redb row.
+    overrides: RwLock<HashMap<ChunkHash, BlockLocation>>,
+    spilled_to_disk: AtomicBool,
     max_cache_entries: usize,
     total_entries: AtomicUsize,
 }
@@ -192,6 +197,9 @@ impl RedbChunkIndex {
             )?)),
             builder_cv: Condvar::new(),
             lookup: RwLock::new(HashMap::new()),
+            deleted: RwLock::new(HashSet::new()),
+            overrides: RwLock::new(HashMap::new()),
+            spilled_to_disk: AtomicBool::new(false),
             max_cache_entries,
             total_entries: AtomicUsize::new(0),
         })
@@ -319,14 +327,19 @@ impl ChunkIndex for RedbChunkIndex {
     }
 
     fn get(&self, hash: &ChunkHash) -> EraResult<Option<BlockLocation>> {
-        let cached_len = {
+        if self.deleted.read().contains(hash) {
+            return Ok(None);
+        }
+        if let Some(loc) = self.overrides.read().get(hash) {
+            return Ok(Some(loc.clone()));
+        }
+        {
             let guard = self.lookup.read();
             if let Some(loc) = guard.get(hash) {
                 return Ok(Some(loc.clone()));
             }
-            guard.len()
-        };
-        if self.total_entries.load(Ordering::Acquire) <= cached_len {
+        }
+        if !self.spilled_to_disk.load(Ordering::Acquire) {
             return Ok(None);
         }
         let Some(entry_opt) =
@@ -345,11 +358,15 @@ impl ChunkIndex for RedbChunkIndex {
     }
 
     fn put(&self, hash: ChunkHash, location: BlockLocation) -> EraResult<()> {
-        let cached_before = self.lookup.read().contains_key(&hash);
+        let was_deleted = self.deleted.write().remove(&hash);
+        let in_cache = self.lookup.read().contains_key(&hash);
+        let in_overrides = self.overrides.read().contains_key(&hash);
+        let spilled = self.spilled_to_disk.load(Ordering::Acquire);
         // Insert into IndexBuilder for volume finalization FIRST.
         let inserted_new = self.put_with(|builder| {
             run_blocking_io(|| {
-                let existed = cached_before || builder.get(&hash)?.is_some();
+                let existed = !was_deleted
+                    && (in_cache || in_overrides || (spilled && builder.get(&hash)?.is_some()));
                 let entry = IndexEntry::new(
                     hash,
                     location.volume_id,
@@ -366,31 +383,52 @@ impl ChunkIndex for RedbChunkIndex {
             self.total_entries.fetch_add(1, Ordering::AcqRel);
         }
 
+        if was_deleted {
+            // Preserve the new location cleanly over any earlier Redb first-write-wins entry.
+            self.overrides.write().insert(hash, location);
+            return Ok(());
+        }
+
         // Cache hot entries in memory up to `max_cache_entries`; evicted hashes
         // fall back cleanly to `IndexBuilder::get` on miss.
         let mut guard = self.lookup.write();
         if guard.contains_key(&hash) || guard.len() < self.max_cache_entries {
             guard.insert(hash, location);
+        } else {
+            self.spilled_to_disk.store(true, Ordering::Release);
         }
 
         Ok(())
     }
 
     fn delete(&self, hash: &ChunkHash) -> EraResult<()> {
-        if self.lookup.write().remove(hash).is_some() {
-            loop {
-                let current = self.total_entries.load(Ordering::Acquire);
-                let next = current.saturating_sub(1);
-                if self
-                    .total_entries
-                    .compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-                {
-                    break;
+        let mut removed = self.lookup.write().remove(hash).is_some();
+        if self.overrides.write().remove(hash).is_some() {
+            removed = true;
+        }
+        let exists_on_disk = if self.spilled_to_disk.load(Ordering::Acquire) {
+            self.try_with_builder(|builder| run_blocking_io(|| builder.get(hash)))?
+                .flatten()
+                .is_some()
+        } else {
+            false
+        };
+        if removed || exists_on_disk {
+            let newly_tombstoned = self.deleted.write().insert(*hash);
+            if removed || newly_tombstoned {
+                loop {
+                    let current = self.total_entries.load(Ordering::Acquire);
+                    let next = current.saturating_sub(1);
+                    if self
+                        .total_entries
+                        .compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        break;
+                    }
                 }
             }
         }
-        // No delete on IndexBuilder (append-only)
         Ok(())
     }
 
@@ -543,5 +581,37 @@ mod tests {
         index.put(hash, location).unwrap();
         assert!(index.contains(&hash).unwrap());
         assert!(index.take_builder().is_some());
+    }
+
+    #[test]
+    fn r4_m37_redb_chunk_index_delete_prevents_resurrection_after_eviction() {
+        let index = RedbChunkIndex::with_cache_limit([0u8; 16], 0, 2).unwrap();
+        let h1 = ChunkHash::from_bytes([1u8; 32]);
+        let h2 = ChunkHash::from_bytes([2u8; 32]);
+        let h3 = ChunkHash::from_bytes([3u8; 32]);
+        let l1 = create_test_location(1);
+        let l2 = create_test_location(2);
+        let l3 = create_test_location(3);
+        let l3_new = create_test_location(33);
+
+        index.put(h1, l1).unwrap();
+        index.put(h2, l2).unwrap();
+        index.put(h3, l3).unwrap();
+        assert_eq!(index.len(), 3);
+        assert!(index.in_memory_cache_len() <= 2);
+        assert!(index.get(&h3).unwrap().is_some());
+
+        // Delete an evicted (uncached) hash: must NOT resurrect from Redb backing builder!
+        index.delete(&h3).unwrap();
+        assert!(
+            !index.contains(&h3).unwrap() && index.get(&h3).unwrap().is_none(),
+            "R4-M37: deleted uncached chunk must remain deleted"
+        );
+        assert_eq!(index.len(), 2);
+
+        // Re-inserting deleted hash restores visibility and increments len back to 3.
+        index.put(h3, l3_new).unwrap();
+        assert_eq!(index.get(&h3).unwrap().unwrap().slot_index, 33);
+        assert_eq!(index.len(), 3);
     }
 }

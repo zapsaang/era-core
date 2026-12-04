@@ -447,6 +447,58 @@ impl<B: StorageBackend> VolumePool<B> {
         .await
     }
 
+    /// Open a single-volume unfinalized archive in-place for create-mode resume
+    /// from `resume_offset`, preserving durable checkpoint writes across crashes.
+    pub async fn open_resume_single_at(
+        backend: B,
+        mut config: VolumePoolConfig,
+        header: SuperHeader,
+        footer: &crate::Footer,
+        resume_offset: u64,
+        initial_block_count: u32,
+    ) -> Result<Self> {
+        if header.volume_sequence() != 0 || header.total_volumes() > 1 {
+            return Err(EraError::InvalidConfig(
+                "create-mode resume requires a single volume at sequence 0".into(),
+            ));
+        }
+        config.initial_volume_count = 1;
+        check_retained_volume_size(resume_offset, config.max_volume_size)?;
+
+        let volume_path = config.volume_path(0);
+        let volume_filename = extract_filename(&volume_path)?;
+        let writer = VolumeWriter::open_resume_at(
+            &backend,
+            Path::new(volume_filename),
+            header.clone(),
+            footer,
+            resume_offset,
+            initial_block_count,
+        )
+        .await?;
+
+        let block_sequence = writer.block_count() as u64;
+        let stats = VolumePoolStats {
+            volume_count: 1,
+            ..Default::default()
+        };
+
+        Ok(Self {
+            backend,
+            config,
+            template_header: header,
+            writers: vec![writer],
+            sequences: vec![0],
+            retired_volumes: Vec::new(),
+            active_canonical_slot: 0,
+            block_sequence,
+            stats,
+            initial_committed_ends: Vec::new(),
+            append_start_positions: HashMap::new(),
+            initial_total_volumes: 1,
+        })
+    }
+
     /// Open a non-erasure single- or multi-volume archive for COW appending.
     ///
     /// Volumes `0..N-1` stay retired on disk (rewritten via COW staging only if

@@ -249,16 +249,62 @@ impl CheckpointManager {
         Self::load_or_create(archive_path)
     }
 
+    fn is_regular_non_symlink(path: &Path) -> bool {
+        std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file())
+    }
+
+    fn open_regular_file_no_follow(
+        path: &Path,
+        read_write: bool,
+    ) -> std::io::Result<std::fs::File> {
+        #[cfg(unix)]
+        let file = {
+            use rustix::fs::{open, Mode, OFlags};
+            let access = if read_write {
+                OFlags::RDWR
+            } else {
+                OFlags::RDONLY
+            };
+            let fd = open(
+                path,
+                access | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|errno| std::io::Error::from_raw_os_error(errno.raw_os_error()))?;
+            std::fs::File::from(fd)
+        };
+        #[cfg(not(unix))]
+        let file = {
+            if !Self::is_regular_non_symlink(path) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("refusing non-regular or symlink path: {}", path.display()),
+                ));
+            }
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(read_write)
+                .open(path)?
+        };
+        if !file.metadata()?.file_type().is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("refusing non-regular file: {}", path.display()),
+            ));
+        }
+        Ok(file)
+    }
+
     /// Read a volume's primary footer, falling back to the backup footer copy at
     /// `HEADER_SIZE` when the primary copy is unreadable.
     pub(crate) fn read_volume_footer_sync(path: &Path) -> Option<era_volume::Footer> {
         use std::io::{Read, Seek, SeekFrom};
 
-        let file_len = std::fs::metadata(path).ok()?.len();
+        let mut file = Self::open_regular_file_no_follow(path, false).ok()?;
+        let file_len = file.metadata().ok()?.len();
         if file_len < era_volume::FOOTER_SIZE as u64 {
             return None;
         }
-        let mut file = std::fs::File::open(path).ok()?;
         let mut buf = [0u8; era_volume::FOOTER_SIZE];
         if file
             .seek(SeekFrom::End(-(era_volume::FOOTER_SIZE as i64)))
@@ -284,17 +330,11 @@ impl CheckpointManager {
         None
     }
 
-    pub(crate) async fn read_volume_footer(path: PathBuf) -> Result<Option<era_volume::Footer>> {
-        tokio::task::spawn_blocking(move || Self::read_volume_footer_sync(&path))
-            .await
-            .map_err(|e| EraError::AsyncError(format!("footer read task failed: {e}")))
-    }
-
     fn read_header_with_backup_sync(path: &Path) -> Option<era_volume::SuperHeader> {
         use std::io::{Read, Seek, SeekFrom};
 
         let mut buf = [0u8; era_volume::HEADER_SIZE];
-        let mut file = std::fs::File::open(path).ok()?;
+        let mut file = Self::open_regular_file_no_follow(path, false).ok()?;
         if file.read_exact(&mut buf).is_ok() {
             if let Ok(hdr) = era_volume::SuperHeader::from_bytes(&buf) {
                 return Some(hdr);
@@ -314,7 +354,7 @@ impl CheckpointManager {
         let max_cap = u16::try_from(era_common::ArchiveManifest::MAX_VOLUMES).unwrap_or(1024);
 
         let Some(vol0_hdr) = Self::read_header_with_backup_sync(archive_path) else {
-            return if archive_path.exists() {
+            return if Self::is_regular_non_symlink(archive_path) {
                 vec![archive_path.to_path_buf()]
             } else {
                 Vec::new()
@@ -357,7 +397,7 @@ impl CheckpointManager {
                     } else {
                         era_volume::volume_path(&archive_path, idx as u16)
                     };
-                    let target = if volume_path.exists() {
+                    let target = if Self::is_regular_non_symlink(&volume_path) {
                         volume_path
                     } else {
                         probe_path
@@ -495,15 +535,20 @@ impl CheckpointManager {
     }
 
     fn clear_volume_checkpoint_footer_sync(volume_path: &Path) -> Result<()> {
-        if !volume_path.exists() {
-            return Ok(());
+        match std::fs::symlink_metadata(volume_path) {
+            Ok(meta) if meta.file_type().is_file() => {}
+            Ok(_) => {
+                return Err(EraError::InvalidFormat(format!(
+                    "Refusing to modify non-regular or symlink checkpoint volume: {}",
+                    volume_path.display()
+                )));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(EraError::Io(err)),
         }
 
-        let mut file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(volume_path)
-            .map_err(EraError::Io)?;
+        let mut file =
+            Self::open_regular_file_no_follow(volume_path, true).map_err(EraError::Io)?;
 
         let file_len = file.metadata().map_err(EraError::Io)?.len();
         if file_len < era_volume::FOOTER_SIZE as u64 {
@@ -737,9 +782,12 @@ fn encode_checkpoint_envelope(checkpoint: &Checkpoint) -> Result<(u8, Vec<u8>)> 
 fn checkpoint_disk_size_with_cap(checkpoint: &Checkpoint, chunk_cap: usize) -> Result<u64> {
     let (_flags, payload) = encode_checkpoint_envelope(checkpoint)?;
     let max_chunk_payload = chunk_cap.clamp(64, era_volume::MAX_SHARD_SIZE - era_crypto::TAG_SIZE);
+    let max_inline_payload = max_chunk_payload
+        .saturating_sub(CHECKPOINT_ENVELOPE_HEADER_LEN)
+        .max(1);
     let per_block_overhead = era_common::BlockHeader::SIZE + era_crypto::TAG_SIZE;
 
-    if CHECKPOINT_ENVELOPE_HEADER_LEN + payload.len() <= max_chunk_payload {
+    if payload.len() <= max_inline_payload {
         let total = CHECKPOINT_ENVELOPE_HEADER_LEN
             .checked_add(payload.len())
             .and_then(|n| n.checked_add(per_block_overhead))
@@ -748,7 +796,7 @@ fn checkpoint_disk_size_with_cap(checkpoint: &Checkpoint, chunk_cap: usize) -> R
             .map_err(|_| EraError::InvalidConfig("Checkpoint disk size exceeds u64::MAX".into()));
     }
 
-    let chunk_count = payload.len().div_ceil(max_chunk_payload);
+    let chunk_count = payload.len().div_ceil(max_inline_payload);
     if chunk_count > MAX_CHECKPOINT_CHUNKS {
         return Err(EraError::InvalidConfig(format!(
             "Checkpoint requires {} chunks, exceeds maximum {}",
@@ -826,11 +874,18 @@ async fn write_checkpoint_with_chunk_cap<W: StorageWriter>(
     let checkpoint_block_id = u32::try_from(block_id).map_err(|_| {
         EraError::InvalidConfig(format!("Checkpoint block_id {} exceeds u32::MAX", block_id))
     })?;
-    let (flags, payload) = encode_checkpoint_envelope(checkpoint)?;
+    let checkpoint_owned = checkpoint.clone();
+    let (flags, payload) =
+        tokio::task::spawn_blocking(move || encode_checkpoint_envelope(&checkpoint_owned))
+            .await
+            .map_err(|e| EraError::AsyncError(format!("Checkpoint encode task failed: {e}")))??;
     let max_chunk_payload = chunk_cap.clamp(64, era_volume::MAX_SHARD_SIZE - era_crypto::TAG_SIZE);
+    let max_inline_payload = max_chunk_payload
+        .saturating_sub(CHECKPOINT_ENVELOPE_HEADER_LEN)
+        .max(1);
     let volume_sequence = volume_writer.volume_sequence() as u32;
 
-    let checkpoint_bytes = if CHECKPOINT_ENVELOPE_HEADER_LEN + payload.len() <= max_chunk_payload {
+    let checkpoint_bytes = if payload.len() <= max_inline_payload {
         let mut buf = Vec::with_capacity(CHECKPOINT_ENVELOPE_HEADER_LEN + payload.len());
         buf.extend_from_slice(CHECKPOINT_ENVELOPE_MAGIC);
         buf.push(flags);
@@ -839,7 +894,7 @@ async fn write_checkpoint_with_chunk_cap<W: StorageWriter>(
         buf.extend_from_slice(&payload);
         buf
     } else {
-        let chunk_slices: Vec<&[u8]> = payload.chunks(max_chunk_payload).collect();
+        let chunk_slices: Vec<&[u8]> = payload.chunks(max_inline_payload).collect();
         if chunk_slices.len() > MAX_CHECKPOINT_CHUNKS {
             return Err(EraError::InvalidConfig(format!(
                 "Checkpoint requires {} chunks, exceeds maximum {}",
@@ -1223,6 +1278,10 @@ fn metadata_checkpoint_candidates(footer: Option<&era_volume::Footer>) -> Vec<u6
 
 enum DecryptedCheckpoint {
     Complete(Checkpoint),
+    InlineRaw {
+        flags: u8,
+        payload: Vec<u8>,
+    },
     ChunkedManifest {
         flags: u8,
         total_len: usize,
@@ -1313,7 +1372,10 @@ fn parse_decrypted_checkpoint(decrypted_data: &[u8]) -> Option<Result<DecryptedC
                 total_len
             ))));
         }
-        return Some(decode_checkpoint_payload(flags, body).map(DecryptedCheckpoint::Complete));
+        return Some(Ok(DecryptedCheckpoint::InlineRaw {
+            flags,
+            payload: body.to_vec(),
+        }));
     }
 
     let expected_table_len = chunk_count * 20;
@@ -1350,6 +1412,11 @@ async fn resolve_decrypted_checkpoint<R: era_storage::StorageReader>(
 ) -> Result<Checkpoint> {
     match decrypted {
         DecryptedCheckpoint::Complete(cp) => Ok(cp),
+        DecryptedCheckpoint::InlineRaw { flags, payload } => {
+            tokio::task::spawn_blocking(move || decode_checkpoint_payload(flags, &payload))
+                .await
+                .map_err(|e| EraError::AsyncError(format!("Checkpoint decode task failed: {e}")))?
+        }
         DecryptedCheckpoint::ChunkedManifest {
             flags,
             total_len,
@@ -1403,7 +1470,9 @@ async fn resolve_decrypted_checkpoint<R: era_storage::StorageReader>(
                     total_len
                 )));
             }
-            decode_checkpoint_payload(flags, &assembled)
+            tokio::task::spawn_blocking(move || decode_checkpoint_payload(flags, &assembled))
+                .await
+                .map_err(|e| EraError::AsyncError(format!("Checkpoint decode task failed: {e}")))?
         }
     }
 }
@@ -1876,5 +1945,108 @@ mod tests {
             ),
             "{err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn r4_h16_boundary_payload_in_envelope_gap_roundtrips() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let backend = era_storage::LocalStorageBackend::new(temp_dir.path());
+        let master_key = [0x42u8; 32];
+        let session = KeySession::from_master_key(&master_key).unwrap();
+        let (volume_key, wrapped) = session.generate_and_wrap_volume_key().unwrap();
+        let archive_id_obj = era_common::ArchiveId::new();
+        let archive_id = *archive_id_obj.0.as_bytes();
+        let nonce_context = [0x7Au8; 16];
+        let epoch_id = 3;
+        let cfg = era_common::ArchiveConfig {
+            erasure: None,
+            ..Default::default()
+        };
+        let header = era_volume::SuperHeader::new(
+            archive_id_obj,
+            vec![era_volume::RecipientSlot::new(
+                era_volume::RecipientType::Argon2idPassword,
+                Some([0x12; 8]),
+                vec![0xAB; 16],
+                vec![0xCD; 48],
+            )],
+            cfg,
+            nonce_context,
+            era_volume::EncryptedVolumeKey::new(
+                era_volume::KeyWrapAlgorithm::XChaCha20Poly1305,
+                wrapped.nonce,
+                wrapped.ciphertext,
+            ),
+            era_volume::AccessPolicy::AnyOfN,
+        )
+        .unwrap();
+
+        let chunk_cap = 256usize;
+        let mut chunks_map = HashMap::new();
+        let vol_id = era_common::VolumeId::new();
+        let mut boundary_cp = None;
+        for i in 0u64..32 {
+            let mut h = [0u8; 32];
+            h[0..8].copy_from_slice(&i.to_le_bytes());
+            h[8..16].copy_from_slice(&(i.wrapping_mul(0xD1B5_4A32_D192_ED03)).to_le_bytes());
+            h[16..24].copy_from_slice(&(i.wrapping_mul(0x94D0_49BB_1331_11EB)).to_le_bytes());
+            h[24..32].copy_from_slice(&(i ^ 0xA5A5_5A5A_F0F0_0F0F).to_le_bytes());
+            chunks_map.insert(
+                ChunkHash::from_bytes(h),
+                BlockLocation::single(vol_id, 0, 4224 + i * 128, 128),
+            );
+            let candidate = Checkpoint::new(0, 8192, 4096, 1, i + 1, chunks_map.clone());
+            let (_, encoded) = super::encode_checkpoint_envelope(&candidate).unwrap();
+            if encoded.len() > chunk_cap - CHECKPOINT_ENVELOPE_HEADER_LEN
+                && encoded.len() <= chunk_cap
+            {
+                boundary_cp = Some(candidate);
+                break;
+            }
+        }
+        let cp = boundary_cp.expect("must find checkpoint payload inside boundary gap");
+        let predicted = super::checkpoint_disk_size_with_cap(&cp, chunk_cap).unwrap();
+        let file_name = Path::new("boundary_ckpt.era");
+        let mut writer = era_volume::VolumeWriter::create(&backend, file_name, header)
+            .await
+            .unwrap();
+        let pos_before = writer.current_size();
+        let ckpt_offset = super::write_checkpoint_with_chunk_cap(
+            &mut writer,
+            &session,
+            &volume_key,
+            nonce_context,
+            archive_id,
+            epoch_id,
+            7,
+            &cp,
+            chunk_cap,
+        )
+        .await
+        .unwrap();
+        let written_bytes = writer.current_size() - pos_before;
+        writer.finalize().await.unwrap();
+
+        assert_eq!(
+            written_bytes, predicted,
+            "checkpoint_disk_size_with_cap must match actual bytes written at envelope boundary"
+        );
+
+        let reader = era_volume::VolumeReader::open(&backend, file_name)
+            .await
+            .unwrap();
+        let restored = read_checkpoint(
+            &reader,
+            &session,
+            &volume_key,
+            nonce_context,
+            archive_id,
+            epoch_id,
+            ckpt_offset,
+            Some(7),
+        )
+        .await
+        .expect("R4-H16: boundary payload inside [cap - 17 ..= cap] must roundtrip");
+        assert_eq!(restored.written_chunks.len(), cp.written_chunks.len());
     }
 }

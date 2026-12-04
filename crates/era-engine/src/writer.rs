@@ -621,6 +621,7 @@ impl ArchiveWriterBuilder {
         let mut append_checkpoint_exists = false;
         let mut recovered_index_entries: Vec<(ChunkHash, BlockLocation)> = Vec::new();
         let mut create_resume_manager: Option<CheckpointManager> = None;
+        let mut create_resume_checkpoint_horizon = era_volume::DATA_REGION_START;
         let mut create_resume_block_locations: Vec<BlockLocation> = Vec::new();
         let mut create_resume_checkpoint_exists = false;
         let mut create_resume_strategy = RecoveryStrategy::StartFresh;
@@ -634,6 +635,23 @@ impl ArchiveWriterBuilder {
                     std::io::ErrorKind::InvalidInput,
                     "Invalid output path",
                 )))?;
+            let base_str = base_filename.to_string_lossy();
+            let mut dir_entries = tokio::fs::read_dir(output_dir).await?;
+            while let Some(entry) = dir_entries.next_entry().await? {
+                let entry_name = entry.file_name();
+                let entry_str = entry_name.to_string_lossy();
+                if let Some((vol_prefix, _)) = entry_str.split_once(".era-tmp.") {
+                    if vol_prefix == base_str.as_ref()
+                        || (vol_prefix.starts_with(base_str.as_ref())
+                            && vol_prefix[base_str.len()..].starts_with('.'))
+                    {
+                        return Err(era_common::EraError::IntegrityError(format!(
+                            "Stale staged file {} found beside archive; previous COW append may have aborted and burned deterministic nonces",
+                            entry.path().display()
+                        )));
+                    }
+                }
+            }
             let vol0_reader = VolumeReader::<era_storage::LocalStorageReader>::open(
                 &backend,
                 Path::new(base_filename),
@@ -662,8 +680,12 @@ impl ArchiveWriterBuilder {
             }
             drop(vol0_reader);
 
-            // 2. Inherit archive DNA
+            // 2. Inherit archive DNA and verify its embedded config is well-formed
             config = loaded_header.config().clone();
+            if let Some(explicit_size) = max_volume_size {
+                config.volume.max_size = explicit_size;
+            }
+            config.validate()?;
             enable_erasure = false;
             archive_id = loaded_header.archive_id();
             archive_salt = Salt::from_bytes(*loaded_header.salt());
@@ -955,6 +977,10 @@ impl ArchiveWriterBuilder {
                             ));
                         }
                         config = loaded_header.config().clone();
+                        if let Some(explicit_size) = max_volume_size {
+                            config.volume.max_size = explicit_size;
+                        }
+                        config.validate()?;
                         enable_erasure = false;
                         archive_id = loaded_header.archive_id();
                         archive_salt = Salt::from_bytes(*loaded_header.salt());
@@ -980,11 +1006,18 @@ impl ArchiveWriterBuilder {
                             loaded_header.epoch_id(),
                         )
                         .await?;
-                        let retained =
-                            scan_retained_create_resume_region(&vol0_reader, &ckpt_footer).await?;
+                        let retained = scan_retained_create_resume_region(
+                            &vol0_reader,
+                            &ckpt_footer,
+                            &session,
+                            &volume_key,
+                            &loaded_header,
+                        )
+                        .await?;
                         append_metadata_block_id = next_metadata_block_id_from_footers(
                             vol0_footer.iter().chain(std::iter::once(&ckpt_footer)),
-                        );
+                        )
+                        .saturating_add(retained.extra_checkpoint_blocks);
                         drop(vol0_reader);
 
                         let vol_id = loaded_header.volume_id();
@@ -996,6 +1029,7 @@ impl ArchiveWriterBuilder {
                                 BlockLocation::single(vol_id, idx as u32, offset, len)
                             })
                             .collect();
+                        create_resume_checkpoint_horizon = retained.checkpoint_horizon;
                         append_retained_end = retained.end;
                         append_data_block_count = retained.block_count;
                         append_footer = Some(ckpt_footer);
@@ -1115,8 +1149,18 @@ impl ArchiveWriterBuilder {
                         // Create a recipient slot for each (password, share) pair
                         for (password, share) in all_passwords.iter().zip(shares.iter()) {
                             let salt = Salt::generate();
-                            let kek =
-                                era_crypto::derive_key(password.as_bytes(), &salt, &kdf_params)?;
+                            let pw_bytes = Zeroizing::new(password.as_bytes().to_vec());
+                            let salt_clone = salt.clone();
+                            let kdf_clone = kdf_params.clone();
+                            let kek = tokio::task::spawn_blocking(move || {
+                                era_crypto::derive_key(&pw_bytes, &salt_clone, &kdf_clone)
+                            })
+                            .await
+                            .map_err(|e| {
+                                era_common::EraError::AsyncError(format!(
+                                    "Key derivation task failed: {e}"
+                                ))
+                            })??;
                             let ctx = XChaCha20Poly1305Context::from_derived_key(&kek)?;
                             let nonce = Nonce::generate();
                             let encrypted_share = ctx.encrypt(
@@ -1151,7 +1195,18 @@ impl ArchiveWriterBuilder {
                     era_volume::AccessPolicy::AnyOfN => {
                         // Standard: each slot encrypts the full MK
                         let salt = Salt::generate();
-                        let kek = era_crypto::derive_key(pwd.as_bytes(), &salt, &kdf_params)?;
+                        let pw_bytes = Zeroizing::new(pwd.as_bytes().to_vec());
+                        let salt_clone = salt.clone();
+                        let kdf_clone = kdf_params.clone();
+                        let kek = tokio::task::spawn_blocking(move || {
+                            era_crypto::derive_key(&pw_bytes, &salt_clone, &kdf_clone)
+                        })
+                        .await
+                        .map_err(|e| {
+                            era_common::EraError::AsyncError(format!(
+                                "Key derivation task failed: {e}"
+                            ))
+                        })??;
 
                         let ctx = XChaCha20Poly1305Context::from_derived_key(&kek)?;
                         let nonce = Nonce::generate();
@@ -1544,14 +1599,13 @@ impl ArchiveWriterBuilder {
             let footer = append_footer
                 .as_ref()
                 .ok_or_else(|| era_common::EraError::CorruptedHeader("Missing footer".into()))?;
-            let mut pool = VolumePool::open_append_single_at(
+            let mut pool = VolumePool::open_resume_single_at(
                 backend.clone(),
                 pool_config,
                 active_header.clone(),
                 footer,
                 append_retained_end,
                 append_data_block_count,
-                Vec::new(),
             )
             .await?;
             if clear_checkpoint_after_open {
@@ -1592,7 +1646,7 @@ impl ArchiveWriterBuilder {
                         .physical_offset
                         .checked_add(era_common::BlockHeader::SIZE as u64)
                         .and_then(|o| o.checked_add(u64::from(location.encrypted_size)));
-                    if block_end.is_some_and(|end| end <= append_retained_end) {
+                    if block_end.is_some_and(|end| end <= create_resume_checkpoint_horizon) {
                         chunk_index.put(*hash, location.clone())?;
                         restored_chunks += 1;
                     }
@@ -2100,7 +2154,6 @@ impl ArchiveWriter {
                 .map_err(era_common::EraError::Io)?;
 
             if (data.len() as u64) < max_small {
-                let byte_len = data.len() as u64;
                 let data_clone = data.clone();
                 let hash = tokio::task::spawn_blocking(move || blake3::hash(&data_clone))
                     .await
@@ -2117,7 +2170,6 @@ impl ArchiveWriter {
                 }) {
                     self.flush_packed_files_batch(entries_to_flush).await?;
                 }
-                self.record_completed_file(stored_path, byte_len)?;
 
                 return Ok(());
             }
@@ -4566,6 +4618,47 @@ mod tests {
             writer.pending_hashes.len()
         );
     }
+
+    #[tokio::test]
+    async fn r4_m40_small_file_packer_not_marked_completed_before_flush() {
+        let temp = TempDir::new().unwrap();
+        let archive_path = temp.path().join("r4_m40_packer_unit.era");
+        let small_path = temp.path().join("tiny.txt");
+        std::fs::write(&small_path, b"tiny-buffered-file").unwrap();
+
+        let mut cfg = ArchiveConfig {
+            erasure: None,
+            ..Default::default()
+        };
+        cfg.encryption.kdf_memory_cost = 1024;
+        cfg.encryption.kdf_time_cost = 1;
+        cfg.compression.algorithm = era_common::CompressionAlgorithm::None;
+        cfg.packing.k_factor = 32;
+        cfg.packing.flush_threshold = 90;
+
+        let mut writer = ArchiveWriter::builder(&archive_path)
+            .password("pw")
+            .config(cfg)
+            .enable_erasure(false)
+            .enable_cdc(false)
+            .enable_small_file_packing(true)
+            .enable_checkpoint(true)
+            .build()
+            .await
+            .unwrap();
+
+        writer.add_file(&small_path).await.unwrap();
+        let mgr_before = writer.pipeline.index().checkpoint_manager().unwrap();
+        assert!(
+            mgr_before.checkpoint().completed_files.is_empty(),
+            "R4-M40: buffered small file must NOT be marked completed before flush: {:?}",
+            mgr_before.checkpoint().completed_files
+        );
+
+        writer.commit_checkpoint().await.unwrap();
+        let mgr_after = writer.pipeline.index().checkpoint_manager().unwrap();
+        assert_eq!(mgr_after.checkpoint().completed_files.len(), 1);
+    }
 }
 
 /// Generic archive writer that supports any storage backend
@@ -4632,6 +4725,7 @@ pub mod generic {
                     "GenericArchiveWriter writes canonical non-erasure blocks; clearing erasure config"
                 );
             }
+            config.validate()?;
             if config.block.target_size == 0 {
                 return Err(era_common::EraError::InvalidConfig(
                     "target_block_size must be > 0".into(),
@@ -4669,7 +4763,16 @@ pub mod generic {
                 parallelism: 4,
             };
 
-            let kek = era_crypto::derive_key(password.as_bytes(), &pwd_salt, &kdf_params)?;
+            let pw_bytes = Zeroizing::new(password.as_bytes().to_vec());
+            let salt_clone = pwd_salt.clone();
+            let kdf_clone = kdf_params.clone();
+            let kek = tokio::task::spawn_blocking(move || {
+                era_crypto::derive_key(&pw_bytes, &salt_clone, &kdf_clone)
+            })
+            .await
+            .map_err(|e| {
+                era_common::EraError::AsyncError(format!("Key derivation task failed: {e}"))
+            })??;
             let ctx = XChaCha20Poly1305Context::from_derived_key(&kek)?;
             let nonce = Nonce::generate();
             let encrypted_mk = ctx.encrypt(

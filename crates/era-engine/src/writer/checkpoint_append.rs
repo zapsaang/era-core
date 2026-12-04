@@ -1,7 +1,8 @@
 //! Checkpoint-aware retained-data boundaries for single-volume append.
 
-use era_common::{BlockHeader, BlockType, EraError, Result};
-use era_volume::{Footer, VolumeReader, DATA_REGION_START};
+use era_common::{compute_shard_crc, BlockHeader, BlockId, BlockType, EraError, Result};
+use era_crypto::{KeySession, VolumeKey};
+use era_volume::{Footer, SuperHeader, VolumeReader, DATA_REGION_START};
 
 pub(crate) struct RetainedVolume<'a> {
     pub reader: &'a VolumeReader<era_storage::LocalStorageReader>,
@@ -16,6 +17,10 @@ pub(crate) struct RetainedDataRegion {
     /// Offset of an authenticated legacy terminal checkpoint included in the manifest horizon.
     /// The caller must authenticate it before truncating to `end`.
     pub legacy_terminal_checkpoint_offset: Option<u64>,
+    /// End offset of committed pre-checkpoint data (used to gate index restoration on resume).
+    pub checkpoint_horizon: u64,
+    /// Number of additional checkpoint blocks scanned past `footer.data_end_offset()`.
+    pub extra_checkpoint_blocks: u64,
 }
 
 pub(crate) fn extend_data_ends_for_rotation(
@@ -123,67 +128,154 @@ pub(crate) async fn scan_retained_data_region(
         block_count,
         block_spans,
         legacy_terminal_checkpoint_offset,
+        checkpoint_horizon: offset,
+        extra_checkpoint_blocks: 0,
     })
 }
 
-/// Scan an interrupted checkpointed create-mode volume up to its last durable checkpoint offset,
-/// preserving all committed Data blocks across earlier inline `Checkpoint` blocks.
+/// Scan an interrupted checkpointed create-mode volume across BOTH committed blocks
+/// and any complete, AEAD-authenticated post-checkpoint `Data`/`Checkpoint` blocks up to EOF,
+/// preventing deterministic XChaCha20-Poly1305 `(Key, Nonce)` reuse across crash+resume.
 pub(crate) async fn scan_retained_create_resume_region(
     reader: &VolumeReader<era_storage::LocalStorageReader>,
     footer: &Footer,
+    session: &KeySession,
+    volume_key: &VolumeKey,
+    header: &SuperHeader,
 ) -> Result<RetainedDataRegion> {
     const MAX_SCAN_BLOCK_SIZE: u32 = 64 * 1024 * 1024;
 
     let start = DATA_REGION_START;
-    let data_end = footer.data_end_offset();
-    let bound = if footer.last_checkpoint_offset() > 0 {
-        footer.last_checkpoint_offset()
+    let file_size = reader.size();
+    let scan_end = if footer.backup_header_offset() >= start {
+        footer.backup_header_offset().min(file_size)
     } else {
-        data_end
+        file_size
     };
-    if bound < start || bound > data_end {
+    let footer_bound = footer
+        .data_end_offset()
+        .max(footer.last_checkpoint_offset());
+    if footer_bound < start || footer_bound > scan_end {
         return Err(EraError::CorruptedHeader(format!(
-            "Create-resume checkpoint boundary {bound} out of bounds [{start}..={data_end}]"
+            "Create-resume checkpoint boundary {footer_bound} out of bounds [{start}..={scan_end}]"
         )));
     }
+
+    let checkpoint_horizon = if footer.last_checkpoint_offset() > 0 {
+        footer.last_checkpoint_offset()
+    } else {
+        footer_bound
+    };
+    let archive_id = *header.archive_id().0.as_bytes();
+    let salt = *header.salt();
+    let epoch_id = header.epoch_id();
+    let volume_sequence = u32::from(header.volume_sequence());
 
     let mut offset = start;
     let mut block_count = 0u32;
     let mut block_spans = Vec::new();
-    while offset < bound {
-        if offset + BlockHeader::SIZE as u64 > bound {
-            return Err(EraError::CorruptedHeader(format!(
-                "Truncated BlockHeader at offset {offset} before checkpoint boundary {bound}"
+    let mut extra_checkpoint_blocks = 0u64;
+
+    while offset < scan_end {
+        let in_committed_prefix = offset < footer_bound;
+        let step_bound = if in_committed_prefix {
+            footer_bound
+        } else {
+            scan_end
+        };
+        let remaining = step_bound - offset;
+
+        if !in_committed_prefix && footer.backup_header_offset() >= start {
+            // For fixed-size padded volumes, clean zero padding terminates the written log.
+            let probe = reader
+                .read_raw(offset, remaining.min(4096) as usize)
+                .await?;
+            if probe.iter().all(|&b| b == 0) {
+                let tail = reader.read_raw(offset, remaining as usize).await?;
+                if tail.iter().all(|&b| b == 0) {
+                    break;
+                }
+            }
+        }
+
+        if remaining < BlockHeader::SIZE as u64 {
+            return Err(EraError::IntegrityError(format!(
+                "Truncated BlockHeader ({remaining} bytes) at offset {offset} during create-resume scan"
             )));
         }
         let header_bytes = reader.read_raw(offset, BlockHeader::SIZE).await?;
-        let header = BlockHeader::from_bytes(&header_bytes).ok_or_else(|| {
-            EraError::CorruptedHeader(format!("Invalid BlockHeader at offset {offset}"))
+        let block_hdr = BlockHeader::from_bytes(&header_bytes).ok_or_else(|| {
+            EraError::IntegrityError(format!(
+                "Invalid BlockHeader at offset {offset} during create-resume scan"
+            ))
         })?;
-        if header.length == 0 || header.length > MAX_SCAN_BLOCK_SIZE {
-            return Err(EraError::CorruptedHeader(format!(
-                "Invalid BlockHeader length {} at offset {offset}",
-                header.length
+        if block_hdr.length == 0 || block_hdr.length > MAX_SCAN_BLOCK_SIZE {
+            return Err(EraError::IntegrityError(format!(
+                "Invalid BlockHeader length {} at offset {offset} during create-resume scan",
+                block_hdr.length
             )));
         }
-        let next_offset = offset + BlockHeader::SIZE as u64 + u64::from(header.length);
-        if next_offset > bound {
-            return Err(EraError::CorruptedHeader(format!(
-                "Block at offset {offset} extends past checkpoint boundary {bound}"
+        let next_offset = offset
+            .checked_add(BlockHeader::SIZE as u64)
+            .and_then(|o| o.checked_add(u64::from(block_hdr.length)))
+            .ok_or_else(|| {
+                EraError::IntegrityError("Create-resume block offset overflow".into())
+            })?;
+        if next_offset > step_bound {
+            return Err(EraError::IntegrityError(format!(
+                "Block at offset {offset} (end {next_offset}) extends past scan boundary {step_bound}"
             )));
         }
 
-        match header.block_type {
+        if !in_committed_prefix {
+            let payload = reader
+                .read_raw(offset + BlockHeader::SIZE as u64, block_hdr.length as usize)
+                .await?;
+            if payload.len() != block_hdr.length as usize
+                || compute_shard_crc(&payload) != block_hdr.crc
+            {
+                return Err(EraError::IntegrityError(format!(
+                    "Post-checkpoint block CRC mismatch or truncation at offset {offset}"
+                )));
+            }
+            if block_hdr.block_type == BlockType::Data {
+                let block_id = BlockId::new(u64::from(block_count));
+                let derived = session
+                    .derive_block_key(volume_key, block_id.sequence(), &salt)?
+                    .to_derived_key()?;
+                let payload_clone = payload.clone();
+                tokio::task::spawn_blocking(move || {
+                    era_crypto::decrypt_with_context_for_type(
+                        &derived,
+                        &salt,
+                        &archive_id,
+                        epoch_id,
+                        volume_sequence,
+                        BlockType::Data,
+                        block_id,
+                        &payload_clone,
+                    )
+                })
+                .await
+                .map_err(|e| EraError::AsyncError(e.to_string()))??;
+            }
+        }
+
+        match block_hdr.block_type {
             BlockType::Data => {
-                block_spans.push((offset, header.length));
+                block_spans.push((offset, block_hdr.length));
                 block_count = block_count
                     .checked_add(1)
                     .ok_or_else(|| EraError::InvalidFormat("data block count overflow".into()))?;
             }
-            BlockType::Checkpoint => {}
+            BlockType::Checkpoint => {
+                if !in_committed_prefix {
+                    extra_checkpoint_blocks = extra_checkpoint_blocks.saturating_add(1);
+                }
+            }
             other => {
                 return Err(EraError::IntegrityError(format!(
-                    "Unexpected non-Data block {other:?} before create-resume checkpoint at offset {offset}"
+                    "Unexpected non-Data block {other:?} during create-resume scan at offset {offset}"
                 )));
             }
         }
@@ -195,5 +287,7 @@ pub(crate) async fn scan_retained_create_resume_region(
         block_count,
         block_spans,
         legacy_terminal_checkpoint_offset: None,
+        checkpoint_horizon,
+        extra_checkpoint_blocks,
     })
 }

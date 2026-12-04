@@ -125,32 +125,33 @@ impl PipelineSender {
                 EraError::AsyncError(format!("Semaphore acquisition failed: {}", e))
             })?;
 
-        let sender = self.sender.clone();
         let original_size = data.len();
 
-        let hash = task::spawn_blocking(move || -> Result<ChunkHash> {
-            let hash_result = era_crypto::hash(&data);
-            let hash = ChunkHash::from_bytes(*hash_result.as_bytes());
-            let compressed_data = data;
-            let compressed_size = compressed_data.len();
+        let (hash, processed) =
+            task::spawn_blocking(move || -> Result<(ChunkHash, ProcessedChunk)> {
+                let hash_result = era_crypto::hash(&data);
+                let hash = ChunkHash::from_bytes(*hash_result.as_bytes());
+                let compressed_data = data;
+                let compressed_size = compressed_data.len();
 
-            let processed = ProcessedChunk {
-                hash,
-                data: compressed_data,
-                original_size,
-                compressed_size,
-            };
+                Ok((
+                    hash,
+                    ProcessedChunk {
+                        hash,
+                        data: compressed_data,
+                        original_size,
+                        compressed_size,
+                    },
+                ))
+            })
+            .await
+            .map_err(|e| EraError::AsyncError(format!("Task join failed: {}", e)))??;
 
-            let send_res = sender.blocking_send(processed);
-            drop(permit);
-            send_res.map_err(|_| {
-                EraError::ChannelClosed("Pipeline receiver dropped while sending chunk".into())
-            })?;
-
-            Ok(hash)
-        })
-        .await
-        .map_err(|e| EraError::AsyncError(format!("Task join failed: {}", e)))??;
+        let send_res = self.sender.send(processed).await;
+        drop(permit);
+        send_res.map_err(|_| {
+            EraError::ChannelClosed("Pipeline receiver dropped while sending chunk".into())
+        })?;
 
         Ok(hash)
     }
@@ -166,33 +167,34 @@ impl PipelineSender {
                 EraError::AsyncError(format!("Semaphore acquisition failed: {}", e))
             })?;
 
-        let sender = self.sender.clone();
         let original_size = data.len();
 
-        let hash = task::spawn_blocking(move || -> Result<ChunkHash> {
-            let hash_result = era_crypto::hash(&data);
-            let hash = ChunkHash::from_bytes(*hash_result.as_bytes());
+        let (hash, processed) =
+            task::spawn_blocking(move || -> Result<(ChunkHash, ProcessedChunk)> {
+                let hash_result = era_crypto::hash(&data);
+                let hash = ChunkHash::from_bytes(*hash_result.as_bytes());
 
-            let compressed_data = compress_zstd(&data, compression_level)?;
-            let compressed_size = compressed_data.len();
+                let compressed_data = compress_zstd(&data, compression_level)?;
+                let compressed_size = compressed_data.len();
 
-            let processed = ProcessedChunk {
-                hash,
-                data: compressed_data,
-                original_size,
-                compressed_size,
-            };
+                Ok((
+                    hash,
+                    ProcessedChunk {
+                        hash,
+                        data: compressed_data,
+                        original_size,
+                        compressed_size,
+                    },
+                ))
+            })
+            .await
+            .map_err(|e| EraError::AsyncError(format!("Task join failed: {}", e)))??;
 
-            let send_res = sender.blocking_send(processed);
-            drop(permit);
-            send_res.map_err(|_| {
-                EraError::ChannelClosed("Pipeline receiver dropped while sending chunk".into())
-            })?;
-
-            Ok(hash)
-        })
-        .await
-        .map_err(|e| EraError::AsyncError(format!("Task join failed: {}", e)))??;
+        let send_res = self.sender.send(processed).await;
+        drop(permit);
+        send_res.map_err(|_| {
+            EraError::ChannelClosed("Pipeline receiver dropped while sending chunk".into())
+        })?;
 
         Ok(hash)
     }
@@ -228,7 +230,9 @@ impl PipelineReceiver {
 
 impl ChunkPipeline {
     /// Create a new async chunk pipeline with the given configuration
-    pub fn new(config: PipelineConfig) -> Self {
+    pub fn new(mut config: PipelineConfig) -> Self {
+        config.max_concurrent_chunks = config.max_concurrent_chunks.max(1);
+        config.channel_buffer = config.channel_buffer.max(1);
         let semaphore = Arc::new(Semaphore::new(config.max_concurrent_chunks));
         let (sender, receiver) = mpsc::channel(config.channel_buffer);
 
@@ -484,5 +488,18 @@ mod tests {
         }
         producer.await.unwrap();
         assert_eq!(received, TOTAL_CHUNKS);
+    }
+
+    #[tokio::test]
+    async fn r4_m38_zero_config_bounds_do_not_panic_or_deadlock() {
+        let pipeline = ChunkPipeline::new(PipelineConfig {
+            max_concurrent_chunks: 0,
+            channel_buffer: 0,
+        });
+        let (sender, mut receiver) = pipeline.split();
+        let data = Bytes::from_static(b"r4-m38-zero-bounds");
+        let h = sender.process_chunk(data).await.unwrap();
+        let item = receiver.recv().await.unwrap();
+        assert_eq!(item.hash, h);
     }
 }
