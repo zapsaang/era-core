@@ -114,6 +114,10 @@ const AUDITED_TESTS: &[(&str, &str)] = &[
         "crates/era-volume/tests/adversarial_audit_v2.rs",
         "test_write_at_then_append_position_correctness",
     ),
+    (
+        "crates/era-engine/tests/cold_recovery_bulletproof.rs",
+        "test_cold_recovery_basic",
+    ),
 ];
 
 /// The four matrix-distribution tests that R2-04 found to be self-proving.

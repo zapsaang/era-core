@@ -3396,7 +3396,7 @@ pub fn collect_archive_volume_paths(
                 else {
                     continue;
                 };
-                if suffix.len() == 3 && suffix.bytes().all(|b| b.is_ascii_digit()) {
+                if (3..=5).contains(&suffix.len()) && suffix.bytes().all(|b| b.is_ascii_digit()) {
                     if let Ok(seq) = suffix.parse::<u16>() {
                         let expected_path = era_volume::volume_path(&canonical_base, seq);
                         let actual_path = canonical_parent.join(&entry_name);
@@ -4691,6 +4691,42 @@ mod tests {
         writer.commit_checkpoint().await.unwrap();
         let mgr_after = writer.pipeline.index().checkpoint_manager().unwrap();
         assert_eq!(mgr_after.checkpoint().completed_files.len(), 1);
+    }
+
+    #[test]
+    fn r2_f03_collect_archive_volume_paths_discovers_four_digit_sparse_volumes_and_rejects_malformed(
+    ) {
+        let temp = TempDir::new().unwrap();
+        let canonical_dir = temp.path().canonicalize().unwrap();
+        let arc = canonical_dir.join("arc.era");
+        let vol_1000 = canonical_dir.join("arc.era.1000");
+        let vol_12345 = canonical_dir.join("arc.era.12345");
+        let bogus_000 = canonical_dir.join("arc.era.000");
+        let bogus_0001 = canonical_dir.join("arc.era.0001");
+
+        std::fs::write(&arc, b"vol0").unwrap();
+        std::fs::write(&vol_1000, b"vol1000").unwrap();
+        std::fs::write(&vol_12345, b"vol12345").unwrap();
+        std::fs::write(&bogus_000, b"bad0").unwrap();
+        std::fs::write(&bogus_0001, b"bad1").unwrap();
+
+        let discovered = collect_archive_volume_paths(&arc, Some(1));
+        assert!(
+            discovered.contains(&vol_1000),
+            "sparse >=1000 volume (.1000) must be discovered"
+        );
+        assert!(
+            discovered.contains(&vol_12345),
+            "sparse 5-digit u16 volume (.12345) must be discovered"
+        );
+        assert!(
+            !discovered.contains(&bogus_000),
+            ".000 must not be treated as a numbered sibling volume"
+        );
+        assert!(
+            !discovered.contains(&bogus_0001),
+            "zero-padded 4-digit .0001 is non-canonical and must be ignored"
+        );
     }
 }
 

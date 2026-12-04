@@ -97,6 +97,47 @@ fn cleanup_backup_paths(backups: &mut [(PathBuf, PathBuf, bool)]) {
     }
 }
 
+fn cleanup_remaining_backups(
+    backups: &[(PathBuf, PathBuf, bool)],
+    preserve_backups: &HashSet<PathBuf>,
+) {
+    for (dst, bak, moved) in backups {
+        if preserve_backups.contains(bak) {
+            continue;
+        }
+        if std::fs::symlink_metadata(bak).is_ok() {
+            if *moved {
+                let _ = std::fs::rename(bak, dst);
+            } else {
+                let _ = std::fs::remove_file(bak);
+            }
+        }
+    }
+}
+
+fn remove_stale_volume_path(stale: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(stale) {
+        Ok(meta) if !meta.file_type().is_symlink() && meta.file_type().is_file() => {
+            if let Err(err) = std::fs::remove_file(stale) {
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    return Err(EraError::Io(err));
+                }
+            }
+            Ok(())
+        }
+        Ok(meta) if meta.file_type().is_symlink() => Err(EraError::Security(format!(
+            "Refusing to delete symlink while cleaning stale volume {}",
+            stale.display()
+        ))),
+        Ok(_) => Err(EraError::InvalidConfig(format!(
+            "Refusing to delete non-regular stale volume {}",
+            stale.display()
+        ))),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(EraError::Io(err)),
+    }
+}
+
 fn collect_staged_volumes(staging_base: &Path) -> Result<Vec<PathBuf>> {
     let mut staged = Vec::new();
     for seq in 0..=u16::MAX {
@@ -213,10 +254,11 @@ pub fn commit_staged_archive_volumes(
         if !existed {
             continue;
         }
-        let dst_name = dst
-            .file_name()
-            .and_then(|n| n.to_str())
-            .ok_or_else(|| EraError::InvalidConfig("invalid target volume name".into()))?;
+        let Some(dst_name) = dst.file_name().and_then(|n| n.to_str()) else {
+            cleanup_backup_paths(&mut backups);
+            cleanup_staged_archive_files(staging_base);
+            return Err(EraError::InvalidConfig("invalid target volume name".into()));
+        };
         let bak_path =
             canonical_parent.join(format!(".{dst_name}.era-bak.{pid}.{token:016x}.{idx}"));
         let moved = match std::fs::hard_link(dst, &bak_path) {
@@ -237,24 +279,25 @@ pub fn commit_staged_archive_volumes(
     let mut replaced_indices: Vec<usize> = Vec::with_capacity(new_count);
     for idx in 0..new_count {
         if let Err(err) = std::fs::rename(&staged_paths[idx], &target_paths[idx]) {
-            // Roll back already-swapped volumes first.
+            // Roll back already-swapped volumes first, preserving any backup whose restore fails.
+            let mut preserve_backups: HashSet<PathBuf> = HashSet::new();
             for &rev_idx in replaced_indices.iter().rev() {
                 if let Some(bak) = &dst_backup_map[rev_idx] {
-                    let _ = std::fs::rename(bak, &target_paths[rev_idx]);
+                    if let Err(restore_err) = std::fs::rename(bak, &target_paths[rev_idx]) {
+                        warn!(
+                            "Failed to restore rollback backup {} -> {}: {}; preserving backup file",
+                            bak.display(),
+                            target_paths[rev_idx].display(),
+                            restore_err
+                        );
+                        preserve_backups.insert(bak.clone());
+                    }
                 } else {
                     let _ = std::fs::remove_file(&target_paths[rev_idx]);
                 }
             }
             // Restore or remove remaining unswapped backups.
-            for (dst, bak, moved) in &backups {
-                if std::fs::symlink_metadata(bak).is_ok() {
-                    if *moved {
-                        let _ = std::fs::rename(bak, dst);
-                    } else {
-                        let _ = std::fs::remove_file(bak);
-                    }
-                }
-            }
+            cleanup_remaining_backups(&backups, &preserve_backups);
             cleanup_staged_archive_files(staging_base);
             return Err(EraError::Io(err));
         }
@@ -279,22 +322,7 @@ pub fn commit_staged_archive_volumes(
         if new_target_set.contains(&stale) {
             continue;
         }
-        match std::fs::symlink_metadata(&stale) {
-            Ok(meta) if !meta.file_type().is_symlink() && meta.file_type().is_file() => {
-                if let Err(err) = std::fs::remove_file(&stale) {
-                    if err.kind() != std::io::ErrorKind::NotFound {
-                        return Err(EraError::Io(err));
-                    }
-                }
-            }
-            Ok(meta) if meta.file_type().is_symlink() => {
-                return Err(EraError::Security(format!(
-                    "Refusing to delete symlink while cleaning stale volume {}",
-                    stale.display()
-                )));
-            }
-            Ok(_) | Err(_) => {}
-        }
+        remove_stale_volume_path(&stale)?;
     }
 
     sync_parent_dir(&canonical_parent);
@@ -350,5 +378,53 @@ mod tests {
         assert_eq!(std::fs::read(&victim).unwrap(), b"keep-me");
         assert!(!target.exists());
         assert!(!staged.exists(), "staged files must be cleaned on refusal");
+    }
+
+    #[test]
+    fn r2_f05_cleanup_remaining_backups_preserves_failed_restores() {
+        let temp = TempDir::new().unwrap();
+        let dst_failed = temp.path().join("arc.era");
+        let bak_failed = temp.path().join(".arc.era.bak.0");
+        let dst_ok = temp.path().join("arc.era.001");
+        let bak_ok = temp.path().join(".arc.era.001.bak.1");
+
+        std::fs::write(&bak_failed, b"preserve-me").unwrap();
+        std::fs::write(&bak_ok, b"remove-me").unwrap();
+
+        let backups = vec![
+            (dst_failed, bak_failed.clone(), false),
+            (dst_ok, bak_ok.clone(), false),
+        ];
+        let mut preserve = HashSet::new();
+        preserve.insert(bak_failed.clone());
+
+        cleanup_remaining_backups(&backups, &preserve);
+
+        assert!(
+            bak_failed.exists(),
+            "R2-F05: backup whose restore failed must NEVER be deleted"
+        );
+        assert_eq!(std::fs::read(&bak_failed).unwrap(), b"preserve-me");
+        assert!(!bak_ok.exists(), "clean backup must be removed");
+    }
+
+    #[test]
+    fn r2_f05_remove_stale_volume_path_rejects_non_regular_and_propagates_io_errors() {
+        let temp = TempDir::new().unwrap();
+
+        let missing = temp.path().join("missing.era.009");
+        remove_stale_volume_path(&missing).expect("NotFound stale path must be a no-op");
+
+        let dir_trap = temp.path().join("dir_trap.era.002");
+        std::fs::create_dir(&dir_trap).unwrap();
+        let dir_err = remove_stale_volume_path(&dir_trap)
+            .expect_err("directory at stale volume path must fail");
+        assert!(matches!(dir_err, EraError::InvalidConfig(_)), "{dir_err:?}");
+
+        let blocker = temp.path().join("blocker");
+        std::fs::write(&blocker, b"file").unwrap();
+        let io_err = remove_stale_volume_path(&blocker.join("child.era"))
+            .expect_err("non-NotFound I/O error (ENOTDIR) must propagate");
+        assert!(matches!(io_err, EraError::Io(_)), "{io_err:?}");
     }
 }

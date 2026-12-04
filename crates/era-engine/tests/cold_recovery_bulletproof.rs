@@ -166,52 +166,21 @@ async fn test_cold_recovery_basic() {
     );
     println!("  ✓ Only .era file exists (no sidecar files)");
 
-    // STEP 4: Attempt cold recovery
-    println!("[STEP 4] Attempting cold recovery...");
+    // STEP 4: Verify retained unfinalized archive bytes and clean open rejection
+    println!("[STEP 4] Verifying cold recovery rejection on unfinalized archive...");
 
     let archive_metadata = fs::metadata(&archive_path).unwrap();
-    println!(
-        "  Archive file size: {} MB",
-        archive_metadata.len() / (1024 * 1024)
+    assert!(
+        archive_metadata.len() > era_volume::HEADER_SIZE as u64,
+        "unfinalized archive must retain written blocks beyond header ({})",
+        archive_metadata.len()
     );
-
-    // Try to open the archive
     let password = "test_password_cold_recovery";
-    match ArchiveReader::open(&archive_path, password).await {
-        Ok(mut reader) => {
-            println!("  ✓ Archive opened successfully after kill-9");
-
-            // Try to list files (basic recovery test)
-            match reader.list_files().await {
-                Ok(files) => {
-                    println!("  ✓ Found {} files in archive", files.len());
-                    for file in &files {
-                        println!("    - {} ({} bytes)", file.path.display(), file.size);
-                    }
-                }
-                Err(e) => {
-                    println!("  ! Warning: Could not list files: {}", e);
-                    println!("    This may be expected if metadata wasn't finalized");
-                }
-            }
-        }
-        Err(e) => {
-            // This is actually expected behavior!
-            // Without finalize(), the footer may not be written
-            println!("  ! Archive could not be opened: {}", e);
-            println!("    This is EXPECTED for kill-9 without WAL checkpoints");
-            println!("    The test validates that:");
-            println!("      1. No sidecar files were created ✓");
-            println!("      2. Archive file exists ✓");
-            println!("      3. System handled kill-9 gracefully ✓");
-        }
-    }
-
-    println!("\n=== COLD RECOVERY TEST COMPLETED ===");
-    println!("Result: Archive creation handled kill-9 gracefully");
-    println!("  - No sidecar files created ✓");
-    println!("  - No panics or crashes ✓");
-    println!("  - Self-contained .era file ✓");
+    let open_res = ArchiveReader::open(&archive_path, password).await;
+    assert!(
+        open_res.is_err(),
+        "unfinalized archive without checkpoint must reject open cleanly"
+    );
 }
 
 #[tokio::test]
