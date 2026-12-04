@@ -122,13 +122,17 @@ fn parent_directory_for_fsync(path: &Path) -> &Path {
 #[cfg(unix)]
 async fn sync_parent_directory(path: &Path) {
     let parent = parent_directory_for_fsync(path);
-    match File::open(parent).await {
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    match options.open(parent).await {
         Ok(directory) => {
             if let Err(error) = directory.sync_all().await {
                 tracing::warn!(
                     parent = %parent.display(),
                     %error,
-                    "failed to fsync storage parent directory after create (best-effort)"
+                    "failed to fsync storage parent directory after mutation (best-effort)"
                 );
             }
         }
@@ -241,6 +245,9 @@ impl StorageBackend for LocalStorageBackend {
             .await
             .map_err(EraError::Io)?;
         sync_parent_directory(&full_to).await;
+        if full_from.parent() != full_to.parent() {
+            sync_parent_directory(&full_from).await;
+        }
         Ok(())
     }
 
@@ -312,21 +319,93 @@ impl StorageBackend for LocalStorageBackend {
         let std_file = file.into_std().await;
 
         Ok(LocalStorageReader {
-            file: Arc::new(std_file),
+            file: wrap_reader_file(std_file),
             size,
         })
     }
 
     async fn exists(&self, path: &Path) -> bool {
         let full_path = self.resolve_path(path);
-        tokio::fs::try_exists(&full_path).await.unwrap_or(false)
+        matches!(
+            tokio::fs::symlink_metadata(&full_path).await,
+            Ok(meta) if meta.file_type().is_file()
+        )
     }
 
     async fn delete(&self, path: &Path) -> Result<()> {
         let full_path = self.resolve_path(path);
         tokio::fs::remove_file(&full_path)
             .await
-            .map_err(EraError::Io)
+            .map_err(EraError::Io)?;
+        sync_parent_directory(&full_path).await;
+        Ok(())
+    }
+
+    async fn snapshot_for_rollback(&self, src: &Path, dst: &Path) -> Result<()> {
+        let full_src = self.resolve_path(src);
+        let full_dst = self.resolve_path(dst);
+
+        let src_meta = tokio::fs::symlink_metadata(&full_src)
+            .await
+            .map_err(EraError::Io)?;
+        if src_meta.file_type().is_symlink() || !src_meta.is_file() {
+            return Err(EraError::PermissionDenied { path: full_src });
+        }
+
+        ensure_parent_dir(&full_dst).await?;
+        if tokio::fs::symlink_metadata(&full_dst).await.is_ok() {
+            return Err(EraError::Io(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("rollback snapshot already exists: {}", full_dst.display()),
+            )));
+        }
+
+        match tokio::fs::hard_link(&full_src, &full_dst).await {
+            Ok(()) => {
+                sync_parent_directory(&full_dst).await;
+                Ok(())
+            }
+            Err(err) if is_hardlink_fallback_error(&err) => {
+                // Cross-device or filesystem without hardlink support: stage copy then rename.
+                let mut reader_opts = OpenOptions::new();
+                reader_opts.read(true);
+                apply_safe_open_flags(&mut reader_opts);
+                let src_file = reader_opts
+                    .open(&full_src)
+                    .await
+                    .map_err(|e| map_open_error(e, &full_src))?;
+                verify_opened_regular_file(&src_file, &full_src).await?;
+
+                let mut writer = self.create_exclusive(dst).await?;
+                let mut src_reader = tokio::io::BufReader::new(src_file);
+                let mut buf = vec![0u8; 256 * 1024];
+                let copy_res: Result<()> = async {
+                    loop {
+                        let n = tokio::io::AsyncReadExt::read(&mut src_reader, &mut buf)
+                            .await
+                            .map_err(EraError::Io)?;
+                        if n == 0 {
+                            break;
+                        }
+                        writer.append(&buf[..n]).await?;
+                    }
+                    writer.sync().await?;
+                    Ok(())
+                }
+                .await;
+                if let Err(e) = copy_res {
+                    drop(writer);
+                    let _ = tokio::fs::remove_file(&full_dst).await;
+                    return Err(e);
+                }
+                if let Err(e) = writer.close().await {
+                    let _ = tokio::fs::remove_file(&full_dst).await;
+                    return Err(e);
+                }
+                Ok(())
+            }
+            Err(err) => Err(EraError::Io(err)),
+        }
     }
 
     async fn stat(&self, path: &Path) -> Result<StorageMetadata> {
@@ -366,6 +445,22 @@ struct LocalStagedTarget {
     committed: bool,
 }
 
+struct StagedCleanupGuard(Option<PathBuf>);
+
+impl StagedCleanupGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for StagedCleanupGuard {
+    fn drop(&mut self) {
+        if let Some(ref path) = self.0 {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 /// Writer for local filesystem storage
 pub struct LocalStorageWriter {
     file: Option<File>,
@@ -378,6 +473,28 @@ impl LocalStorageWriter {
         self.file
             .as_mut()
             .ok_or_else(|| EraError::Io(std::io::Error::other("storage writer already closed")))
+    }
+
+    async fn write_all_at(&mut self, offset: u64, data: &[u8]) -> Result<u64> {
+        let len_u64 = u64::try_from(data.len())
+            .map_err(|_| EraError::InvalidFormat("write length exceeds u64".into()))?;
+        let new_pos = offset
+            .checked_add(len_u64)
+            .ok_or_else(|| EraError::InvalidFormat("write offset overflow".into()))?;
+        let file = self.file_mut()?;
+        file.seek(std::io::SeekFrom::Start(offset))
+            .await
+            .map_err(EraError::Io)?;
+        if let Err(err) = file.write_all(data).await {
+            if let Ok(meta) = file.metadata().await {
+                self.size = meta.len();
+            }
+            return Err(EraError::Io(err));
+        }
+        if new_pos > self.size {
+            self.size = new_pos;
+        }
+        Ok(offset)
     }
 }
 
@@ -396,43 +513,19 @@ impl Drop for LocalStorageWriter {
 impl StorageWriter for LocalStorageWriter {
     async fn append(&mut self, data: &[u8]) -> Result<u64> {
         let offset = self.size;
-        let len_u64 = u64::try_from(data.len())
-            .map_err(|_| EraError::InvalidFormat("append length exceeds u64".into()))?;
-        let new_size = offset
-            .checked_add(len_u64)
-            .ok_or_else(|| EraError::InvalidFormat("storage size overflow".into()))?;
-        let file = self.file_mut()?;
-        // Seek to end before writing to ensure correctness after write_at
-        file.seek(std::io::SeekFrom::Start(offset))
-            .await
-            .map_err(EraError::Io)?;
-        file.write_all(data).await.map_err(EraError::Io)?;
-        self.size = new_size;
-        Ok(offset)
+        self.write_all_at(offset, data).await
     }
 
     async fn write_at(&mut self, offset: u64, data: &[u8]) -> Result<()> {
-        let len_u64 = u64::try_from(data.len())
-            .map_err(|_| EraError::InvalidFormat("write_at length exceeds u64".into()))?;
-        let new_pos = offset
-            .checked_add(len_u64)
-            .ok_or_else(|| EraError::InvalidFormat("write_at offset overflow".into()))?;
-        let file = self.file_mut()?;
-        file.seek(std::io::SeekFrom::Start(offset))
-            .await
-            .map_err(EraError::Io)?;
-        file.write_all(data).await.map_err(EraError::Io)?;
-
-        // Update size if we wrote past the end
-        if new_pos > self.size {
-            self.size = new_pos;
-        }
-
-        Ok(())
+        self.write_all_at(offset, data).await.map(|_| ())
     }
 
     async fn sync(&mut self) -> Result<()> {
         self.file_mut()?.sync_all().await.map_err(EraError::Io)
+    }
+
+    async fn sync_data(&mut self) -> Result<()> {
+        self.file_mut()?.sync_data().await.map_err(EraError::Io)
     }
 
     fn current_size(&self) -> u64 {
@@ -456,19 +549,16 @@ impl StorageWriter for LocalStorageWriter {
 
         if let Some(mut staged) = self.staging.take() {
             staged.committed = true;
-            let rename_res: Result<()> = async {
-                reject_existing_non_regular(&staged.full_target_path).await?;
-                tokio::fs::rename(&staged.full_staged_path, &staged.full_target_path)
-                    .await
-                    .map_err(EraError::Io)?;
-                sync_parent_directory(&staged.full_target_path).await;
-                Ok(())
-            }
-            .await;
-            if rename_res.is_err() {
-                let _ = tokio::fs::remove_file(&staged.full_staged_path).await;
-            }
-            return rename_res;
+            // Guard ensures that async future cancellation between sync and rename
+            // cleans up the uncommitted staged temporary file.
+            let mut guard = StagedCleanupGuard(Some(staged.full_staged_path.clone()));
+            reject_existing_non_regular(&staged.full_target_path).await?;
+            tokio::fs::rename(&staged.full_staged_path, &staged.full_target_path)
+                .await
+                .map_err(EraError::Io)?;
+            guard.disarm();
+            sync_parent_directory(&staged.full_target_path).await;
+            return Ok(());
         }
         Ok(())
     }
@@ -494,23 +584,84 @@ impl StorageWriter for LocalStorageWriter {
     }
 }
 
+fn is_hardlink_fallback_error(err: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    if matches!(
+        err.raw_os_error(),
+        Some(libc::EXDEV) | Some(libc::EPERM) | Some(libc::EOPNOTSUPP)
+    ) {
+        return true;
+    }
+    err.kind() == std::io::ErrorKind::Unsupported
+}
+
+#[cfg(any(unix, windows))]
+type ReaderFileHandle = Arc<std::fs::File>;
+#[cfg(not(any(unix, windows)))]
+type ReaderFileHandle = Arc<parking_lot::Mutex<std::fs::File>>;
+
+#[cfg(any(unix, windows))]
+fn wrap_reader_file(file: std::fs::File) -> ReaderFileHandle {
+    Arc::new(file)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn wrap_reader_file(file: std::fs::File) -> ReaderFileHandle {
+    Arc::new(parking_lot::Mutex::new(file))
+}
+
 #[cfg(unix)]
-fn read_exact_at_file(file: &std::fs::File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+fn file_len(file: &ReaderFileHandle) -> std::io::Result<u64> {
+    file.metadata().map(|m| m.len())
+}
+
+#[cfg(windows)]
+fn file_len(file: &ReaderFileHandle) -> std::io::Result<u64> {
+    file.metadata().map(|m| m.len())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn file_len(file: &ReaderFileHandle) -> std::io::Result<u64> {
+    file.lock().metadata().map(|m| m.len())
+}
+
+#[cfg(unix)]
+fn read_exact_at_file(file: &ReaderFileHandle, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
     use std::os::unix::fs::FileExt;
     file.read_exact_at(buf, offset)
 }
 
-#[cfg(not(unix))]
-fn read_exact_at_file(file: &std::fs::File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+#[cfg(windows)]
+fn read_exact_at_file(file: &ReaderFileHandle, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    let mut read = 0usize;
+    while read < buf.len() {
+        let pos = offset.checked_add(read as u64).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "read_at offset overflow")
+        })?;
+        let n = file.seek_read(&mut buf[read..], pos)?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "failed to fill whole buffer",
+            ));
+        }
+        read += n;
+    }
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn read_exact_at_file(file: &ReaderFileHandle, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
     use std::io::{Read, Seek};
-    let mut cloned = file.try_clone()?;
-    cloned.seek(std::io::SeekFrom::Start(offset))?;
-    cloned.read_exact(buf)
+    let mut guard = file.lock();
+    guard.seek(std::io::SeekFrom::Start(offset))?;
+    guard.read_exact(buf)
 }
 
 /// Reader for local filesystem storage
 pub struct LocalStorageReader {
-    file: Arc<std::fs::File>,
+    file: ReaderFileHandle,
     size: u64,
 }
 
@@ -529,7 +680,7 @@ impl StorageReader for LocalStorageReader {
                 .checked_add(len_u64)
                 .is_none_or(|end| end > snap_size)
             {
-                let actual_size = file.metadata()?.len();
+                let actual_size = file_len(&file)?;
                 if offset
                     .checked_add(len_u64)
                     .is_none_or(|end| end > actual_size)
@@ -713,5 +864,85 @@ mod tests {
         backend.delete(Path::new("test.dat")).await.unwrap();
 
         assert!(!backend.exists(Path::new("test.dat")).await);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exists_returns_false_for_symlink_to_regular_file() {
+        let temp_dir = TempDir::new().unwrap();
+        let backend = LocalStorageBackend::new(temp_dir.path());
+
+        let writer = backend.create(Path::new("real.dat")).await.unwrap();
+        writer.close().await.unwrap();
+
+        let link_path = temp_dir.path().join("link.dat");
+        std::os::unix::fs::symlink(temp_dir.path().join("real.dat"), &link_path).unwrap();
+
+        assert!(
+            !backend.exists(Path::new("link.dat")).await,
+            "StorageBackend::exists must reject symlinks consistently with stat/open_read"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_staged_close_mid_flight_removes_temp_file() {
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::task::{Context, Poll, Waker};
+
+        let temp_dir = TempDir::new().unwrap();
+        let backend = LocalStorageBackend::new(temp_dir.path());
+        let mut writer = backend
+            .create_staged_replace(Path::new("target.dat"))
+            .await
+            .unwrap();
+        writer.append(b"partial-staged-payload").await.unwrap();
+        let staged_rel = writer.staged_path().unwrap().to_path_buf();
+        assert!(temp_dir.path().join(&staged_rel).exists());
+
+        // Drive close() across polls until Pending, then cancel (drop) the future
+        // right before completion — must not leak the `.era-tmp` file when poll yields.
+        let mut fut = Box::pin(writer.close());
+        let mut cx = Context::from_waker(Waker::noop());
+        let poll1 = Pin::as_mut(&mut fut).poll(&mut cx);
+        if matches!(poll1, Poll::Pending) {
+            drop(fut);
+            assert!(
+                !temp_dir.path().join(&staged_rel).exists(),
+                "cancelling close() must delete the uncommitted staged temp file"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn snapshot_for_rollback_preserves_independent_copy_across_rename_replace() {
+        let temp_dir = TempDir::new().unwrap();
+        let backend = LocalStorageBackend::new(temp_dir.path());
+
+        let live = Path::new("vol.era");
+        let rollback = Path::new("vol.era.era-rollback");
+        let staged = Path::new("vol.era.staged");
+
+        let mut w = backend.create(live).await.unwrap();
+        w.append(b"original-volume-bytes").await.unwrap();
+        w.sync_data().await.unwrap();
+        w.close().await.unwrap();
+
+        backend.snapshot_for_rollback(live, rollback).await.unwrap();
+        assert!(backend.exists(rollback).await);
+
+        let mut sw = backend.create(staged).await.unwrap();
+        sw.append(b"new-replaced-bytes").await.unwrap();
+        sw.close().await.unwrap();
+        backend.rename_replace(staged, live).await.unwrap();
+
+        let rb_data = backend
+            .open_read(rollback)
+            .await
+            .unwrap()
+            .read_all_from(0)
+            .await
+            .unwrap();
+        assert_eq!(rb_data.as_ref(), b"original-volume-bytes");
     }
 }

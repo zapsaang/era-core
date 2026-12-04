@@ -931,11 +931,8 @@ dependencies = [
  "era-common",
  "libc",
  "parking_lot",
- "serde",
  "tempfile",
- "thiserror",
  "tokio",
- "toml",
  "tracing",
 ]
 

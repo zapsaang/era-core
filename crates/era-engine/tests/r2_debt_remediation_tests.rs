@@ -1,10 +1,10 @@
-use era_common::{ArchiveConfig, CompressionAlgorithm};
+use era_common::{ArchiveConfig, CompressionAlgorithm, EncryptionAlgorithm, EncryptionConfig};
+use era_crypto::KdfParams;
 use era_engine::auth::{AuthProvider, PasswordProvider};
 use era_engine::{
     collect_archive_volume_paths, ArchiveReader, ArchiveWriter, ExtractOptions,
     MIN_ARCHIVE_VOLUME_SIZE,
 };
-use era_storage::KdfConfig;
 use std::fs;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -188,59 +188,61 @@ async fn r3_014_append_multi_volume_non_ec_without_and_with_rotation() {
 
 #[test]
 fn r2_02_kdf_config_validate_enforces_crypto_bounds() {
-    let mem_too_high = KdfConfig {
-        profile: None,
-        memory_cost: Some(1024 * 1024 + 1),
-        time_cost: None,
-        parallelism: None,
+    let mem_too_high = EncryptionConfig {
+        kdf_memory_cost: 1024 * 1024 + 1,
+        ..EncryptionConfig::default()
     };
     assert!(
         mem_too_high.validate().is_err(),
-        "memory_cost > 1 Mi KiB must be rejected"
+        "EncryptionConfig must reject memory_cost > 1 Mi KiB"
     );
 
-    let time_too_high = KdfConfig {
-        profile: None,
-        memory_cost: None,
-        time_cost: Some(65),
-        parallelism: None,
+    let time_too_high = EncryptionConfig {
+        kdf_time_cost: 65,
+        ..EncryptionConfig::default()
     };
     assert!(
         time_too_high.validate().is_err(),
-        "time_cost > 64 must be rejected"
+        "EncryptionConfig must reject time_cost > 64"
     );
 
-    let parallelism_too_high = KdfConfig {
-        profile: None,
-        memory_cost: None,
-        time_cost: None,
-        parallelism: Some(17),
+    let algo_none = EncryptionConfig {
+        algorithm: EncryptionAlgorithm::None,
+        ..EncryptionConfig::default()
+    };
+    assert!(
+        algo_none.validate().is_err(),
+        "EncryptionConfig must reject EncryptionAlgorithm::None"
+    );
+
+    let parallelism_too_high = KdfParams {
+        memory_cost: 1024,
+        time_cost: 1,
+        parallelism: 17,
     };
     assert!(
         parallelism_too_high.validate().is_err(),
         "parallelism > 16 must be rejected"
     );
 
-    let insufficient_mem_per_lane = KdfConfig {
-        profile: Some("fast".to_string()),
-        memory_cost: Some(16),
-        time_cost: Some(1),
-        parallelism: Some(4),
+    let insufficient_mem_per_lane = KdfParams {
+        memory_cost: 16,
+        time_cost: 1,
+        parallelism: 4,
     };
     assert!(
         insufficient_mem_per_lane.validate().is_err(),
         "memory_cost < 8 * parallelism (16 < 32) must be rejected"
     );
 
-    let valid_custom = KdfConfig {
-        profile: Some("fast".to_string()),
-        memory_cost: Some(1024),
-        time_cost: Some(1),
-        parallelism: Some(16),
+    let valid_custom = KdfParams {
+        memory_cost: 1024,
+        time_cost: 1,
+        parallelism: 16,
     };
     assert!(
         valid_custom.validate().is_ok(),
-        "valid bounded KdfConfig must pass: {:?}",
+        "valid bounded KdfParams must pass: {:?}",
         valid_custom.validate()
     );
 }

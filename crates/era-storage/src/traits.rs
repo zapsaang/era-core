@@ -118,6 +118,43 @@ pub trait StorageBackend: Send + Sync {
     /// Get metadata for a storage object
     async fn stat(&self, path: &Path) -> Result<StorageMetadata>;
 
+    /// Create an independent durable snapshot of `src` at `dst` before an in-place overwrite.
+    ///
+    /// Local filesystems hardlink when possible (falling back to streaming copy across
+    /// filesystems); the default implementation copies via `open_read` / `create_exclusive`.
+    async fn snapshot_for_rollback(&self, src: &Path, dst: &Path) -> Result<()> {
+        const CHUNK: usize = 1024 * 1024;
+        let reader = self.open_read(src).await?;
+        let total = reader.size();
+        let mut writer = self.create_exclusive(dst).await?;
+        let mut offset = 0u64;
+        while offset < total {
+            let len = usize::try_from((total - offset).min(CHUNK as u64)).unwrap_or(CHUNK);
+            let bytes = match reader.read_at(offset, len).await {
+                Ok(b) => b,
+                Err(err) => {
+                    drop(writer);
+                    let _ = self.delete(dst).await;
+                    return Err(err);
+                }
+            };
+            if bytes.is_empty() {
+                break;
+            }
+            if let Err(err) = writer.append(&bytes).await {
+                drop(writer);
+                let _ = self.delete(dst).await;
+                return Err(err);
+            }
+            offset += bytes.len() as u64;
+        }
+        if let Err(err) = writer.close().await {
+            let _ = self.delete(dst).await;
+            return Err(err);
+        }
+        Ok(())
+    }
+
     /// Best-effort synchronous deletion used during `Drop` cleanup of uncommitted files.
     fn remove_sync_on_drop(&self, _path: &Path) {}
 }

@@ -203,6 +203,24 @@ impl StorageBackend for MemoryStorageBackend {
     fn remove_sync_on_drop(&self, path: &Path) {
         self.storage.write().remove(path);
     }
+
+    async fn snapshot_for_rollback(&self, src: &Path, dst: &Path) -> Result<()> {
+        let mut guard = self.storage.write();
+        if guard.contains_key(dst) {
+            return Err(EraError::Io(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("rollback snapshot already exists: {}", dst.display()),
+            )));
+        }
+        let data = guard
+            .get(src)
+            .cloned()
+            .ok_or_else(|| EraError::FileNotFound {
+                path: src.to_path_buf(),
+            })?;
+        guard.insert(dst.to_path_buf(), data);
+        Ok(())
+    }
 }
 
 struct MemoryStagedTarget {
@@ -295,20 +313,44 @@ impl StorageWriter for MemoryStorageWriter {
         if let Some(mut staged) = self.staging.take() {
             staged.committed = true;
             let mut guard = self.storage.write();
-            guard.remove(&staged.staged_path);
+            if guard.remove(&staged.staged_path).is_none() {
+                return Err(EraError::Io(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!(
+                        "staged memory object missing on close: {}",
+                        staged.staged_path.display()
+                    ),
+                )));
+            }
             guard.insert(staged.target_path, buffer);
             return Ok(());
         }
-        self.storage.write().insert(self.path.clone(), buffer);
+        let mut guard = self.storage.write();
+        if let Some(slot) = guard.get_mut(&self.path) {
+            *slot = buffer;
+        }
         Ok(())
     }
 
     async fn close_without_commit(mut self) -> Result<Option<PathBuf>> {
         let buffer = std::mem::take(&mut self.buffer);
-        self.storage.write().insert(self.path.clone(), buffer);
+        let mut guard = self.storage.write();
         if let Some(mut staged) = self.staging.take() {
             staged.committed = true;
-            return Ok(Some(staged.staged_path));
+            if let Some(slot) = guard.get_mut(&staged.staged_path) {
+                *slot = buffer;
+                return Ok(Some(staged.staged_path));
+            }
+            return Err(EraError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!(
+                    "staged memory object missing on close_without_commit: {}",
+                    staged.staged_path.display()
+                ),
+            )));
+        }
+        if let Some(slot) = guard.get_mut(&self.path) {
+            *slot = buffer;
         }
         Ok(None)
     }
@@ -518,6 +560,61 @@ mod tests {
                 .unwrap()
                 .as_ref(),
             b"staged-new"
+        );
+    }
+
+    #[tokio::test]
+    async fn memory_close_fails_if_staged_deleted_and_never_resurrects_deleted_file() {
+        let backend = MemoryStorageBackend::new();
+
+        // Case A: staged file deleted before close() must fail with FileNotFound/NotFound
+        let mut staged = backend
+            .create_staged_replace(Path::new("staged_target.dat"))
+            .await
+            .unwrap();
+        staged.append(b"payload").await.unwrap();
+        let staged_path = staged.staged_path().unwrap().to_path_buf();
+        backend.delete(&staged_path).await.unwrap();
+        assert!(
+            staged.close().await.is_err(),
+            "closing a staged writer whose staged file was externally deleted must fail"
+        );
+        assert!(
+            !backend.exists(Path::new("staged_target.dat")).await,
+            "failed staged close must not create target file"
+        );
+
+        // Case B: non-staged file deleted while writer open must stay deleted on close()
+        let path = Path::new("deleted_while_open.dat");
+        let mut writer = backend.create(path).await.unwrap();
+        writer.append(b"ephemeral").await.unwrap();
+        backend.delete(path).await.unwrap();
+        writer.close().await.unwrap();
+        assert!(
+            !backend.exists(path).await,
+            "closing a non-staged writer must not resurrect an externally deleted file"
+        );
+
+        // Snapshot rollback in memory
+        let live = Path::new("snap_src.dat");
+        let snap = Path::new("snap_rb.dat");
+        let mut w = backend.create(live).await.unwrap();
+        w.append(b"before").await.unwrap();
+        w.close().await.unwrap();
+        backend.snapshot_for_rollback(live, snap).await.unwrap();
+        let mut w2 = backend.create(live).await.unwrap();
+        w2.append(b"after").await.unwrap();
+        w2.close().await.unwrap();
+        assert_eq!(
+            backend
+                .open_read(snap)
+                .await
+                .unwrap()
+                .read_all_from(0)
+                .await
+                .unwrap()
+                .as_ref(),
+            b"before"
         );
     }
 }
