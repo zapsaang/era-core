@@ -409,27 +409,30 @@ async fn test_v27_10_multi_volume_header_is_deterministic() {
         .await
         .unwrap();
 
-    // Write enough data to create at least 2 volumes
+    let block_len = ((era_volume::MIN_VOLUME_SIZE / 8) as usize).max(4096);
+    // Write enough data to exceed MIN_VOLUME_SIZE and span multiple volumes
     for i in 0..20 {
-        let block = test_block(i, 2048);
-        let _ = writer.write_block(&backend, &block).await;
+        let block = test_block(i, block_len);
+        writer.write_block(&backend, &block).await.unwrap();
     }
     let stats = writer.finalize().await.unwrap();
 
-    // Only open reader if we actually got multiple volumes
-    if stats.volume_count > 1 {
-        let first_vol = temp_dir.path().join("det.era");
-        let reader = MultiVolumeReader::open(&backend, &first_vol).await.unwrap();
-        let hdr = reader.header().expect("header() must return Some");
+    assert!(
+        stats.volume_count > 1,
+        "20x2KB blocks on 50KB volumes must span multiple volumes (got {})",
+        stats.volume_count
+    );
+    let first_vol = temp_dir.path().join("det.era");
+    let reader = MultiVolumeReader::open(&backend, &first_vol).await.unwrap();
+    let hdr = reader.header().expect("header() must return Some");
 
-        // V27-10: Must always return the volume_sequence==0 header
-        assert_eq!(
-            hdr.volume_sequence(),
-            0,
-            "header() must return volume_sequence==0 deterministically"
-        );
-        assert_eq!(hdr.archive_id().0, archive_id.0);
-    }
+    // V27-10: Must always return the volume_sequence==0 header
+    assert_eq!(
+        hdr.volume_sequence(),
+        0,
+        "header() must return volume_sequence==0 deterministically"
+    );
+    assert_eq!(hdr.archive_id().0, archive_id.0);
 }
 
 // ═══════════════════════════════════════════════════════════════════════════

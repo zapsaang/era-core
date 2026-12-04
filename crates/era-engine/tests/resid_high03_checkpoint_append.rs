@@ -398,25 +398,35 @@ async fn append_start_fresh_failure_before_truncation_preserves_existing_archive
         non_ec_config(),
     )
     .await;
+    let small_before = fs::read(&small_path).unwrap();
     let mut writer = ArchiveWriter::builder(&small_path)
         .password(PASSWORD)
         .config(non_ec_config())
         .append_existing(true)
-        .enable_checkpoint(true)
         .recovery_options(RecoveryOptions::start_fresh())
+        .enable_checkpoint(false)
         .enable_erasure(false)
         .build()
         .await
         .unwrap();
+    assert_eq!(
+        fs::read(&small_path).unwrap(),
+        small_before,
+        "strict COW StartFresh append must keep live archive untouched before finalize()"
+    );
     assert!(
-        !CheckpointManager::exists(&small_path).await.unwrap(),
-        "successful StartFresh append must clear stale backup footer after truncation"
+        CheckpointManager::exists(&small_path).await.unwrap(),
+        "strict COW append must keep live checkpoint untouched before finalize()"
     );
     writer
         .add_bytes(APPENDED_NAME, APPENDED_BYTES)
         .await
         .unwrap();
     writer.finalize().await.unwrap();
+    assert!(
+        !CheckpointManager::exists(&small_path).await.unwrap(),
+        "committed StartFresh append must clear stale checkpoint pointer on finalize()"
+    );
 
     assert_extraction(
         &small_path,
@@ -613,6 +623,7 @@ async fn interrupted_start_fresh_on_legacy_checkpoint_allows_subsequent_append()
     )
     .await;
     legacy::rewrite_as_legacy(&archive_path).await;
+    let legacy_before = fs::read(&archive_path).unwrap();
 
     {
         let mut writer = ArchiveWriter::builder(&archive_path)
@@ -625,13 +636,19 @@ async fn interrupted_start_fresh_on_legacy_checkpoint_allows_subsequent_append()
             .build()
             .await
             .unwrap();
-        assert!(!CheckpointManager::exists(&archive_path).await.unwrap());
+        assert_eq!(
+            fs::read(&archive_path).unwrap(),
+            legacy_before,
+            "strict COW StartFresh must keep live archive byte-identical before finalize()"
+        );
+        assert!(CheckpointManager::exists(&archive_path).await.unwrap());
         writer
             .add_bytes("uncommitted.bin", b"uncommitted")
             .await
             .unwrap();
         drop(writer);
     }
+    assert_eq!(fs::read(&archive_path).unwrap(), legacy_before);
 
     let mut reader = ArchiveReader::open(&archive_path, PASSWORD).await.unwrap();
     let stats = reader.verify().await.unwrap();

@@ -59,11 +59,15 @@ fn arb_footer() -> impl Strategy<Value = Footer> {
                 .boxed()
             };
 
-            // backup_header_offset: 0 or >= DATA_REGION_START
-            let backup_strat = prop_oneof![Just(0u64), DATA_REGION_START..=u64::MAX / 2];
+            // backup_header_offset: 0 or >= data_end
+            let backup_strat = prop_oneof![Just(0u64), data_end..=u64::MAX];
 
-            // checkpoint offset: 0 or within [DATA_REGION_START, data_end]
-            let ckpt_strat = prop_oneof![Just(0u64), DATA_REGION_START..=data_end];
+            // checkpoint offset: 0 or strictly inside [DATA_REGION_START, data_end)
+            let ckpt_strat: BoxedStrategy<u64> = if data_end <= DATA_REGION_START {
+                Just(0u64).boxed()
+            } else {
+                prop_oneof![Just(0u64), DATA_REGION_START..data_end].boxed()
+            };
 
             (
                 Just(data_end),

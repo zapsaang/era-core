@@ -196,42 +196,31 @@ impl<R: StorageReader> VolumeReader<R> {
             Err(_) => return Ok(None),
         };
 
-        // Search backwards for footer magic pattern "ERAF" using windowed scan.
-        // First pass: check 128-byte aligned offsets (footer is FOOTER_SIZE=128 bytes,
-        // typically written at aligned positions). Second pass: check remaining positions.
+        // Search backwards for footer magic pattern "ERAF" directly in the buffered slice.
+        // Pass 1 checks 128-byte aligned offsets; Pass 2 scans remaining unaligned offsets.
         let magic = FOOTER_MAGIC;
         let search_limit = data.len().saturating_sub(FOOTER_SIZE);
 
-        // Pass 1: Aligned positions (step by FOOTER_SIZE) — most likely to hit
-        let mut aligned_positions: Vec<usize> = (0..=search_limit)
+        for i in (0..=(search_limit / FOOTER_SIZE))
             .rev()
-            .step_by(FOOTER_SIZE)
+            .map(|k| k * FOOTER_SIZE)
             .filter(|&i| data[i..i + magic.len()] == magic)
-            .collect();
-
-        // Pass 2: All remaining positions via windows() — catches unaligned footers
-        // windows() is vectorization-friendly and avoids manual byte-by-byte indexing
-        if aligned_positions.is_empty() {
-            if let Some(pos) = data[..=search_limit + magic.len() - 1]
-                .windows(magic.len())
-                .rposition(|w| w == magic)
-            {
-                if pos <= search_limit {
-                    aligned_positions.push(pos);
-                }
+        {
+            if let Ok(f) = Footer::from_bytes(&data[i..i + FOOTER_SIZE]) {
+                let footer_file_offset = start_offset + i as u64;
+                tracing::warn!("Recovered floating footer at offset {}", footer_file_offset);
+                return Ok(Some(f));
             }
         }
 
-        for i in aligned_positions {
-            // Possible match found - try to parse as footer
-            let footer_file_offset = start_offset + i as u64;
-
-            // Try to read footer from this offset
-            if let Ok(bytes) = reader.read_at(footer_file_offset, FOOTER_SIZE).await {
-                if let Ok(f) = Footer::from_bytes(&bytes) {
-                    tracing::warn!("Recovered floating footer at offset {}", footer_file_offset);
-                    return Ok(Some(f));
-                }
+        for i in (0..=search_limit)
+            .rev()
+            .filter(|&i| i % FOOTER_SIZE != 0 && data[i..i + magic.len()] == magic)
+        {
+            if let Ok(f) = Footer::from_bytes(&data[i..i + FOOTER_SIZE]) {
+                let footer_file_offset = start_offset + i as u64;
+                tracing::warn!("Recovered floating footer at offset {}", footer_file_offset);
+                return Ok(Some(f));
             }
         }
 
@@ -281,6 +270,25 @@ impl<R: StorageReader> VolumeReader<R> {
     #[must_use]
     pub fn footer(&self) -> Option<&Footer> {
         self.footer.as_ref()
+    }
+
+    /// Read both canonical footer copies directly `(primary_at_eof, backup_at_gap)` without
+    /// falling back to floating recovery.
+    ///
+    /// # Errors
+    /// Returns `CorruptedFooter` if the volume file is smaller than `HEADER_SIZE + FOOTER_SIZE`.
+    pub async fn footer_copies(&self) -> Result<(Option<Footer>, Option<Footer>)> {
+        let size = self.size();
+        if size < (HEADER_SIZE + FOOTER_SIZE) as u64 {
+            return Err(EraError::CorruptedFooter(format!(
+                "volume too small ({size} bytes) for header and footer"
+            )));
+        }
+        let primary = Self::try_read_footer(&self.reader, size).await.ok();
+        let backup = Self::try_read_footer_at(&self.reader, HEADER_SIZE as u64)
+            .await
+            .ok();
+        Ok((primary, backup))
     }
 
     /// Get the number of blocks in this volume
@@ -408,10 +416,21 @@ impl<R: StorageReader> VolumeReader<R> {
                 _ => None,
             };
 
+            let stride = if shard_data.is_some() {
+                header.length as u64
+            } else {
+                erasure_info.shard_size as u64
+            };
             shards.push((idx, shard_data));
-            offset = offset
-                .checked_add(ShardHeader::SIZE as u64 + header.length as u64)
-                .ok_or_else(|| EraError::InvalidFormat("shard offset overflow".into()))?;
+            offset = match offset.checked_add(ShardHeader::SIZE as u64 + stride) {
+                Some(o) => o,
+                None => {
+                    for remaining in (idx + 1)..total_shards {
+                        shards.push((remaining, None));
+                    }
+                    break;
+                }
+            };
         }
 
         Ok(shards)
@@ -557,8 +576,8 @@ impl<R: StorageReader> VolumeReader<R> {
                                     current_offset,
                                     data_len
                                 );
+                                consecutive_misses += 1;
                                 current_offset += BlockHeader::SIZE as u64;
-                                consecutive_misses = 0;
                                 continue;
                             }
 
@@ -608,29 +627,26 @@ impl<R: StorageReader> VolumeReader<R> {
                     }
 
                     // ShardHeader has no magic/version — ANY 8 bytes parse as valid.
-                    // CRC verification is mandatory to avoid wild jumps over IndexPage blocks.
-                    if let Ok(shard_header_bytes) =
-                        self.reader.read_at(current_offset, ShardHeader::SIZE).await
+                    // Reuse the already-read prefix and verify CRC to avoid redundant I/O and wild jumps.
+                    if let Some(shard_header) =
+                        ShardHeader::from_bytes(&header_bytes[..ShardHeader::SIZE])
                     {
-                        if let Some(shard_header) = ShardHeader::from_bytes(&shard_header_bytes) {
-                            let shard_len = shard_header.length as u64;
-                            if (shard_len as usize) <= MAX_SHARD_SIZE
-                                && current_offset + ShardHeader::SIZE as u64 + shard_len
-                                    <= end_offset
+                        let shard_len = shard_header.length as u64;
+                        if (shard_len as usize) <= MAX_SHARD_SIZE
+                            && current_offset + ShardHeader::SIZE as u64 + shard_len <= end_offset
+                        {
+                            if let Ok(shard_data) = self
+                                .reader
+                                .read_at(
+                                    current_offset + ShardHeader::SIZE as u64,
+                                    shard_len as usize,
+                                )
+                                .await
                             {
-                                if let Ok(shard_data) = self
-                                    .reader
-                                    .read_at(
-                                        current_offset + ShardHeader::SIZE as u64,
-                                        shard_len as usize,
-                                    )
-                                    .await
-                                {
-                                    if shard_header.verify(&shard_data) {
-                                        current_offset += ShardHeader::SIZE as u64 + shard_len;
-                                        consecutive_misses = 0;
-                                        continue;
-                                    }
+                                if shard_header.verify(&shard_data) {
+                                    current_offset += ShardHeader::SIZE as u64 + shard_len;
+                                    consecutive_misses = 0;
+                                    continue;
                                 }
                             }
                         }
@@ -764,5 +780,171 @@ mod tests {
 
         let read_block = reader.read_block(&location).await.unwrap();
         assert_eq!(read_block.data.as_ref(), &[42u8; 256]);
+    }
+
+    fn make_test_header() -> SuperHeader {
+        SuperHeader::new(
+            ArchiveId::new(),
+            vec![RecipientSlot::new(
+                RecipientType::Argon2idPassword,
+                Some([0x12; 8]),
+                vec![0xAB; 16],
+                vec![0xCD; 48],
+            )],
+            ArchiveConfig::default(),
+            [0u8; 16],
+            EncryptedVolumeKey::new(
+                KeyWrapAlgorithm::XChaCha20Poly1305,
+                [0u8; 24],
+                vec![0u8; 48],
+            ),
+            AccessPolicy::AnyOfN,
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn read_erasure_shards_advances_by_erasure_shard_size_on_crc_failure() {
+        use era_common::{compute_shard_crc, ErasureBlockInfo, ShardHeader};
+        use era_storage::MemoryStorageBackend;
+
+        let backend = MemoryStorageBackend::new();
+        let path = Path::new("ec_crc_stride.era");
+        let header = make_test_header();
+        let mut writer = VolumeWriter::create(&backend, path, header.clone())
+            .await
+            .unwrap();
+
+        let shard_size = 64u32;
+        let s0 = vec![0x11u8; shard_size as usize];
+        let s1 = vec![0x22u8; shard_size as usize];
+        // Corrupt shard 0 length in its ShardHeader (wrong length != 64, same CRC -> verify fails!)
+        let bad_hdr0 = ShardHeader::new(shard_size + 13, compute_shard_crc(&s0));
+        let ok_hdr1 = ShardHeader::new(shard_size, compute_shard_crc(&s1));
+
+        let start = writer.write_raw(&bad_hdr0.to_bytes()).await.unwrap();
+        writer.write_raw(&s0).await.unwrap();
+        writer.write_raw(&ok_hdr1.to_bytes()).await.unwrap();
+        writer.write_raw(&s1).await.unwrap();
+        writer.finalize().await.unwrap();
+
+        let vr = VolumeReader::open(&backend, path).await.unwrap();
+        let info = ErasureBlockInfo {
+            data_shards: 1,
+            parity_shards: 1,
+            shard_size,
+            original_len: shard_size,
+        };
+        let loc = BlockLocation::erasure(header.volume_id(), 0, start, 144, info, vec![], vec![])
+            .unwrap();
+        let res = vr.read_erasure_shards(&loc, &info).await.unwrap();
+        assert!(res[0].1.is_none(), "corrupted shard 0 must return None");
+        assert_eq!(
+            res[1].1.as_deref(),
+            Some(s1.as_slice()),
+            "shard 1 must still be decoded using erasure_info.shard_size stride"
+        );
+    }
+
+    #[tokio::test]
+    async fn floating_footer_recovery_skips_aligned_and_trailing_fake_eraf_magic() {
+        use era_storage::{MemoryStorageBackend, StorageWriter};
+
+        let backend = MemoryStorageBackend::new();
+        let path = Path::new("floating_fake_eraf.era");
+        let real_footer = crate::Footer::builder(DATA_REGION_START + 512, 1, 1).build();
+
+        // Build unaligned real footer preceded and followed by fake aligned & unaligned ERAF magics.
+        let mut raw_w = backend.create(path).await.unwrap();
+        raw_w
+            .append(&make_test_header().to_bytes().unwrap())
+            .await
+            .unwrap();
+        raw_w
+            .append(&[0u8; crate::BACKUP_FOOTER_GAP])
+            .await
+            .unwrap(); // offset 4224 = DATA_REGION_START
+        raw_w.append(&[0x11u8; 512]).await.unwrap();
+        raw_w.append(&[0xAAu8; 17]).await.unwrap(); // misalign real footer
+        raw_w
+            .append(&real_footer.to_bytes().unwrap())
+            .await
+            .unwrap();
+        raw_w.append(&[0xBBu8; 13]).await.unwrap();
+        raw_w.append(&crate::FOOTER_MAGIC[..]).await.unwrap(); // trailing unaligned fake ERAF
+        raw_w.append(&[0u8; 256]).await.unwrap();
+        // Inject an aligned fake ERAF at HEADER_SIZE + 128 that fails Footer::from_bytes.
+        raw_w
+            .write_at(HEADER_SIZE as u64 + 128, &crate::FOOTER_MAGIC[..])
+            .await
+            .unwrap();
+        raw_w.close().await.unwrap();
+
+        let vr = VolumeReader::open(&backend, path)
+            .await
+            .expect("floating recovery must skip fake aligned/unaligned ERAF and find real footer");
+        assert_eq!(
+            vr.footer().unwrap().data_end_offset(),
+            real_footer.data_end_offset()
+        );
+    }
+
+    #[tokio::test]
+    async fn footer_copies_reports_primary_backup_and_undersized_volumes() {
+        use era_storage::{MemoryStorageBackend, StorageWriter};
+
+        let backend = MemoryStorageBackend::new();
+        let path = Path::new("footer_copies.era");
+        let mut writer = VolumeWriter::create(&backend, path, make_test_header())
+            .await
+            .unwrap();
+        writer.write_raw(&[0x33u8; 256]).await.unwrap();
+        writer.finalize().await.unwrap();
+
+        let vr = VolumeReader::open(&backend, path).await.unwrap();
+        let (p, b) = vr.footer_copies().await.unwrap();
+        assert!(p.is_some() && b.is_some());
+
+        // Corrupt primary footer only -> (None, Some)
+        let bytes = backend
+            .open_read(path)
+            .await
+            .unwrap()
+            .read_all_from(0)
+            .await
+            .unwrap();
+        let mut corrupt_primary = bytes.to_vec();
+        let len = corrupt_primary.len();
+        corrupt_primary[len - 1] ^= 0xFF;
+        let path_cp = Path::new("corrupt_primary.era");
+        let mut w = backend.create(path_cp).await.unwrap();
+        w.append(&corrupt_primary).await.unwrap();
+        w.close().await.unwrap();
+        let vr_cp = VolumeReader::open(&backend, path_cp).await.unwrap();
+        let (p_cp, b_cp) = vr_cp.footer_copies().await.unwrap();
+        assert!(p_cp.is_none());
+        assert!(b_cp.is_some());
+
+        // Corrupt backup footer only -> (Some, None)
+        let mut corrupt_backup = bytes.to_vec();
+        corrupt_backup[HEADER_SIZE + 5] ^= 0x01;
+        let path_cb = Path::new("corrupt_backup.era");
+        let mut w = backend.create(path_cb).await.unwrap();
+        w.append(&corrupt_backup).await.unwrap();
+        w.close().await.unwrap();
+        let vr_cb = VolumeReader::open(&backend, path_cb).await.unwrap();
+        let (p_cb, b_cb) = vr_cb.footer_copies().await.unwrap();
+        assert!(p_cb.is_some());
+        assert!(b_cb.is_none());
+
+        // Undersized volume -> Err
+        let path_small = Path::new("undersized.era");
+        let mut w = backend.create(path_small).await.unwrap();
+        w.append(&make_test_header().to_bytes().unwrap())
+            .await
+            .unwrap();
+        w.close().await.unwrap();
+        let vr_small = VolumeReader::open(&backend, path_small).await.unwrap();
+        assert!(vr_small.footer_copies().await.is_err());
     }
 }

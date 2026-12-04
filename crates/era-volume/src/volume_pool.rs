@@ -9,7 +9,7 @@ use era_common::{
     EraError, ErasureCodeConfig, MatrixBlockLocation, MatrixDistributionConfig, MatrixShardEntry,
     Result, ShardHeader, VolumeId,
 };
-use era_storage::{StorageBackend, StorageReader, StorageWriter};
+use era_storage::StorageBackend;
 use std::collections::{HashMap, HashSet};
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
@@ -47,6 +47,13 @@ fn check_retained_volume_size(retained_end: u64, max_volume_size: u64) -> Result
         )));
     }
     Ok(())
+}
+
+/// Maximum payload capacity inside a fresh empty volume given `max_volume_size`,
+/// reserving both leading structure (`DATA_REGION_START`) and trailing metadata (`PER_VOLUME_OVERHEAD`).
+#[inline]
+const fn max_per_volume_payload(max_volume_size: u64) -> u64 {
+    max_volume_size.saturating_sub(crate::DATA_REGION_START + crate::PER_VOLUME_OVERHEAD)
 }
 
 /// Configuration for the volume pool.
@@ -152,8 +159,6 @@ pub struct VolumePool<B: StorageBackend> {
     append_start_positions: HashMap<u16, u64>,
     /// Volume count when this pool was opened for append (used to detect rotation of retired headers).
     initial_total_volumes: u16,
-    /// Newly created rotated volume filenames during an uncommitted append session.
-    uncommitted_rotated_files: Vec<String>,
 }
 
 /// Snapshot of an existing volume supplied to [`VolumePool::open_append_non_ec_at`].
@@ -164,57 +169,35 @@ pub struct ExistingAppendVolume {
     pub block_count: u32,
 }
 
-async fn clear_live_checkpoint_pointers<B: StorageBackend>(backend: &B, path: &Path) -> Result<()> {
-    let reader = backend.open_read(path).await?;
-    let size = reader.size();
-    let header_and_footer = (crate::HEADER_SIZE + crate::FOOTER_SIZE) as u64;
-    if size >= header_and_footer {
-        let primary_offset = size - crate::FOOTER_SIZE as u64;
-        if let Ok(footer_bytes) = reader.read_at(primary_offset, crate::FOOTER_SIZE).await {
-            if let Ok(orig) = crate::Footer::from_bytes(&footer_bytes) {
-                if orig.last_checkpoint_offset() > 0 {
-                    let cleared = crate::Footer::builder(
-                        orig.data_end_offset(),
-                        orig.block_count(),
-                        orig.sequence_number(),
-                    )
-                    .catalog(
-                        orig.catalog_offset(),
-                        orig.catalog_size(),
-                        orig.catalog_block_id(),
-                    )
-                    .checkpoint(0, 0)
-                    .manifest(orig.manifest_offset(), orig.manifest_block_id())
-                    .index(
-                        orig.index_offset(),
-                        orig.index_size(),
-                        orig.index_block_id(),
-                    )
-                    .backup_header(orig.backup_header_offset())
-                    .build();
-                    let cleared_bytes = cleared.to_bytes()?;
-                    drop(reader);
-                    let mut writer = backend.open_append(path).await?;
-                    writer
-                        .write_at(crate::HEADER_SIZE as u64, &cleared_bytes)
-                        .await?;
-                    writer.write_at(primary_offset, &cleared_bytes).await?;
-                    writer.sync_data().await?;
-                    writer.close().await?;
-                    return Ok(());
-                }
+struct Phase2DropGuard<'a, B: StorageBackend> {
+    backend: &'a B,
+    snapshots: Vec<(PathBuf, PathBuf)>,
+    published_new: Vec<PathBuf>,
+    remaining_staged: HashSet<PathBuf>,
+    overwritten_count: usize,
+    active: bool,
+}
+
+impl<B: StorageBackend> Drop for Phase2DropGuard<'_, B> {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        // Only remove staged files, snapshots, and newly published volumes if cancellation
+        // happened before any live existing volume was overwritten; otherwise preserve them
+        // on disk for recovery.
+        if self.overwritten_count == 0 {
+            for (_, snap) in self.snapshots.drain(..) {
+                self.backend.remove_sync_on_drop(&snap);
+            }
+            for target in self.published_new.drain(..) {
+                self.backend.remove_sync_on_drop(&target);
+            }
+            for staged in self.remaining_staged.drain() {
+                self.backend.remove_sync_on_drop(&staged);
             }
         }
     }
-    drop(reader);
-    if size >= crate::DATA_REGION_START {
-        let mut writer = backend.open_append(path).await?;
-        let zeros = [0u8; crate::BACKUP_FOOTER_GAP];
-        writer.write_at(crate::HEADER_SIZE as u64, &zeros).await?;
-        writer.sync_data().await?;
-        writer.close().await?;
-    }
-    Ok(())
 }
 
 impl<B: StorageBackend> Drop for VolumePool<B> {
@@ -224,9 +207,6 @@ impl<B: StorageBackend> Drop for VolumePool<B> {
             if let Some(staged_path) = retired.staged_path {
                 self.backend.remove_sync_on_drop(&staged_path);
             }
-        }
-        for filename in self.uncommitted_rotated_files.drain(..) {
-            self.backend.remove_sync_on_drop(Path::new(&filename));
         }
     }
 }
@@ -251,8 +231,9 @@ impl<B: StorageBackend> VolumePool<B> {
         }
         let mut writers = Vec::with_capacity(volume_count);
         let mut sequences = Vec::with_capacity(volume_count);
+        let mut created_files: Vec<String> = Vec::with_capacity(volume_count);
 
-        // Create initial volumes
+        // Create initial volumes, cleaning up any earlier created files on error.
         for seq in 0..total_volumes {
             let mut header = template_header.clone();
             // Each volume must have a unique volume_id for identification
@@ -260,9 +241,29 @@ impl<B: StorageBackend> VolumePool<B> {
             header.set_volume_sequence(seq);
             header.set_total_volumes(total_volumes);
             let volume_path = config.volume_path(seq);
-            let volume_filename = extract_filename(&volume_path)?;
+            let volume_filename = match extract_filename(&volume_path) {
+                Ok(name) => name.to_string(),
+                Err(err) => {
+                    writers.clear();
+                    for f in created_files {
+                        let _ = backend.delete(Path::new(&f)).await;
+                    }
+                    return Err(err);
+                }
+            };
 
-            let writer = VolumeWriter::create(&backend, Path::new(volume_filename), header).await?;
+            let writer =
+                match VolumeWriter::create(&backend, Path::new(&volume_filename), header).await {
+                    Ok(w) => w,
+                    Err(err) => {
+                        writers.clear();
+                        for f in created_files {
+                            let _ = backend.delete(Path::new(&f)).await;
+                        }
+                        return Err(err);
+                    }
+                };
+            created_files.push(volume_filename);
             writers.push(writer);
             sequences.push(seq);
         }
@@ -285,7 +286,6 @@ impl<B: StorageBackend> VolumePool<B> {
             initial_committed_ends: Vec::new(),
             append_start_positions: HashMap::new(),
             initial_total_volumes: 0,
-            uncommitted_rotated_files: Vec::new(),
         };
 
         Ok(pool)
@@ -324,6 +324,13 @@ impl<B: StorageBackend> VolumePool<B> {
             let volume_filename = extract_filename(&volume_path)?;
 
             let reader = VolumeReader::open(&backend, Path::new(volume_filename)).await?;
+            if reader.header().archive_id() != template_header.archive_id() {
+                return Err(era_common::EraError::CorruptedHeader(format!(
+                    "volume at sequence {seq} belongs to archive {}, expected {}",
+                    reader.header().archive_id(),
+                    template_header.archive_id()
+                )));
+            }
             if reader.header().volume_sequence() != seq {
                 return Err(era_common::EraError::CorruptedHeader(format!(
                     "volume at sequence {seq} has header sequence {}",
@@ -334,9 +341,7 @@ impl<B: StorageBackend> VolumePool<B> {
                 .footer()
                 .ok_or_else(|| era_common::EraError::CorruptedFooter("Missing footer".into()))?;
 
-            if volume_count == 1 {
-                check_retained_volume_size(footer.data_end_offset(), config.max_volume_size)?;
-            }
+            check_retained_volume_size(footer.data_end_offset(), config.max_volume_size)?;
             let writer = VolumeWriter::open_append(
                 &backend,
                 Path::new(volume_filename),
@@ -379,7 +384,6 @@ impl<B: StorageBackend> VolumePool<B> {
             initial_committed_ends,
             append_start_positions,
             initial_total_volumes: total_volumes,
-            uncommitted_rotated_files: Vec::new(),
         })
     }
 
@@ -482,12 +486,20 @@ impl<B: StorageBackend> VolumePool<B> {
         for (expected_idx, vol) in existing_volumes.into_iter().enumerate() {
             let seq = u16::try_from(expected_idx)
                 .map_err(|_| EraError::InvalidConfig("volume sequence exceeds u16".into()))?;
+            if vol.header.archive_id() != template_header.archive_id() {
+                return Err(era_common::EraError::CorruptedHeader(format!(
+                    "volume at sequence {expected_idx} belongs to archive {}, expected {}",
+                    vol.header.archive_id(),
+                    template_header.archive_id()
+                )));
+            }
             if usize::from(vol.header.volume_sequence()) != expected_idx {
                 return Err(era_common::EraError::InvalidConfig(format!(
                     "expected volume sequence {expected_idx}, found {}",
                     vol.header.volume_sequence()
                 )));
             }
+            check_retained_volume_size(vol.retained_end, config.max_volume_size)?;
             if expected_idx < last_idx {
                 append_start_positions.insert(seq, vol.retained_end);
                 volume_sizes.push((seq, vol.retained_end));
@@ -503,7 +515,6 @@ impl<B: StorageBackend> VolumePool<B> {
             } else {
                 let volume_path = config.volume_path(seq);
                 let volume_filename = extract_filename(&volume_path)?;
-                check_retained_volume_size(vol.retained_end, config.max_volume_size)?;
                 let writer = VolumeWriter::open_append_at(
                     &backend,
                     Path::new(volume_filename),
@@ -542,7 +553,6 @@ impl<B: StorageBackend> VolumePool<B> {
             initial_committed_ends,
             append_start_positions,
             initial_total_volumes: total_volumes,
-            uncommitted_rotated_files: Vec::new(),
         })
     }
 
@@ -552,6 +562,7 @@ impl<B: StorageBackend> VolumePool<B> {
         self.writers
             .iter()
             .map(|w| w.block_count())
+            .chain(self.retired_volumes.iter().map(|(_, s)| s.block_count))
             .max()
             .unwrap_or(0)
     }
@@ -581,6 +592,7 @@ impl<B: StorageBackend> VolumePool<B> {
 
         let mut new_writers = Vec::with_capacity(volume_count);
         let mut new_sequences = Vec::with_capacity(volume_count);
+        let mut created_files: Vec<PathBuf> = Vec::with_capacity(volume_count);
 
         let is_append_session = !self.append_start_positions.is_empty();
         for next_sequence in first_new_sequence..new_total {
@@ -590,15 +602,39 @@ impl<B: StorageBackend> VolumePool<B> {
             header.set_total_volumes(new_total);
 
             let volume_path = self.config.volume_path(next_sequence);
-            let volume_filename = extract_filename(&volume_path)?;
-
-            let writer = if is_append_session {
-                VolumeWriter::create_staged(&self.backend, Path::new(volume_filename), header)
-                    .await?
-            } else {
-                VolumeWriter::create(&self.backend, Path::new(volume_filename), header).await?
+            let volume_filename = match extract_filename(&volume_path) {
+                Ok(name) => name.to_string(),
+                Err(err) => {
+                    new_writers.clear();
+                    for path in created_files {
+                        let _ = self.backend.delete(&path).await;
+                    }
+                    return Err(err);
+                }
             };
 
+            let writer_res = if is_append_session {
+                VolumeWriter::create_staged(&self.backend, Path::new(&volume_filename), header)
+                    .await
+            } else {
+                VolumeWriter::create(&self.backend, Path::new(&volume_filename), header).await
+            };
+            let writer = match writer_res {
+                Ok(w) => w,
+                Err(err) => {
+                    new_writers.clear();
+                    for path in created_files {
+                        let _ = self.backend.delete(&path).await;
+                    }
+                    return Err(err);
+                }
+            };
+
+            if let Some(staged) = writer.staged_path() {
+                created_files.push(staged.to_path_buf());
+            } else {
+                created_files.push(PathBuf::from(volume_filename));
+            }
             new_writers.push(writer);
             new_sequences.push(next_sequence);
         }
@@ -747,10 +783,7 @@ impl<B: StorageBackend> VolumePool<B> {
     }
 
     fn check_fresh_volume_space(&self, slot: usize, required: u64) -> Result<()> {
-        let available = self
-            .config
-            .max_volume_size
-            .saturating_sub(crate::DATA_REGION_START + crate::PER_VOLUME_OVERHEAD);
+        let available = max_per_volume_payload(self.config.max_volume_size);
         if required > available {
             return Err(era_common::EraError::VolumeSpaceExhausted {
                 volume: slot,
@@ -762,7 +795,8 @@ impl<B: StorageBackend> VolumePool<B> {
         Ok(())
     }
 
-    /// Clear stale backup footer bytes and checkpoint state on a writable volume slot.
+    /// Clear checkpoint state across writable and retired volumes without mutating live
+    /// COW append volumes before finalization commits.
     ///
     /// # Errors
     /// Returns `InvalidConfig` if `slot` is out of bounds or propagates backend I/O errors.
@@ -773,11 +807,11 @@ impl<B: StorageBackend> VolumePool<B> {
             ))
         })?;
         writer.clear_backup_footer_gap().await?;
-        if let Some(&seq) = self.sequences.get(slot) {
-            if self.append_start_positions.contains_key(&seq) {
-                let volume_path = self.config.volume_path(seq);
-                let volume_filename = extract_filename(&volume_path)?;
-                clear_live_checkpoint_pointers(&self.backend, Path::new(volume_filename)).await?;
+        for (_, retired) in &mut self.retired_volumes {
+            if retired.last_checkpoint_offset != 0 || retired.last_checkpoint_block_id != 0 {
+                retired.last_checkpoint_offset = 0;
+                retired.last_checkpoint_block_id = 0;
+                retired.checkpoint_cleared = true;
             }
         }
         Ok(())
@@ -889,9 +923,7 @@ impl<B: StorageBackend> VolumePool<B> {
             )));
         }
 
-        // MN34-01: Use BlockHeader::SIZE (not raw `4`) to match volume_can_fit()/needs_expansion() reservation
-        let reserved = super::PER_VOLUME_OVERHEAD;
-        let max_volume_shard_size = self.config.max_volume_size.saturating_sub(reserved);
+        let max_volume_shard_size = max_per_volume_payload(self.config.max_volume_size);
 
         if shard_size > max_volume_shard_size {
             return Err(era_common::EraError::InvalidConfig(format!(
@@ -1497,8 +1529,10 @@ impl<B: StorageBackend> VolumePool<B> {
                 for (seq, mut state) in &mut retired_iter {
                     if state.staged_path.is_none()
                         && final_total_volumes == self.initial_total_volumes
+                        && !state.has_stale_metadata_pointers()
                     {
-                        // Pre-existing retired volume untouched when no rotation updated total_volumes.
+                        // Pre-existing retired volume untouched when no rotation updated total_volumes
+                        // and no stale catalog/index/manifest/checkpoint pointers remain.
                         continue;
                     }
                     let volume_path = self.config.volume_path(seq);
@@ -1556,37 +1590,76 @@ impl<B: StorageBackend> VolumePool<B> {
                 }
             }
 
-            let mut published_new: Vec<PathBuf> = Vec::new();
-            let mut any_existing_overwritten = false;
+            let mut guard = Phase2DropGuard {
+                backend: &self.backend,
+                snapshots: Vec::with_capacity(existing_entries.len()),
+                published_new: Vec::with_capacity(new_entries.len()),
+                remaining_staged,
+                overwritten_count: 0,
+                active: true,
+            };
+
             let phase2_res: Result<()> = async {
-                for (target, staged) in new_entries {
-                    self.backend.rename_replace(&staged, &target).await?;
-                    remaining_staged.remove(&staged);
-                    published_new.push(target);
+                static ROLLBACK_SEQ: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(0);
+                let pid = std::process::id();
+                for (target, _) in &existing_entries {
+                    let seq = ROLLBACK_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let snap_path = PathBuf::from(format!(
+                        "{}.era-rollback.{}.{}",
+                        target.to_string_lossy(),
+                        pid,
+                        seq
+                    ));
+                    self.backend
+                        .snapshot_for_rollback(target, &snap_path)
+                        .await?;
+                    guard.snapshots.push((target.clone(), snap_path));
                 }
-                for (target, staged) in existing_entries {
-                    self.backend.rename_replace(&staged, &target).await?;
-                    any_existing_overwritten = true;
-                    remaining_staged.remove(&staged);
+
+                for (target, staged) in &new_entries {
+                    self.backend.rename_replace(staged, target).await?;
+                    guard.remaining_staged.remove(staged);
+                    guard.published_new.push(target.clone());
+                }
+                for (target, staged) in &existing_entries {
+                    self.backend.rename_replace(staged, target).await?;
+                    guard.overwritten_count += 1;
+                    guard.remaining_staged.remove(staged);
                 }
                 Ok(())
             }
             .await;
 
             if let Err(err) = phase2_res {
-                if !any_existing_overwritten {
-                    for new_target in published_new {
-                        let _ = self.backend.delete(&new_target).await;
+                let mut all_restores_succeeded = true;
+                let overwritten = guard.overwritten_count;
+                for (target, snap) in guard.snapshots[..overwritten].iter().rev() {
+                    if self.backend.rename_replace(snap, target).await.is_err() {
+                        all_restores_succeeded = false;
                     }
                 }
-                for staged in remaining_staged {
-                    let _ = self.backend.delete(&staged).await;
+                if all_restores_succeeded {
+                    for (_, snap) in &guard.snapshots[overwritten..] {
+                        let _ = self.backend.delete(snap).await;
+                    }
+                    for new_target in &guard.published_new {
+                        let _ = self.backend.delete(new_target).await;
+                    }
+                    for staged in &guard.remaining_staged {
+                        let _ = self.backend.delete(staged).await;
+                    }
                 }
+                guard.active = false;
                 return Err(err);
+            }
+
+            guard.active = false;
+            for (_, snap) in &guard.snapshots {
+                let _ = self.backend.delete(snap).await;
             }
         }
 
-        self.uncommitted_rotated_files.clear();
         Ok(stats)
     }
 
@@ -1642,7 +1715,11 @@ impl<B: StorageBackend> VolumePool<B> {
         let volume_path = self.config.volume_path(new_sequence);
         let volume_filename = extract_filename(&volume_path)?;
 
-        let writer = VolumeWriter::create(backend, Path::new(volume_filename), header).await?;
+        let writer = if !self.append_start_positions.is_empty() {
+            VolumeWriter::create_staged(backend, Path::new(volume_filename), header).await?
+        } else {
+            VolumeWriter::create(backend, Path::new(volume_filename), header).await?
+        };
 
         let slot = self.writers.len();
         self.writers.push(writer);
@@ -1664,10 +1741,9 @@ impl<B: StorageBackend> VolumePool<B> {
     /// # Errors
     /// Returns `InvalidConfig` if the required size exceeds the maximum per-volume capacity.
     pub fn needs_expansion(&self, required_size: u64) -> Result<bool> {
-        // First check if the data is inherently too large for any single volume
-        // Must match volume_can_fit() reservation: structural overhead + minimum block metadata
-        let reserved = super::PER_VOLUME_OVERHEAD;
-        let max_per_volume = self.config.max_volume_size.saturating_sub(reserved);
+        // First check if the data is inherently too large for any single volume,
+        // matching check_fresh_volume_space() reservation.
+        let max_per_volume = max_per_volume_payload(self.config.max_volume_size);
         if required_size > max_per_volume {
             return Err(era_common::EraError::InvalidConfig(format!(
                 "required size {} exceeds maximum per-volume capacity {}",
@@ -2683,6 +2759,10 @@ mod tests {
 
             async fn stat(&self, path: &Path) -> Result<StorageMetadata> {
                 self.inner.stat(path).await
+            }
+
+            async fn snapshot_for_rollback(&self, src: &Path, dst: &Path) -> Result<()> {
+                self.inner.snapshot_for_rollback(src, dst).await
             }
         }
 

@@ -309,7 +309,7 @@ impl<R: StorageReader> MultiVolumeReader<R> {
         let mut volume_paths = vec![first_volume_path.to_path_buf()];
 
         // Try to find additional volumes
-        let base_path = first_volume_path.with_extension("");
+        let base_path = crate::archive_base_path(first_volume_path);
         for seq in 1..MAX_VOLUME_SCAN {
             let next_path = crate::volume_path(&base_path, seq);
             let next_filename = extract_filename(&next_path)?;

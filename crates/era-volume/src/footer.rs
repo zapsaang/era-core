@@ -423,6 +423,19 @@ impl Footer {
             )));
         }
 
+        // Reject non-zero reserved bytes (unused bytes must be 0 in v1).
+        if fields_buf[5] != 0 {
+            return Err(EraError::CorruptedFooter(format!(
+                "Non-zero reserved1 footer byte: 0x{:02X}",
+                fields_buf[5]
+            )));
+        }
+        if fields_buf[20..24] != [0u8; 4] {
+            return Err(EraError::CorruptedFooter(
+                "Non-zero reserved2 footer bytes".into(),
+            ));
+        }
+
         // Validate field ranges:
         // data_end_offset must be at least DATA_REGION_START (4224 = HEADER_SIZE + BACKUP_FOOTER_GAP).
         // Zero or [1, 4224) allows metadata offsets to bypass region checks or land in the backup footer gap.
@@ -456,19 +469,26 @@ impl Footer {
             footer.index_size,
             footer.data_end_offset,
         )?;
-        if footer.last_checkpoint_offset != 0
-            && footer.last_checkpoint_offset > footer.data_end_offset
+        if footer.backup_header_offset != 0 && footer.backup_header_offset < footer.data_end_offset
         {
             return Err(EraError::CorruptedFooter(format!(
-                "last_checkpoint_offset {} exceeds data_end_offset {}",
+                "backup_header_offset {} is inside data region (< data_end_offset {})",
+                footer.backup_header_offset, footer.data_end_offset
+            )));
+        }
+        if footer.last_checkpoint_offset != 0
+            && footer.last_checkpoint_offset >= footer.data_end_offset
+        {
+            return Err(EraError::CorruptedFooter(format!(
+                "last_checkpoint_offset {} must be strictly before data_end_offset {}",
                 footer.last_checkpoint_offset, footer.data_end_offset
             )));
         }
         // Cross-field validation — manifest offset must be contained
-        // within the data region when present (manifest size is in its BlockHeader).
-        if footer.manifest_offset != 0 && footer.manifest_offset > footer.data_end_offset {
+        // strictly within the data region when present (manifest size is in its BlockHeader).
+        if footer.manifest_offset != 0 && footer.manifest_offset >= footer.data_end_offset {
             return Err(EraError::CorruptedFooter(format!(
-                "manifest region offset {} exceeds data_end_offset {}",
+                "manifest region offset {} must be strictly before data_end_offset {}",
                 footer.manifest_offset, footer.data_end_offset
             )));
         }
@@ -780,14 +800,14 @@ mod tests {
             catalog_offset,
             catalog_size,
             0xFFFF_FFFF,           // catalog_block_id
-            0xFFFF_FFFF_FFFF_FFFF, // last_checkpoint_offset
+            0xFFFF_FFFF_FFFF_FF00, // last_checkpoint_offset (< data_end)
             0xFFFF_FFFF,           // last_checkpoint_block_id
             0xFFFF_FFFF,           // manifest_block_id
             index_offset,
             index_size,
             0xFFFF_FFFF,           // index_block_id
             0xFFFF_FFFF_FFFF_FFFF, // backup_header_offset
-            0xFFFF_FFFF_FFFF_FFFF, // manifest_offset
+            0xFFFF_FFFF_FFFF_FE00, // manifest_offset (< data_end)
         );
 
         // Must still serialize to exactly 128 bytes even with max values
@@ -803,8 +823,9 @@ mod tests {
         assert_eq!(restored.block_count(), 0xFFFF_FFFF);
         assert_eq!(restored.catalog_offset(), catalog_offset);
         assert_eq!(restored.catalog_size(), catalog_size);
+        assert_eq!(restored.last_checkpoint_offset(), 0xFFFF_FFFF_FFFF_FF00);
         assert_eq!(restored.manifest_block_id(), 0xFFFF_FFFF);
-        assert_eq!(restored.manifest_offset(), 0xFFFF_FFFF_FFFF_FFFF);
+        assert_eq!(restored.manifest_offset(), 0xFFFF_FFFF_FFFF_FE00);
         assert_eq!(restored.index_offset(), index_offset);
         assert_eq!(restored.index_size(), index_size);
     }
@@ -948,7 +969,7 @@ mod tests {
             .catalog(5000, 200, 3)
             .manifest(8000, 7)
             .index(6000, 300, 4)
-            .backup_header(9000)
+            .backup_header(10000)
             .build();
         assert_eq!(footer.manifest_offset(), 8000);
         assert_eq!(footer.manifest_block_id(), 7);
@@ -1035,6 +1056,49 @@ mod tests {
         assert!(
             Footer::from_bytes(&oob_ckpt).is_err(),
             "Footer::from_bytes must reject last_checkpoint_offset exceeding data_end_offset"
+        );
+    }
+
+    #[test]
+    fn footer_from_bytes_rejects_nonzero_reserved_and_invalid_boundaries() {
+        let valid = Footer::builder(8192, 1, 1)
+            .backup_header(8192)
+            .manifest(4224, 0)
+            .checkpoint(4224, 0)
+            .build();
+        let valid_bytes = valid.to_bytes().unwrap();
+
+        // Non-zero reserved1 / reserved2 even with valid recomputed checksum must fail.
+        for (idx, val) in [(5usize, 1u8), (20usize, 0xAAu8)] {
+            let mut tampered = valid_bytes;
+            tampered[idx] = val;
+            let mut h = blake3::Hasher::new();
+            h.update(FOOTER_DOMAIN);
+            h.update(&tampered[..96]);
+            tampered[96..128].copy_from_slice(h.finalize().as_bytes());
+            assert!(
+                Footer::from_bytes(&tampered).is_err(),
+                "non-zero reserved footer byte at {idx} must be rejected"
+            );
+        }
+
+        // backup_header_offset inside data region (< data_end_offset) must fail.
+        let bad_backup = Footer::builder(8192, 1, 1).backup_header(5000).build();
+        assert!(
+            Footer::from_bytes(&bad_backup.to_bytes().unwrap()).is_err(),
+            "backup_header_offset < data_end_offset must be rejected"
+        );
+
+        // manifest_offset == data_end_offset and last_checkpoint_offset == data_end_offset must fail.
+        let bad_manifest = Footer::builder(8192, 1, 1).manifest(8192, 0).build();
+        assert!(
+            Footer::from_bytes(&bad_manifest.to_bytes().unwrap()).is_err(),
+            "manifest_offset == data_end_offset must be rejected"
+        );
+        let bad_ckpt = Footer::builder(8192, 1, 1).checkpoint(8192, 0).build();
+        assert!(
+            Footer::from_bytes(&bad_ckpt.to_bytes().unwrap()).is_err(),
+            "last_checkpoint_offset == data_end_offset must be rejected"
         );
     }
 }

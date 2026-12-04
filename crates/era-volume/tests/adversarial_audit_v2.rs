@@ -178,13 +178,12 @@ async fn test_open_append_forged_data_end_offset() {
         0,
     );
 
-    // open_append will truncate to this offset — this extends the file
-    // This is not a crash, but it's a resource exhaustion vector
+    // open_append must fail closed when forged data_end_offset exceeds actual file size
     let result = VolumeWriter::open_append(&backend, path, header, &forged_footer).await;
-    // TQ37-03: Previous assertion `is_ok() || is_err()` was tautological (always true).
-    // The real test is that execution reaches here without panicking.
-    // Explicitly drop to acknowledge we intentionally discard the result.
-    drop(result);
+    assert!(
+        result.is_err(),
+        "forged data_end_offset > actual file size must be rejected by open_append"
+    );
 }
 
 /// FINDING-VOL-1: Interleaved write_at and append correctness.

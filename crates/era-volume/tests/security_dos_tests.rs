@@ -279,13 +279,11 @@ fn test_max_shard_size_constant() {
     );
 }
 
-/// Test boundary condition: length exactly at MAX_SHARD_SIZE should be accepted.
+/// Test boundary condition: length exactly at MAX_SHARD_SIZE (16 MiB) is accepted,
+/// while MAX_SHARD_SIZE + 1 is rejected.
 #[tokio::test]
 async fn test_length_at_max_shard_size_boundary() {
-    // This test verifies that blocks with length == MAX_SHARD_SIZE are valid
-    // (the check is > MAX_SHARD_SIZE, not >=)
-    let temp_dir = TempDir::new().unwrap();
-    let backend = LocalStorageBackend::new(temp_dir.path());
+    let backend = era_storage::MemoryStorageBackend::new();
     let volume_path = Path::new("boundary_test.era");
 
     let header = SuperHeader::new(
@@ -306,13 +304,29 @@ async fn test_length_at_max_shard_size_boundary() {
         .await
         .unwrap();
 
-    // Write a block with size just under MAX_SHARD_SIZE (we can't actually write 16MB in test)
-    // This just verifies the logic path works for valid sizes
+    // Reject oversized block strictly exceeding MAX_SHARD_SIZE on write path.
+    let oversized_len = MAX_SHARD_SIZE + 1;
+    let oversized_block = era_common::EncryptedMacroBlock {
+        block_id: BlockId::new(999),
+        data: Bytes::from(vec![0u8; oversized_len]),
+        original_size: oversized_len as u32,
+        compressed_size: oversized_len as u32,
+        chunk_count: 1,
+    };
+    assert!(
+        writer
+            .write_canonical_block(&oversized_block, BlockType::Data)
+            .await
+            .is_err(),
+        "write path must reject block strictly exceeding MAX_SHARD_SIZE"
+    );
+
+    // Exact MAX_SHARD_SIZE (16 MiB) block must write and read back intact.
     let block = era_common::EncryptedMacroBlock {
         block_id: BlockId::new(0),
-        data: Bytes::from(vec![0xDDu8; 1024]),
-        original_size: 1024,
-        compressed_size: 1024,
+        data: Bytes::from(vec![0xDDu8; MAX_SHARD_SIZE]),
+        original_size: MAX_SHARD_SIZE as u32,
+        compressed_size: MAX_SHARD_SIZE as u32,
         chunk_count: 1,
     };
 
@@ -322,12 +336,10 @@ async fn test_length_at_max_shard_size_boundary() {
         .unwrap();
     writer.finalize().await.unwrap();
 
-    // Read should succeed for valid sizes
     let reader = VolumeReader::open(&backend, volume_path).await.unwrap();
-    let result = reader.read_block(&location).await;
-
-    assert!(
-        result.is_ok(),
-        "Reading block with valid size should succeed"
-    );
+    let read_back = reader.read_block(&location).await.unwrap();
+    assert_eq!(read_back.data.len(), MAX_SHARD_SIZE);
+    assert_eq!(read_back.data[0], 0xDD);
+    assert_eq!(read_back.data[MAX_SHARD_SIZE - 1], 0xDD);
+    assert_eq!(location.encrypted_size, MAX_SHARD_SIZE as u32);
 }

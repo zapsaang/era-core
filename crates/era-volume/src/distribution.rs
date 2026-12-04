@@ -82,7 +82,8 @@ impl DistributionCalculator for MatrixDistributionStrategy {
         }
         match self {
             MatrixDistributionStrategy::RotatingOffset => {
-                let result = (shard_idx + (block_sequence as usize)) % volume_count;
+                let seq_mod = (block_sequence % (volume_count as u64)) as usize;
+                let result = ((shard_idx % volume_count) + seq_mod) % volume_count;
                 debug_assert!(result < volume_count, "modulo postcondition violated");
                 Ok(result)
             }
@@ -162,8 +163,9 @@ impl VolumePoolStatusExt for VolumePoolStatus {
         if self.active_volumes == 0 {
             return None;
         }
+        let base = start_idx % self.active_volumes;
         for i in 0..self.active_volumes {
-            let idx = (start_idx + i) % self.active_volumes;
+            let idx = (base + i) % self.active_volumes;
             if self.can_fit(idx, block_size) {
                 return Some(idx);
             }
@@ -321,5 +323,22 @@ mod tests {
 
         // No volume can fit 400
         assert_eq!(status.find_available_volume(0, 400), None);
+    }
+
+    #[test]
+    fn distribution_handles_extreme_indices_without_overflow() {
+        let strategy = MatrixDistributionStrategy::RotatingOffset;
+        let expected = ((usize::MAX % 6) + ((u64::MAX % 6) as usize)) % 6;
+        assert_eq!(
+            strategy.calculate_volume(usize::MAX, u64::MAX, 6).unwrap(),
+            expected
+        );
+        let status = VolumePoolStatus {
+            active_volumes: 3,
+            volume_sequences: vec![0, 1, 2],
+            volume_sizes: vec![400, 200, 300],
+            max_volume_size: 4648,
+        };
+        assert_eq!(status.find_available_volume(usize::MAX - 2, 100), Some(1));
     }
 }

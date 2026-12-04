@@ -85,7 +85,7 @@ fn test_v26_f1_footer_roundtrip_preserves_all_fields() {
         7000,  // index_offset
         2048,  // index_size
         10,    // index_block_id
-        4224,  // backup_header_offset
+        16384, // backup_header_offset (>= data_end_offset)
         8000,  // manifest_offset
     );
 
@@ -107,7 +107,7 @@ fn test_v26_f1_footer_roundtrip_preserves_all_fields() {
     assert_eq!(restored.index_offset(), 7000);
     assert_eq!(restored.index_size(), 2048);
     assert_eq!(restored.index_block_id(), 10);
-    assert_eq!(restored.backup_header_offset(), 4224);
+    assert_eq!(restored.backup_header_offset(), 16384);
     assert_eq!(restored.manifest_offset(), 8000);
     assert!(restored.verify_checksum());
 }
@@ -222,7 +222,7 @@ fn test_v26_f1_footer_builder_roundtrip() {
         .catalog(5000, 1024, 1)
         .checkpoint(6000, 2)
         .index(7000, 2048, 3)
-        .backup_header(4224)
+        .backup_header(16384)
         .build();
 
     assert_eq!(footer.magic(), &FOOTER_MAGIC);
@@ -300,12 +300,48 @@ fn test_v26_f2_header_max_recipients_roundtrip() {
     )
     .unwrap();
 
-    // This might fail if the header is too large for 4096 bytes.
-    // That's expected — MAX_RECIPIENTS=256 slots won't all fit in 4KB.
-    // The point is it doesn't panic.
-    let result = header.to_bytes();
-    // Whether it succeeds or fails, it must not panic.
-    let _ = result;
+    // 256 typical recipient slots (~25KB) exceed the fixed 4096-byte SuperHeader limit;
+    // serialization must cleanly return Err rather than panicking or truncating.
+    let err = header
+        .to_bytes()
+        .expect_err("256 recipient slots exceed 4KB header size and must fail cleanly");
+    assert!(
+        matches!(
+            err,
+            era_common::EraError::CorruptedHeader(_)
+                | era_common::EraError::InvalidConfig(_)
+                | era_common::EraError::Serialization(_)
+        ),
+        "unexpected error variant for oversized recipients: {err:?}"
+    );
+
+    // Compact multi-recipient boundary: verify many slots that fit inside 4096 bytes roundtrip.
+    let fit_recipients: Vec<RecipientSlot> = (0..32)
+        .map(|i| {
+            RecipientSlot::new(
+                RecipientType::Argon2idPassword,
+                Some([(i & 0xFF) as u8; 8]),
+                vec![0xAB; 16],
+                vec![0xCD; 48],
+            )
+        })
+        .collect();
+    let fit_header = SuperHeader::new(
+        ArchiveId::new(),
+        fit_recipients,
+        ArchiveConfig::default(),
+        [0u8; 16],
+        EncryptedVolumeKey::new(
+            KeyWrapAlgorithm::XChaCha20Poly1305,
+            [0u8; 24],
+            vec![0u8; 48],
+        ),
+        AccessPolicy::AnyOfN,
+    )
+    .unwrap();
+    let raw = fit_header.to_bytes().unwrap();
+    let decoded = SuperHeader::from_bytes(&raw).unwrap();
+    assert_eq!(decoded.recipients().len(), 32);
 }
 
 /// V26 P0-2: Threshold policy roundtrip through serialization.
@@ -906,7 +942,7 @@ fn test_v26_f1_footer_manifest_offset_beyond_data_end_rejected() {
 fn test_v26_legacy_footer_manifest_fields_zero() {
     let footer = Footer::with_catalog(
         16384, 42, 7, 5000, 1024, 3, 6000, 5, 0, // manifest_block_id
-        7000, 2048, 10, 4224, 0, // manifest_offset
+        7000, 2048, 10, 16384, 0, // manifest_offset
     );
     let bytes = footer.to_bytes().unwrap();
     let restored = Footer::from_bytes(&bytes).unwrap();

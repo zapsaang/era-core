@@ -113,6 +113,10 @@ impl StorageBackend for FaultyBackend {
     async fn stat(&self, path: &Path) -> Result<StorageMetadata> {
         self.inner.stat(path).await
     }
+
+    async fn snapshot_for_rollback(&self, src: &Path, dst: &Path) -> Result<()> {
+        self.inner.snapshot_for_rollback(src, dst).await
+    }
 }
 
 #[tokio::test]

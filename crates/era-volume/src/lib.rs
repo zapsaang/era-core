@@ -63,17 +63,53 @@ use std::path::{Path, PathBuf};
 /// Per-volume structural overhead: footer + backup header + block/shard header space.
 /// Footer (128) + HEADER_SIZE (4096) + BlockHeader (16) + ShardHeader (8) = 4248 bytes
 pub const PER_VOLUME_OVERHEAD: u64 = 4248;
+/// Normalize an archive path or volume path to its base stem by stripping a
+/// trailing `.era` or `.era.NNN` volume suffix while preserving earlier dots.
+#[must_use]
+pub fn archive_base_path(path: &Path) -> PathBuf {
+    if path.as_os_str().is_empty() {
+        return PathBuf::new();
+    }
+    let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+        return path.to_path_buf();
+    };
+    let stem = if let Some(prefix) = file_name.strip_suffix(".era") {
+        prefix
+    } else if let Some(pos) = file_name.rfind(".era.") {
+        let suffix = &file_name[pos + ".era.".len()..];
+        if !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()) {
+            &file_name[..pos]
+        } else {
+            file_name
+        }
+    } else {
+        file_name
+    };
+    if stem.is_empty() {
+        return path.to_path_buf();
+    }
+    match path.parent() {
+        Some(parent) => parent.join(stem),
+        None => PathBuf::from(stem),
+    }
+}
+
 /// Generate volume path for a given base path and sequence number.
 ///
 /// Sequence 0 → `base_path.era`
 /// Sequence N → `base_path.era.NNN`
 pub fn volume_path(base_path: &Path, sequence: u16) -> PathBuf {
-    if sequence == 0 {
-        base_path.with_extension("era")
-    } else {
-        let ext = format!("era.{:03}", sequence);
-        base_path.with_extension(ext)
+    if base_path.as_os_str().is_empty() {
+        return PathBuf::new();
     }
+    let stem = archive_base_path(base_path);
+    let mut os = stem.into_os_string();
+    if sequence == 0 {
+        os.push(".era");
+    } else {
+        os.push(format!(".era.{sequence:03}"));
+    }
+    PathBuf::from(os)
 }
 
 /// Extract filename from a path as a string slice.
@@ -89,4 +125,29 @@ pub(crate) fn extract_filename(path: &Path) -> Result<&str> {
         .ok_or_else(|| {
             era_common::EraError::InvalidConfig(format!("path is not valid UTF-8: {:?}", path))
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn volume_path_preserves_dotted_archive_stems() {
+        assert_eq!(
+            volume_path(Path::new("/tmp/db.v1.era"), 0),
+            PathBuf::from("/tmp/db.v1.era")
+        );
+        assert_eq!(
+            volume_path(Path::new("/tmp/db.v1.era"), 1),
+            PathBuf::from("/tmp/db.v1.era.001")
+        );
+        assert_eq!(
+            volume_path(Path::new("/tmp/db.v1.era.003"), 2),
+            PathBuf::from("/tmp/db.v1.era.002")
+        );
+        assert_eq!(
+            volume_path(Path::new("/tmp/db.v1"), 1),
+            PathBuf::from("/tmp/db.v1.era.001")
+        );
+    }
 }

@@ -33,12 +33,13 @@ pub(crate) fn superheader_digest(header: &SuperHeader) -> Result<[u8; 32]> {
 pub(crate) struct RetiredVolumeState {
     pub(crate) header: SuperHeader,
     pub(crate) position: u64,
-    block_count: u32,
+    pub(crate) block_count: u32,
     raw_bytes_written: u64,
     sequence: u64,
     pub(crate) max_size: Option<u64>,
-    last_checkpoint_offset: u64,
-    last_checkpoint_block_id: u32,
+    pub(crate) last_checkpoint_offset: u64,
+    pub(crate) last_checkpoint_block_id: u32,
+    pub(crate) checkpoint_cleared: bool,
     last_catalog_offset: u64,
     last_catalog_size: u32,
     last_catalog_block_id: u32,
@@ -52,6 +53,14 @@ pub(crate) struct RetiredVolumeState {
 }
 
 impl RetiredVolumeState {
+    pub(crate) fn has_stale_metadata_pointers(&self) -> bool {
+        self.checkpoint_cleared
+            || self.last_catalog_offset != 0
+            || self.last_index_offset != 0
+            || self.last_manifest_offset != 0
+            || self.last_checkpoint_offset != 0
+    }
+
     pub(crate) fn from_existing_retired(
         header: SuperHeader,
         footer: &Footer,
@@ -103,6 +112,7 @@ impl RetiredVolumeState {
             max_size: None,
             last_checkpoint_offset,
             last_checkpoint_block_id,
+            checkpoint_cleared: false,
             last_catalog_offset,
             last_catalog_size,
             last_catalog_block_id,
@@ -378,6 +388,13 @@ impl<W: StorageWriter> VolumeWriter<W> {
                 "cannot set max_size on a staged append volume writer".into(),
             ));
         }
+        if let Some(existing_max) = self.max_size {
+            if max_size < existing_max {
+                return Err(EraError::InvalidConfig(format!(
+                    "cannot shrink max_size from {existing_max} to {max_size}"
+                )));
+            }
+        }
         let min_required = self
             .position
             .checked_add(BACKUP_HEADER_FOOTER_RESERVED)
@@ -388,8 +405,9 @@ impl<W: StorageWriter> VolumeWriter<W> {
                 "max_size ({max_size}) is below minimum required size ({min_required}) reserving {BACKUP_HEADER_FOOTER_RESERVED} trailer bytes"
             )));
         }
+        self.pad_to_size(max_size).await?;
         self.max_size = Some(max_size);
-        self.pad_to_size(max_size).await
+        Ok(())
     }
 
     /// Validate that a non-zero offset does not exceed the current write position.
@@ -424,12 +442,14 @@ impl<W: StorageWriter> VolumeWriter<W> {
         Ok(())
     }
 
-    /// Zero out stale backup footer bytes in the reserved gap and clear in-memory
-    /// checkpoint pointers so StartFresh discards prior checkpoint state.
+    /// Clear in-memory checkpoint pointers (and zero un-committed gap on fresh non-staged volumes)
+    /// so StartFresh discards prior checkpoint state without mutating live COW append volumes.
     pub async fn clear_backup_footer_gap(&mut self) -> Result<()> {
-        let zeros = [0u8; BACKUP_FOOTER_GAP];
-        self.writer.write_at(HEADER_SIZE as u64, &zeros).await?;
-        self.writer.sync_data().await?;
+        if self.staged_base_offset.is_none() {
+            let zeros = [0u8; BACKUP_FOOTER_GAP];
+            self.writer.write_at(HEADER_SIZE as u64, &zeros).await?;
+            self.writer.sync_data().await?;
+        }
         self.last_checkpoint_offset = 0;
         self.last_checkpoint_block_id = 0;
         Ok(())
@@ -893,9 +913,13 @@ impl<W: StorageWriter> VolumeWriter<W> {
         index_block_id: u32,
         commit: bool,
     ) -> Result<(SuperHeader, Option<PathBuf>)> {
-        // Validate offsets: non-zero offsets must not exceed current write position
+        // Symmetric boundary validation matching Footer::from_bytes before writing trailers.
+        Self::validate_offset_size_pair("catalog", catalog_offset, catalog_size)?;
         self.validate_offset_in_bounds("catalog", catalog_offset)?;
+        Self::validate_offset_size_pair("index", index_offset, index_size)?;
         self.validate_offset_in_bounds("index", index_offset)?;
+        self.validate_offset_in_bounds("manifest", self.last_manifest_offset)?;
+        self.validate_offset_in_bounds("checkpoint", self.last_checkpoint_offset)?;
 
         let backup_header_offset = if let Some(max_size) = self.max_size {
             let min_required = DATA_REGION_START + BACKUP_HEADER_FOOTER_RESERVED;
@@ -924,8 +948,49 @@ impl<W: StorageWriter> VolumeWriter<W> {
                 backup_header_offset, DATA_REGION_START
             )));
         }
+        if catalog_offset != 0
+            && (catalog_offset < DATA_REGION_START
+                || catalog_offset
+                    .checked_add(u64::from(catalog_size))
+                    .is_none_or(|end| end > backup_header_offset))
+        {
+            return Err(EraError::InvalidConfig(format!(
+                "catalog region [{catalog_offset}..+{catalog_size}) out of data bounds [{DATA_REGION_START}..={backup_header_offset}]"
+            )));
+        }
+        if index_offset != 0
+            && (index_offset < DATA_REGION_START
+                || index_offset
+                    .checked_add(u64::from(index_size))
+                    .is_none_or(|end| end > backup_header_offset))
+        {
+            return Err(EraError::InvalidConfig(format!(
+                "index region [{index_offset}..+{index_size}) out of data bounds [{DATA_REGION_START}..={backup_header_offset}]"
+            )));
+        }
+        if self.last_manifest_offset != 0
+            && (self.last_manifest_offset < DATA_REGION_START
+                || self.last_manifest_offset >= backup_header_offset)
+        {
+            return Err(EraError::InvalidConfig(format!(
+                "manifest_offset {} out of data bounds [{DATA_REGION_START}..{backup_header_offset})",
+                self.last_manifest_offset
+            )));
+        }
+        if self.last_checkpoint_offset != 0
+            && (self.last_checkpoint_offset < DATA_REGION_START
+                || self.last_checkpoint_offset >= backup_header_offset)
+        {
+            return Err(EraError::InvalidConfig(format!(
+                "checkpoint_offset {} out of data bounds [{DATA_REGION_START}..{backup_header_offset})",
+                self.last_checkpoint_offset
+            )));
+        }
 
-        self.sequence += 1;
+        self.sequence = self
+            .sequence
+            .checked_add(1)
+            .ok_or_else(|| EraError::InvalidConfig("footer sequence number overflow".into()))?;
         let header_bytes = self.header.to_bytes()?;
 
         // Calculate data_end_offset (where data region ends, before backup header)
@@ -955,14 +1020,11 @@ impl<W: StorageWriter> VolumeWriter<W> {
             self.position = pad_target;
         }
 
-        // CRASH SAFETY (LL-03 / RF-06): Sync data/padding to disk BEFORE writing
-        // backup header and overwriting the recovery backup footer at offset 4096.
+        // Barrier 1: Ensure data payload and random padding are durable before appending trailers.
         self.writer.sync_data().await?;
 
-        // 1. Rewrite primary header at offset 0 so total_volumes is current,
-        // and write backup header (copy of primary) at backup_header_offset.
-        self.writer.write_at(0, &header_bytes).await?;
-
+        // Write backup header + primary footer BEFORE overwriting primary header at 0
+        // and backup footer at 4096.
         if self.max_size.is_some() {
             self.writer
                 .write_at(backup_header_offset, &header_bytes)
@@ -970,8 +1032,6 @@ impl<W: StorageWriter> VolumeWriter<W> {
         } else {
             self.writer.append(&header_bytes).await?;
         }
-
-        // 2. Write primary footer after backup header
         let primary_footer_offset = backup_header_offset + HEADER_SIZE as u64;
         if self.max_size.is_some() {
             self.writer
@@ -981,7 +1041,10 @@ impl<W: StorageWriter> VolumeWriter<W> {
             self.writer.append(&footer_bytes).await?;
         }
 
-        // 3. Write backup footer at reserved gap (offset HEADER_SIZE = 4096)
+        // Barrier 2: Ensure backup header + primary footer are durable before mutating offset 0 or 4096.
+        self.writer.sync_data().await?;
+
+        self.writer.write_at(0, &header_bytes).await?;
         self.writer
             .write_at(HEADER_SIZE as u64, &footer_bytes)
             .await?;
@@ -1058,6 +1121,7 @@ impl<W: StorageWriter> VolumeWriter<W> {
             max_size: self.max_size,
             last_checkpoint_offset: self.last_checkpoint_offset,
             last_checkpoint_block_id: self.last_checkpoint_block_id,
+            checkpoint_cleared: false,
             last_catalog_offset: self.last_catalog_offset,
             last_catalog_size: self.last_catalog_size,
             last_catalog_block_id: self.last_catalog_block_id,

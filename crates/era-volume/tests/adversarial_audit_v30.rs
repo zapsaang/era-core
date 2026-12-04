@@ -276,7 +276,7 @@ fn test_v30_13_footer_accessor_roundtrip() {
         .catalog(10000, 2048, 15)
         .checkpoint(12000, 25)
         .index(14000, 4096, 35)
-        .backup_header(16000)
+        .backup_header(50000)
         .build();
 
     let bytes = footer.to_bytes().unwrap();

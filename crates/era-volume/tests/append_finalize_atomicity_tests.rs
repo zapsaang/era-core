@@ -26,6 +26,8 @@ enum FailureMode {
     OpenAppendOnStaged,
     /// Fail on the N-th (1-based) rename_replace call.
     NthRenameReplace(usize),
+    /// Fail on the N-th rename_replace call and all subsequent rename_replace calls (simulates restore failure).
+    FailFromRenameReplace(usize),
 }
 
 #[derive(Default)]
@@ -198,6 +200,11 @@ impl StorageBackend for RecordingFaultBackend {
                         "injected rename_replace failure on call #{n}"
                     ))));
                 }
+                Some(FailureMode::FailFromRenameReplace(start)) if n >= start => {
+                    return Err(EraError::Io(std::io::Error::other(format!(
+                        "injected rename_replace/restore failure on call #{n}"
+                    ))));
+                }
                 _ => n,
             }
         };
@@ -252,6 +259,10 @@ impl StorageBackend for RecordingFaultBackend {
 
     async fn stat(&self, path: &Path) -> Result<StorageMetadata> {
         self.inner.stat(path).await
+    }
+
+    async fn snapshot_for_rollback(&self, src: &Path, dst: &Path) -> Result<()> {
+        self.inner.snapshot_for_rollback(src, dst).await
     }
 
     fn remove_sync_on_drop(&self, path: &Path) {
@@ -725,7 +736,10 @@ async fn finding4_phase2_failure_after_existing_overwrite_preserves_published_ne
         "test precondition: must rotate 2-volume pool to 4 volumes"
     );
 
-    // Rename order: #1 vol2 (new), #2 vol3 (new), #3 vol0 (existing overwritten!), #4 vol1 (existing fails!).
+    // Inject failure on 4th rename (vol0 already overwritten with staged, vol1 fails!).
+    // With atomic rollback snapshots, Phase 2 must restore vol0/vol1 and delete published new vol2/vol3.
+    let vol0_before = std::fs::read(&base_path).unwrap();
+    let vol1_before = std::fs::read(era_volume::volume_path(&base_path, 1)).unwrap();
     backend.set_mode(FailureMode::NthRenameReplace(4));
     let err = pool.finalize().await;
     assert!(err.is_err(), "Phase 2 4th rename failure must return Err");
@@ -738,7 +752,204 @@ async fn finding4_phase2_failure_after_existing_overwrite_preserves_published_ne
     let vol2_path = era_volume::volume_path(&base_path, 2);
     let vol3_path = era_volume::volume_path(&base_path, 3);
     assert!(
-        vol2_path.exists() && vol3_path.exists(),
-        "Published new rotated volumes must NOT be deleted after existing vol0 was overwritten"
+        !vol2_path.exists() && !vol3_path.exists(),
+        "Phase 2 rollback must remove partially published new rotated volumes"
+    );
+    assert_eq!(
+        std::fs::read(&base_path).unwrap(),
+        vol0_before,
+        "Phase 2 rollback must restore original vol0 byte-identical"
+    );
+    assert_eq!(
+        std::fs::read(era_volume::volume_path(&base_path, 1)).unwrap(),
+        vol1_before,
+        "Phase 2 rollback must preserve original vol1 byte-identical"
+    );
+}
+
+#[tokio::test]
+async fn r4_h02_clear_backup_footer_gap_never_mutates_live_volume_or_zeroes_backup_footer() {
+    let temp = TempDir::new().unwrap();
+    let backend = RecordingFaultBackend::new(temp.path());
+    let base_path = temp.path().join("r4_h02.era");
+    let pool_cfg = VolumePoolConfig::new(&base_path, 1);
+
+    {
+        let mut pool = VolumePool::create(backend.clone(), pool_cfg.clone(), test_header())
+            .await
+            .unwrap();
+        pool.write_canonical_block(&test_block(0, 0x2A, 4096), BlockType::Data)
+            .await
+            .unwrap();
+        pool.finalize().await.unwrap();
+    }
+
+    let baseline = std::fs::read(&base_path).unwrap();
+    let reader = VolumeReader::open(&backend, Path::new("r4_h02.era"))
+        .await
+        .unwrap();
+    let header = reader.header().clone();
+    let footer = reader.footer().unwrap().clone();
+    assert_eq!(footer.last_checkpoint_offset(), 0);
+    drop(reader);
+
+    let mut pool = VolumePool::open_append_single(
+        backend.clone(),
+        pool_cfg,
+        header,
+        &footer,
+        vec![footer.data_end_offset()],
+    )
+    .await
+    .unwrap();
+    pool.clear_backup_footer_gap(0).await.unwrap();
+
+    // Live file must stay byte-identical and backup footer at offset 4096 must NOT be zeroed.
+    assert_eq!(
+        std::fs::read(&base_path).unwrap(),
+        baseline,
+        "COW append clear_backup_footer_gap must never mutate live volume before finalize()"
+    );
+}
+
+#[tokio::test]
+async fn r4_h03_non_ec_multi_volume_append_without_rotation_clears_retired_stale_pointers() {
+    let temp = TempDir::new().unwrap();
+    let backend = RecordingFaultBackend::new(temp.path());
+    let base_path = temp.path().join("r4_h03.era");
+    let pool_cfg = VolumePoolConfig::new(&base_path, 2);
+
+    // Create 2-volume non-EC archive where Vol 0 and Vol 1 both carry catalog/manifest pointers.
+    let (v0_hdr, v0_ftr, v1_hdr, v1_ftr) = {
+        let mut pool = VolumePool::create(backend.clone(), pool_cfg.clone(), test_header())
+            .await
+            .unwrap();
+        let (loc0, _) = pool
+            .write_canonical_block_to_slot(0, &test_block(0, 0x11, 2048), BlockType::Catalog)
+            .await
+            .unwrap();
+        let (loc1, _) = pool
+            .write_canonical_block_to_slot(1, &test_block(1, 0x22, 2048), BlockType::Catalog)
+            .await
+            .unwrap();
+        pool.finalize_with_catalogs(
+            &[
+                (loc0.physical_offset, loc0.encrypted_size, 0),
+                (loc1.physical_offset, loc1.encrypted_size, 1),
+            ],
+            None,
+        )
+        .await
+        .unwrap();
+
+        let r0 = VolumeReader::open(&backend, Path::new("r4_h03.era"))
+            .await
+            .unwrap();
+        let r1 = VolumeReader::open(&backend, Path::new("r4_h03.era.001"))
+            .await
+            .unwrap();
+        (
+            r0.header().clone(),
+            r0.footer().unwrap().clone(),
+            r1.header().clone(),
+            r1.footer().unwrap().clone(),
+        )
+    };
+    assert!(v0_ftr.has_catalog_location());
+
+    // Reopen via open_append_non_ec_at without rotating (stays 2 volumes), publish catalog on Vol 1 only.
+    let mut pool = VolumePool::open_append_non_ec_at(
+        backend.clone(),
+        pool_cfg,
+        vec![
+            era_volume::ExistingAppendVolume {
+                header: v0_hdr,
+                footer: v0_ftr.clone(),
+                retained_end: v0_ftr.data_end_offset(),
+                block_count: v0_ftr.block_count(),
+            },
+            era_volume::ExistingAppendVolume {
+                header: v1_hdr,
+                footer: v1_ftr.clone(),
+                retained_end: v1_ftr.data_end_offset(),
+                block_count: v1_ftr.block_count(),
+            },
+        ],
+        vec![v0_ftr.data_end_offset(), v1_ftr.data_end_offset()],
+    )
+    .await
+    .unwrap();
+    let (new_cat, _) = pool
+        .write_canonical_block_to_slot(0, &test_block(2, 0x33, 2048), BlockType::Catalog)
+        .await
+        .unwrap();
+    pool.finalize_with_catalogs(
+        &[(new_cat.physical_offset, new_cat.encrypted_size, 2)],
+        None,
+    )
+    .await
+    .unwrap();
+
+    let r0_after = VolumeReader::open(&backend, Path::new("r4_h03.era"))
+        .await
+        .unwrap();
+    assert!(
+        !r0_after.footer().unwrap().has_catalog_location(),
+        "retired vol0 must clear stale catalog pointer even without volume rotation"
+    );
+}
+
+#[tokio::test]
+async fn r4_h01_phase2_restore_failure_preserves_remaining_staged_and_snapshots() {
+    let temp = TempDir::new().unwrap();
+    let backend = RecordingFaultBackend::new(temp.path());
+    let base_path = temp.path().join("r4_h01_restore_fail.era");
+    let pool_cfg = VolumePoolConfig::new(&base_path, 2).with_max_size(MIN_VOLUME_SIZE);
+
+    let mut header = test_header();
+    header.set_total_volumes(2);
+
+    {
+        let mut pool = VolumePool::create(backend.clone(), pool_cfg.clone(), header.clone())
+            .await
+            .unwrap();
+        pool.write_canonical_block(&test_block(0, 0x41, 10_000), BlockType::Data)
+            .await
+            .unwrap();
+        pool.finalize().await.unwrap();
+    }
+
+    let vol0_reader = VolumeReader::open(&backend, Path::new("r4_h01_restore_fail.era"))
+        .await
+        .unwrap();
+    let vol0_header = vol0_reader.header().clone();
+    drop(vol0_reader);
+
+    let mut pool = VolumePool::open_append(backend.clone(), pool_cfg, vol0_header)
+        .await
+        .unwrap();
+    for id in 1..=3 {
+        pool.write_canonical_block(&test_block(id, 0x55, 12_000), BlockType::Data)
+            .await
+            .unwrap();
+    }
+
+    // Fail on vol1 overwrite (#4) AND fail rollback restore of vol0 (#5).
+    backend.set_mode(FailureMode::FailFromRenameReplace(4));
+    let err = pool.finalize().await;
+    assert!(err.is_err(), "Phase 2 + restore failure must return Err");
+
+    let entries: Vec<String> = std::fs::read_dir(temp.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    assert!(
+        entries.iter().any(|n| n.contains(".era-tmp")),
+        "remaining staged file (vol1) must be preserved when rollback restore fails: {entries:?}"
+    );
+    assert!(
+        entries.iter().any(|n| n.contains(".era-rollback.")),
+        "rollback snapshot must be preserved when rollback restore fails: {entries:?}"
     );
 }
