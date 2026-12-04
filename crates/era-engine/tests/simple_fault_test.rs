@@ -53,55 +53,34 @@ async fn test_simple_multivolume_read() {
         }
     }
 
-    // Try to read with all volumes
-    println!("\nTest 1: Reading with all 3 volumes");
-    match ArchiveReader::open(&base_path, "").await {
-        Ok(mut reader) => {
-            println!("✅ Successfully opened archive with 3 volumes");
-            match reader
-                .extract_all(&era_engine::ExtractOptions::new(
-                    temp_dir.path().join("extract1"),
-                ))
-                .await
-            {
-                Ok(_) => println!("✅ Successfully extracted with 3 volumes"),
-                Err(e) => println!("❌ Failed to extract: {}", e),
-            }
-        }
-        Err(e) => println!("❌ Failed to open archive: {}", e),
-    }
+    // Test 1: Reading and verifying with all 3 volumes intact
+    let mut reader = ArchiveReader::open(&base_path, "")
+        .await
+        .expect("opening intact 3-volume archive must succeed");
+    let verify_full = reader.verify().await.expect("verify intact archive");
+    assert!(
+        verify_full.is_healthy(),
+        "intact archive must be healthy: {verify_full:?}"
+    );
+    let extract1 = temp_dir.path().join("extract1");
+    reader
+        .extract_all(&era_engine::ExtractOptions::new(&extract1))
+        .await
+        .expect("extracting intact 3-volume archive must succeed");
+    assert_eq!(fs::read(extract1.join("test.bin")).unwrap(), data);
 
-    // Try to read with 2 volumes (delete one)
-    println!("\nTest 2: Reading with 2 volumes (delete volume 0)");
+    // Test 2: Reading with 2 volumes (delete volume 0, recover from volume 1)
     let vol0_path = temp_dir.path().join("archive.era");
     fs::remove_file(&vol0_path).expect("Failed to delete volume 0");
 
-    // List remaining files
-    println!("  Remaining files:");
-    if let Ok(entries) = fs::read_dir(temp_dir.path()) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_file() {
-                println!("    {:?}", path.file_name());
-            }
-        }
-    }
-
-    // Use first remaining volume to open - this should find all available volumes
     let vol1_path = temp_dir.path().join("archive.era.001");
-    match ArchiveReader::open(&vol1_path, "").await {
-        Ok(mut reader) => {
-            println!("✅ Successfully opened archive with 2 volumes");
-            match reader
-                .extract_all(&era_engine::ExtractOptions::new(
-                    temp_dir.path().join("extract2"),
-                ))
-                .await
-            {
-                Ok(_) => println!("✅ Successfully extracted with 2 volumes"),
-                Err(e) => println!("❌ Failed to extract: {}", e),
-            }
-        }
-        Err(e) => println!("❌ Failed to open archive: {}", e),
-    }
+    let mut reader_degraded = ArchiveReader::open(&vol1_path, "")
+        .await
+        .expect("opening via volume 1 after deleting volume 0 must succeed");
+    let extract2 = temp_dir.path().join("extract2");
+    reader_degraded
+        .extract_all(&era_engine::ExtractOptions::new(&extract2))
+        .await
+        .expect("extracting via volume 1 must recover data from remaining 2 volumes");
+    assert_eq!(fs::read(extract2.join("test.bin")).unwrap(), data);
 }

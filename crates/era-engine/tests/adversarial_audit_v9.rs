@@ -196,12 +196,27 @@ async fn v9_e3a_empty_archive() {
         .unwrap();
 
     // Finalize without adding any files
-    let result = writer.finalize().await;
-    // Should either succeed (empty archive) or fail gracefully
-    match result {
-        Ok(_) => println!("V9-E3a: Empty archive finalized successfully"),
-        Err(e) => println!("V9-E3a: Empty archive finalize returned: {}", e),
-    }
+    writer
+        .finalize()
+        .await
+        .expect("V9-E3a: empty archive finalize should succeed");
+
+    let mut reader = ArchiveReader::open(&archive_path, "test")
+        .await
+        .expect("V9-E3a: empty archive should open cleanly");
+    let files = reader
+        .list_files()
+        .await
+        .expect("V9-E3a: listing empty archive should succeed");
+    assert!(files.is_empty(), "empty archive must list 0 files");
+    let verify = reader
+        .verify()
+        .await
+        .expect("V9-E3a: verifying empty archive should succeed");
+    assert!(
+        verify.is_healthy() && verify.is_ok(),
+        "empty archive must verify Healthy: {verify:?}"
+    );
 }
 
 // ═══════════════════════════════════════════════════════════════════════

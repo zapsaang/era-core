@@ -206,28 +206,35 @@ async fn test_write_at_then_append_position_correctness() {
         .await
         .unwrap();
 
-    // Now do a raw write_at to offset 0 (simulating backup footer write)
-    writer.write_raw(&[0xFF; 8]).await.unwrap();
+    // Now perform a real write_at (commit_checkpoint writes backup footer at HEADER_SIZE)
+    // which moves the underlying file seek cursor before appending block 1.
+    writer
+        .commit_checkpoint(loc0.physical_offset)
+        .await
+        .unwrap();
 
-    // Write block 1 — must not overlap with block 0
+    // Write block 1 — must append cleanly after block 0 without being displaced by write_at
     let block1 = test_block(1, 512);
     let loc1 = writer
         .write_canonical_block(&block1, BlockType::Data)
         .await
         .unwrap();
 
-    // Verify non-overlapping
-    assert!(
-        loc1.physical_offset > loc0.physical_offset,
-        "Block 1 offset ({}) must be after block 0 offset ({})",
-        loc1.physical_offset,
-        loc0.physical_offset
+    let expected_loc1_offset = loc0.physical_offset + era_common::BlockHeader::SIZE as u64 + 512;
+    assert_eq!(
+        loc1.physical_offset, expected_loc1_offset,
+        "Block 1 offset ({}) must follow Block 0 cleanly ({})",
+        loc1.physical_offset, expected_loc1_offset
     );
 
     writer.finalize().await.unwrap();
 
-    // Verify both blocks are readable
+    // Verify both blocks and checkpoint footer field remain intact
     let reader = VolumeReader::open(&backend, path).await.unwrap();
+    assert_eq!(
+        reader.footer().unwrap().last_checkpoint_offset(),
+        loc0.physical_offset
+    );
     let read0 = reader.read_block(&loc0).await.unwrap();
     assert_eq!(read0.data.as_ref(), &[0xAA; 512]);
     let read1 = reader.read_block(&loc1).await.unwrap();

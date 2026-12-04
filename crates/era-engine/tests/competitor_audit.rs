@@ -1145,23 +1145,61 @@ async fn e2e_threshold_06_writer_rejects_t_gt_n() {
 // SECTION 10: MEMORY HYGIENE
 // ============================================================================
 
-/// Verify VolumeKey memory is locked.
+/// Verify VolumeKey generation, uniqueness, and Debug redaction.
 #[test]
 fn memory_01_volume_key_locked() {
-    let vk = VolumeKey::generate().unwrap();
-    // On systems with mlock support, this should be locked
-    // On CI/containers without CAP_IPC_LOCK, it may not be locked
-    // but the SecureBuffer should still function correctly
-    let _ = vk.is_memory_locked();
-    // The fact that is_memory_locked() exists and doesn't panic is the test
+    let vk1 = VolumeKey::generate().unwrap();
+    let vk2 = VolumeKey::generate().unwrap();
+    let _ = vk1.is_memory_locked();
+    assert_ne!(vk1.as_bytes(), &[0u8; 32], "VolumeKey must not be all-zero");
+    assert_ne!(
+        vk1.as_bytes(),
+        vk2.as_bytes(),
+        "Distinct VolumeKey generations must differ"
+    );
+    let debug_repr = format!("{vk1:?}");
+    let leaked_hex = hex::encode(vk1.as_bytes());
+    assert!(
+        !debug_repr.contains(&leaked_hex[..16]),
+        "VolumeKey Debug output must redact key bytes: {debug_repr}"
+    );
 }
 
-/// Verify KeySession memory is locked.
+/// Verify KeySession derivation, wrapping roundtrip, and Debug redaction.
 #[test]
 fn memory_02_session_memory_locked() {
     let mk = [0x42u8; 32];
     let session = KeySession::from_master_key(&mk).unwrap();
     let _ = session.is_memory_locked();
+
+    let ik1 = session.derive_intermediate_key().unwrap();
+    let ik2 = session.derive_intermediate_key().unwrap();
+    assert_eq!(
+        ik1.as_bytes(),
+        ik2.as_bytes(),
+        "IK derivation must be deterministic"
+    );
+    assert_ne!(ik1.as_bytes(), &mk, "IK must be domain-separated from MK");
+
+    let other_session = KeySession::from_master_key(&[0x43u8; 32]).unwrap();
+    let other_ik = other_session.derive_intermediate_key().unwrap();
+    assert_ne!(
+        ik1.as_bytes(),
+        other_ik.as_bytes(),
+        "Distinct master keys must derive distinct IKs"
+    );
+
+    let (vk, wrapped) = session.generate_and_wrap_volume_key().unwrap();
+    let unwrapped = session
+        .unwrap_volume_key(&wrapped.nonce, &wrapped.ciphertext)
+        .unwrap();
+    assert_eq!(vk.as_bytes(), unwrapped.as_bytes());
+
+    let debug_repr = format!("{session:?}");
+    assert!(
+        !debug_repr.contains("42424242"),
+        "KeySession Debug output must redact master key bytes: {debug_repr}"
+    );
 }
 
 // ============================================================================

@@ -42,71 +42,45 @@ async fn test_catalog_recovery_debug() {
         .expect("Failed to add file");
     writer.finalize().await.expect("Failed to finalize");
 
-    // Check file sizes and structure
-    println!("\nFiles created:");
-    let mut files = Vec::new();
-    if let Ok(entries) = fs::read_dir(temp_dir.path()) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-            let name = path.file_name().unwrap().to_string_lossy().to_string();
-            println!("  {} ({} bytes)", name, size);
-            files.push((name, size, path));
-        }
-    }
+    let expected_vol0 = temp_dir.path().join("archive.era");
+    let expected_vol1 = era_volume::volume_path(&base_path, 1);
+    let expected_vol2 = era_volume::volume_path(&base_path, 2);
+    assert!(expected_vol0.exists(), "volume 0 must exist");
+    assert!(expected_vol1.exists(), "volume 1 must exist");
+    assert!(expected_vol2.exists(), "volume 2 must exist");
 
-    println!("\n=== TEST LOSING 1 VOLUME ===");
-    println!("Deleting volume 1");
-    if let Some((_, _, path)) = files.iter().find(|(name, _, _)| name == "archive.era.001") {
-        fs::remove_file(path).ok();
-    }
+    fs::remove_file(&expected_vol1).expect("deleting volume 1 should succeed");
 
-    println!("Remaining files:");
-    if let Ok(entries) = fs::read_dir(temp_dir.path()) {
-        for entry in entries.flatten() {
-            if entry.path().is_file() {
-                println!("  {:?}", entry.path().file_name());
-            }
-        }
-    }
+    let mut reader_v0 = ArchiveReader::open(&expected_vol0, "")
+        .await
+        .expect("opening via volume 0 with 1 missing volume must succeed");
+    let verify_v0 = reader_v0.verify().await.expect("verify via vol 0");
+    assert!(
+        !verify_v0.is_healthy() && verify_v0.blocks_failed == 0,
+        "missing volume should report Degraded without failed blocks: {verify_v0:?}"
+    );
+    let extract_vol0 = temp_dir.path().join("extract_vol0");
+    reader_v0
+        .extract_all(&era_engine::ExtractOptions::new(&extract_vol0))
+        .await
+        .expect("extracting via volume 0 must recover missing volume 1 via RS");
+    assert_eq!(
+        fs::read(extract_vol0.join("test.bin")).unwrap(),
+        data,
+        "recovered payload via vol 0 must match original"
+    );
 
-    println!("\nAttempting to open with archive.era (volume 0)");
-    let vol0_path = temp_dir.path().join("archive.era");
-
-    match ArchiveReader::open(&vol0_path, "").await {
-        Ok(mut reader) => {
-            println!("✅ Successfully opened");
-            let extract_dir = temp_dir.path().join("extract_vol0");
-            match reader
-                .extract_all(&era_engine::ExtractOptions::new(&extract_dir))
-                .await
-            {
-                Ok(_) => println!("✅ Successfully extracted"),
-                Err(e) => println!("❌ Failed to extract: {}", e),
-            }
-        }
-        Err(e) => {
-            println!("❌ Failed: {}", e);
-        }
-    }
-
-    println!("\nAttempting to open with archive.era.002 (volume 2)");
-    let vol3_path = temp_dir.path().join("archive.era.002");
-
-    match ArchiveReader::open(&vol3_path, "").await {
-        Ok(mut reader) => {
-            println!("✅ Successfully opened");
-            let extract_dir = temp_dir.path().join("extract_vol3");
-            match reader
-                .extract_all(&era_engine::ExtractOptions::new(&extract_dir))
-                .await
-            {
-                Ok(_) => println!("✅ Successfully extracted"),
-                Err(e) => println!("❌ Failed to extract: {}", e),
-            }
-        }
-        Err(e) => {
-            println!("❌ Failed: {}", e);
-        }
-    }
+    let mut reader_v2 = ArchiveReader::open(&expected_vol2, "")
+        .await
+        .expect("opening via volume 2 with missing volume 1 must succeed");
+    let extract_vol2 = temp_dir.path().join("extract_vol2");
+    reader_v2
+        .extract_all(&era_engine::ExtractOptions::new(&extract_vol2))
+        .await
+        .expect("extracting via volume 2 must recover missing volume 1 via RS");
+    assert_eq!(
+        fs::read(extract_vol2.join("test.bin")).unwrap(),
+        data,
+        "recovered payload via vol 2 must match original"
+    );
 }

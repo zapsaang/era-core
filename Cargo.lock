@@ -722,7 +722,6 @@ dependencies = [
  "era-common",
  "era-crypto",
  "era-engine",
- "era-storage",
  "era-volume",
  "filetime",
  "indicatif",
@@ -746,7 +745,6 @@ dependencies = [
  "era-common",
  "lz4_flex",
  "reed-solomon-simd",
- "thiserror",
  "zstd",
 ]
 
@@ -828,11 +826,9 @@ dependencies = [
  "rand 0.8.5",
  "rkyv",
  "rustix",
- "serde",
  "sharks",
  "subtle",
  "tempfile",
- "thiserror",
  "tokio",
  "tracing",
  "uuid",
@@ -881,9 +877,7 @@ dependencies = [
  "rkyv",
  "serde",
  "tempfile",
- "thiserror",
  "tokio",
- "walkdir",
  "xattr",
 ]
 
@@ -897,8 +891,6 @@ dependencies = [
  "era-codec",
  "era-common",
  "era-crypto",
- "serde",
- "thiserror",
  "tracing",
 ]
 

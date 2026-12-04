@@ -246,26 +246,71 @@ async fn r1_10_r3_003_streaming_multi_chunk_budget_aborts_before_final_chunk() {
     assert!(find_dotfiles(&out_dir).is_empty());
 }
 
-#[test]
-fn r1_10_r3_004_process_chunks_offloaded_to_spawn_blocking() {
-    let source = include_str!("../src/reader.rs");
-    let fn_start = source
-        .find("async fn extract_with_iterator")
-        .expect("extract_with_iterator exists");
-    let rest = &source[fn_start..];
-    let fn_end = rest
-        .find("\n    #[cfg(unix)]\n    async fn sync_extracted_directories")
-        .unwrap_or(rest.len());
-    let body = &rest[..fn_end];
+#[tokio::test(flavor = "current_thread")]
+async fn r1_10_r3_004_process_chunks_offloaded_to_spawn_blocking() {
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    };
 
-    let process_pos = body
-        .find("context.process_chunks(")
-        .expect("extract_with_iterator calls context.process_chunks");
-    let prefix = &body[process_pos.saturating_sub(250)..process_pos];
+    let temp = TempDir::new().unwrap();
+    let archive_path = temp.path().join("async_extract.era");
+    let mut expected_files = Vec::new();
+    let mut cfg = fast_non_ec_config();
+    cfg.block.target_size = 64 * 1024;
+    let mut writer = ArchiveWriter::builder(&archive_path)
+        .password(PASSWORD)
+        .config(cfg)
+        .enable_erasure(false)
+        .enable_cdc(false)
+        .enable_small_file_packing(false)
+        .build()
+        .await
+        .unwrap();
+    for idx in 0..16usize {
+        let mut payload = vec![0u8; 32 * 1024];
+        let mut s = 0x5EED_0001u64.wrapping_add(idx as u64);
+        for chunk in payload.chunks_mut(8) {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            let bytes = s.to_le_bytes();
+            chunk.copy_from_slice(&bytes[..chunk.len()]);
+        }
+        let name = format!("f_{idx:02}.bin");
+        writer.add_bytes(&name, &payload).await.unwrap();
+        expected_files.push((name, payload));
+    }
+    writer.finalize().await.unwrap();
+
+    let out_dir = temp.path().join("extracted");
+    let stop = Arc::new(AtomicBool::new(false));
+    let yields = Arc::new(AtomicUsize::new(0));
+    let stop_bg = Arc::clone(&stop);
+    let yields_bg = Arc::clone(&yields);
+    let ticker = tokio::spawn(async move {
+        while !stop_bg.load(Ordering::Relaxed) {
+            yields_bg.fetch_add(1, Ordering::Relaxed);
+            tokio::task::yield_now().await;
+        }
+    });
+
+    let mut reader = ArchiveReader::open(&archive_path, PASSWORD).await.unwrap();
+    let stats = reader
+        .extract_all(&ExtractOptions::new(&out_dir))
+        .await
+        .expect("async extraction must succeed");
+    stop.store(true, Ordering::Release);
+    ticker.await.unwrap();
+
+    assert_eq!(stats.extracted, expected_files.len() as u64);
     assert!(
-        prefix.contains("spawn_blocking"),
-        "extract_with_iterator must offload context.process_chunks onto tokio::task::spawn_blocking"
+        yields.load(Ordering::Acquire) >= 5,
+        "peer async task must continue scheduling concurrently on current_thread runtime during extract_all"
     );
+    for (name, payload) in expected_files {
+        assert_eq!(fs::read(out_dir.join(name)).unwrap(), payload);
+    }
 }
 
 #[cfg(unix)]

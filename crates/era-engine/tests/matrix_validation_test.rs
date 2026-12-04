@@ -211,34 +211,37 @@ async fn test_matrix_recovery_scenario() {
     writer.add_bytes("recovery_test.bin", &data).await.unwrap();
     writer.finalize().await.unwrap();
 
-    // Simulate losing 3 volumes (worse than parity count)
-    println!("\nTesting recovery with matrix distribution:");
-    println!("Initial: 6 volumes, 4+2 erasure (can handle 2 volume losses)");
-
-    // Delete volumes 1, 3, 5
-    for vol_idx in [1, 3, 5] {
-        let vol_path = if vol_idx == 0 {
-            base_path.clone()
-        } else {
-            base_path.with_extension(format!("era.{:03}", vol_idx))
-        };
-        fs::remove_file(&vol_path).ok();
-        println!("Deleted volume {}", vol_idx);
+    // Deleting 2 volumes (within 4+2 parity budget) must still recover exact original content.
+    for vol_idx in [1u16, 3u16] {
+        fs::remove_file(era_volume::volume_path(&base_path, vol_idx)).unwrap();
     }
 
-    // Try to read - should succeed with matrix distribution
-    match ArchiveReader::open(&base_path, "").await {
-        Ok(mut reader) => {
-            match reader
-                .extract_all(&era_engine::ExtractOptions::new(
-                    temp_dir.path().join("extract"),
-                ))
-                .await
-            {
-                Ok(_) => println!("✅ Recovery successful with 3 missing volumes!"),
-                Err(e) => println!("⚠️  Recovery failed: {}", e),
-            }
-        }
-        Err(e) => println!("❌ Reader failed: {}", e),
+    let mut reader = ArchiveReader::open(&base_path, "")
+        .await
+        .expect("opening with 2 missing volumes must succeed");
+    let extract_dir = temp_dir.path().join("extract");
+    reader
+        .extract_all(&era_engine::ExtractOptions::new(&extract_dir))
+        .await
+        .expect("extracting with 2 missing volumes must recover via 4+2 RS parity");
+    assert_eq!(
+        fs::read(extract_dir.join("recovery_test.bin")).unwrap(),
+        data
+    );
+    drop(reader);
+
+    // Deleting a 3rd volume exceeds 4+2 parity capacity and must fail rather than returning corrupt data.
+    fs::remove_file(era_volume::volume_path(&base_path, 5)).unwrap();
+    let fail_res = async {
+        let mut r = ArchiveReader::open(&base_path, "").await?;
+        r.extract_all(&era_engine::ExtractOptions::new(
+            temp_dir.path().join("extract_fail"),
+        ))
+        .await
     }
+    .await;
+    assert!(
+        fail_res.is_err(),
+        "losing 3 volumes on 4+2 RS archive must fail"
+    );
 }

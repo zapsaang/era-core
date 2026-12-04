@@ -12,8 +12,6 @@ era-crypto = { workspace = true }
 era-codec = { workspace = true }
 blake3 = { workspace = true }
 bytes = { workspace = true }
-serde = { workspace = true }
-thiserror = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]

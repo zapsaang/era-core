@@ -308,15 +308,22 @@ async fn test_cold_recovery_large_dataset() {
         // Drop without finalize (kill -9)
     }
 
-    // Verify no sidecar files
+    // Verify no sidecar files and bounded compressed/deduped archive growth
     verify_no_sidecar_files(temp_dir.path(), "large.era").unwrap();
-    println!("✓ No sidecar files created");
-
     let archive_size = fs::metadata(&archive_path).unwrap().len();
-    println!("Archive size: {} MB", archive_size / (1024 * 1024));
+    assert!(
+        archive_size > era_volume::HEADER_SIZE as u64,
+        "unfinalized archive must retain written blocks beyond header ({archive_size})"
+    );
+    assert!(
+        archive_size < total_size as u64,
+        "dedup+compression should keep archive ({archive_size}) smaller than raw dataset ({total_size})"
+    );
 
-    let compression_ratio = archive_size as f64 / total_size as f64;
-    println!("Compression ratio: {:.2}x", 1.0 / compression_ratio);
-
-    println!("✓ Large dataset test completed");
+    // Without finalize() or an enabled checkpoint, opening must fail cleanly without panic.
+    let open_res = ArchiveReader::open(&archive_path, "large_test").await;
+    assert!(
+        open_res.is_err(),
+        "unfinalized archive without checkpoint must reject open cleanly"
+    );
 }

@@ -78,6 +78,42 @@ const AUDITED_TESTS: &[(&str, &str)] = &[
         "crates/era-crypto/tests/generate_valid_keys.rs",
         "generate_valid_hybrid_keys",
     ),
+    (
+        "crates/era-engine/tests/catalog_debug_test.rs",
+        "test_catalog_recovery_debug",
+    ),
+    (
+        "crates/era-engine/tests/simple_fault_test.rs",
+        "test_simple_multivolume_read",
+    ),
+    (
+        "crates/era-engine/tests/matrix_validation_test.rs",
+        "test_matrix_recovery_scenario",
+    ),
+    (
+        "crates/era-engine/tests/adversarial_audit_v9.rs",
+        "v9_e3a_empty_archive",
+    ),
+    (
+        "crates/era-engine/tests/cold_recovery_bulletproof.rs",
+        "test_cold_recovery_large_dataset",
+    ),
+    (
+        "crates/era-engine/tests/competitor_audit.rs",
+        "memory_01_volume_key_locked",
+    ),
+    (
+        "crates/era-engine/tests/competitor_audit.rs",
+        "memory_02_session_memory_locked",
+    ),
+    (
+        "crates/era-engine/tests/r1_extraction_security_tests.rs",
+        "r1_10_r3_004_process_chunks_offloaded_to_spawn_blocking",
+    ),
+    (
+        "crates/era-volume/tests/adversarial_audit_v2.rs",
+        "test_write_at_then_append_position_correctness",
+    ),
 ];
 
 /// The four matrix-distribution tests that R2-04 found to be self-proving.
@@ -559,16 +595,59 @@ fn is_ok_or_err_tautology(condition: &str) -> bool {
     matches!((l_base, r_base), (Some(a), Some(b)) if !a.is_empty() && a == b && left != right)
 }
 
+fn split_top_level_disjuncts(inner: &str) -> Vec<&str> {
+    let bytes = inner.as_bytes();
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        if let Some(end) = scan_raw_string(bytes, idx) {
+            idx = end;
+            continue;
+        }
+        if bytes[idx] == b'"' {
+            idx = scan_quoted_string(bytes, idx);
+            continue;
+        }
+        if let Some(end) = scan_char_literal(inner, idx) {
+            idx = end;
+            continue;
+        }
+        match bytes[idx] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b'|' if depth == 0 && bytes.get(idx + 1) == Some(&b'|') => {
+                parts.push(inner[start..idx].trim());
+                idx += 2;
+                start = idx;
+                continue;
+            }
+            _ => {}
+        }
+        idx += 1;
+    }
+    parts.push(inner[start..].trim());
+    parts
+}
+
+fn is_boolean_true_disjunction(raw: &str) -> bool {
+    let disjuncts = split_top_level_disjuncts(raw);
+    disjuncts.len() >= 2
+        && disjuncts.iter().any(|part| {
+            let norm = normalize(part);
+            norm == "true" || norm == "!false"
+        })
+}
+
 fn is_trivial_assertion(name: &str, inner: &str) -> bool {
     match name {
         "assert" | "debug_assert" => {
-            let condition = split_top_level_args(inner)
-                .first()
-                .copied()
-                .unwrap_or("")
-                .to_string();
-            let condition = normalize(&condition);
+            let raw_condition = split_top_level_args(inner).first().copied().unwrap_or("");
+            let condition = normalize(raw_condition);
             condition == "true"
+                || condition == "!false"
+                || is_boolean_true_disjunction(raw_condition)
                 || is_self_comparison(&condition)
                 || is_ok_or_err_tautology(&condition)
         }
@@ -607,18 +686,22 @@ fn assertion_macros(code: &str) -> Vec<(String, String)> {
             index = end;
             continue;
         }
-        if !code[index..].starts_with("assert") {
+        let prefix = if code[index..].starts_with("debug_assert") {
+            "debug_assert"
+        } else if code[index..].starts_with("assert") {
+            "assert"
+        } else {
             let ch = code[index..].chars().next().expect("valid utf-8 boundary");
             index += ch.len_utf8();
             continue;
-        }
+        };
         let start = index;
-        index = start + "assert".len();
+        index = start + prefix.len();
         if start > 0 && is_identifier_byte(bytes[start - 1]) {
             continue;
         }
-        let mut cursor = start + "assert".len();
-        let mut name = String::from("assert");
+        let mut cursor = start + prefix.len();
+        let mut name = String::from(prefix);
         for suffix in ["_eq", "_ne"] {
             if code[cursor..].starts_with(suffix) {
                 name.push_str(suffix);
@@ -699,6 +782,11 @@ fn tautology_scanner_detects_missing_failure_channel() {
     // Negative examples: assertions that can never fail are still tautologies.
     for source in [
         "#[test]\nfn sample() {\n    assert!(true);\n}\n",
+        "#[test]\nfn sample() {\n    assert!(!false);\n}\n",
+        "#[test]\nfn sample() {\n    assert!(true || flag);\n}\n",
+        "#[test]\nfn sample() {\n    assert!(flag || true);\n}\n",
+        "#[test]\nfn sample() {\n    debug_assert!(true);\n}\n",
+        "#[test]\nfn sample() {\n    debug_assert_eq!(x, x);\n}\n",
         "#[test]\nfn sample() {\n    assert!(true, \"always holds\");\n}\n",
         "#[test]\nfn sample() {\n    assert_eq!(value, value);\n}\n",
         "#[test]\nfn sample() {\n    assert_eq!(value, value, \"same token on both sides\");\n}\n",
@@ -997,9 +1085,21 @@ mod meta_gates {
         "unused_mut",
         "unused_imports",
         "unused_variables",
+        "unreachable_code",
         "warnings",
         "clippy::all",
     ];
+
+    fn is_forbidden_lint_name(full_lint: &str, leaf: &str) -> bool {
+        let leaf_lower = leaf.to_ascii_lowercase();
+        if leaf_lower == "unused" || leaf_lower.starts_with("unused_") {
+            return true;
+        }
+        FORBIDDEN_ALLOW_LINTS.iter().any(|forbidden| {
+            forbidden.eq_ignore_ascii_case(full_lint)
+                || (!forbidden.contains("::") && forbidden.eq_ignore_ascii_case(leaf))
+        })
+    }
 
     fn is_ident_byte(byte: u8) -> bool {
         byte.is_ascii_alphanumeric() || byte == b'_'
@@ -1073,10 +1173,7 @@ mod meta_gates {
                         .filter(|c| !c.is_ascii_whitespace())
                         .collect();
                     let leaf = normalized_full.rsplit("::").next().unwrap_or("");
-                    if FORBIDDEN_ALLOW_LINTS.iter().any(|forbidden| {
-                        forbidden.eq_ignore_ascii_case(&normalized_full)
-                            || (!forbidden.contains("::") && forbidden.eq_ignore_ascii_case(leaf))
-                    }) {
+                    if is_forbidden_lint_name(&normalized_full, leaf) {
                         violations.push((line, normalized_full));
                     }
                 }
@@ -1101,6 +1198,9 @@ mod meta_gates {
             ("#[allow(warnings)]\nfn a() {}", 1),
             ("#[allow(clippy::all)]\nfn a() {}", 1),
             ("#[expect(dead_code)]\nfn a() {}", 1),
+            ("#[allow(unused_assignments)]\nfn a() {}", 1),
+            ("#[allow(unused_must_use)]\nfn a() {}", 1),
+            ("#[allow(unreachable_code)]\nfn a() {}", 1),
             (
                 "#[expect(unused_variables, reason = \"keep\")]\nfn a() {}",
                 1,
@@ -1222,6 +1322,80 @@ mod meta_gates {
         assert!(
             violations.is_empty(),
             "production src/ must not suppress warnings with allow(dead_code|unused_mut|unused_imports):\n{}",
+            violations.join("\n")
+        );
+    }
+
+    fn find_thread_rng_lines(content: &str) -> Vec<usize> {
+        let stripped = super::strip_rust_lexical(content, true);
+        let bytes = stripped.as_bytes();
+        let needle = "thread_rng";
+        let mut hits = Vec::new();
+        let mut search = 0usize;
+        while let Some(rel) = stripped[search..].find(needle) {
+            let start = search + rel;
+            let end = start + needle.len();
+            let prev_ok = start == 0 || !is_ident_byte(bytes[start - 1]);
+            let next_ok = end >= bytes.len() || !is_ident_byte(bytes[end]);
+            if prev_ok && next_ok {
+                let line = stripped[..start].matches('\n').count() + 1;
+                hits.push(line);
+            }
+            search = end;
+        }
+        hits
+    }
+
+    #[test]
+    fn thread_rng_scanner_catches_code_and_ignores_comments_or_strings() {
+        assert_eq!(
+            find_thread_rng_lines("fn f() { let _ = rand::thread_rng(); }"),
+            vec![1]
+        );
+        assert_eq!(find_thread_rng_lines("fn f() { thread_rng(); }"), vec![1]);
+        assert!(
+            find_thread_rng_lines("// rand::thread_rng()\nlet s = \"thread_rng()\";").is_empty()
+        );
+    }
+
+    #[test]
+    fn production_sources_forbid_thread_rng() {
+        let root = super::repo_root();
+        let mut src_roots = Vec::new();
+        for group in ["crates", "bins"] {
+            if let Ok(entries) = std::fs::read_dir(root.join(group)) {
+                for entry in entries.flatten() {
+                    let src = entry.path().join("src");
+                    if src.is_dir() {
+                        src_roots.push(src);
+                    }
+                }
+            }
+        }
+
+        let mut rs_files = Vec::new();
+        for src_root in src_roots {
+            collect_rs_files(&src_root, &mut rs_files);
+        }
+        rs_files.sort();
+
+        let mut violations = Vec::new();
+        for path in rs_files {
+            let rel = path
+                .strip_prefix(&root)
+                .unwrap_or(&path)
+                .display()
+                .to_string();
+            let content = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+            for line in find_thread_rng_lines(&content) {
+                violations.push(format!("{rel}:{line}: calls thread_rng"));
+            }
+        }
+
+        assert!(
+            violations.is_empty(),
+            "production src/ must use OsRng only and never call thread_rng:\n{}",
             violations.join("\n")
         );
     }

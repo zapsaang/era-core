@@ -17,9 +17,7 @@ async-stream = "0.3.6"
 futures = "0.3.32"
 
 
-thiserror = { workspace = true }
 fastcdc = { workspace = true }
-walkdir = "2.5"
 glob = "0.3.3"
 xattr = "1.6"
 exacl = "0.12.0"
@@ -31,7 +29,6 @@ bytecheck = { workspace = true }
 libc = "0.2"
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt"] }
 tempfile = { workspace = true }
 criterion = { workspace = true }
 
