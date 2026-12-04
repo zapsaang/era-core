@@ -86,13 +86,34 @@ impl ErasureConfig {
         self.data_shards.saturating_add(self.parity_shards)
     }
 
-    /// Calculate the shard size for given data length
-    /// Shards are padded to equal size, and must be a multiple of 2
+    /// Calculate the shard size for given data length.
+    /// Shards are padded to equal size, and rounded up to a multiple of 2 when possible
+    /// without wrapping down below `data_len`.
     pub fn shard_size(&self, data_len: usize) -> usize {
         let shards = self.data_shards.max(1);
         let base_size = data_len.div_ceil(shards);
-        // Round up to multiple of 2 (required by reed-solomon-simd)
-        base_size.saturating_add(1) & !1
+        // Round up to multiple of 2 (required by reed-solomon-simd) without wrapping down
+        base_size
+            .checked_add(1)
+            .map(|v| v & !1)
+            .unwrap_or(usize::MAX)
+    }
+
+    /// Checked shard size calculation returning `Err` on overflow or exceeding [`MAX_RS_SHARD_SIZE`].
+    pub fn checked_shard_size(&self, data_len: usize) -> Result<usize> {
+        self.validate()?;
+        let base_size = data_len.div_ceil(self.data_shards);
+        let rounded = base_size
+            .checked_add(1)
+            .map(|v| v & !1)
+            .ok_or_else(|| EraError::ErasureError("shard size overflow".into()))?;
+        if rounded == 0 || rounded > MAX_RS_SHARD_SIZE {
+            return Err(EraError::ErasureError(format!(
+                "Computed shard size {} is out of bounds (1..={})",
+                rounded, MAX_RS_SHARD_SIZE
+            )));
+        }
+        Ok(rounded)
     }
 }
 
@@ -129,13 +150,7 @@ impl ErasureCoder {
             return Err(EraError::InvalidConfig("Cannot encode empty data".into()));
         }
 
-        let shard_size = self.config.shard_size(data.len());
-        if shard_size == 0 || shard_size > MAX_RS_SHARD_SIZE {
-            return Err(EraError::ErasureError(format!(
-                "Computed shard size {} is out of bounds (1..={})",
-                shard_size, MAX_RS_SHARD_SIZE
-            )));
-        }
+        let shard_size = self.config.checked_shard_size(data.len())?;
 
         // Create encoder for this operation
         let mut encoder = reed_solomon_simd::ReedSolomonEncoder::new(
@@ -335,12 +350,15 @@ impl ErasureCoder {
             .all(|s| s.is_some());
 
         if all_data_present {
-            // Just concatenate data shards
+            // Copy only the bytes needed up to original_len
             let mut result = Vec::with_capacity(original_len);
             for data in shards[..self.config.data_shards].iter().flatten() {
-                result.extend_from_slice(data);
+                let remaining = original_len - result.len();
+                if remaining == 0 {
+                    break;
+                }
+                result.extend_from_slice(&data[..data.len().min(remaining)]);
             }
-            result.truncate(original_len);
             return Ok(result);
         }
 
@@ -374,9 +392,13 @@ impl ErasureCoder {
             .decode()
             .map_err(|e| EraError::ErasureError(format!("Decoding failed: {}", e)))?;
 
-        // Reconstruct original data
+        // Reconstruct original data cleanly up to exact original_len
         let mut output = Vec::with_capacity(original_len);
         for (i, shard) in shards[..self.config.data_shards].iter().enumerate() {
+            let remaining = original_len - output.len();
+            if remaining == 0 {
+                break;
+            }
             let shard_data = if let Some(data) = shard {
                 data.as_slice()
             } else {
@@ -384,9 +406,8 @@ impl ErasureCoder {
                     EraError::ErasureError(format!("Failed to restore shard {}", i))
                 })?
             };
-            output.extend_from_slice(shard_data);
+            output.extend_from_slice(&shard_data[..shard_data.len().min(remaining)]);
         }
-        output.truncate(original_len);
 
         Ok(output)
     }
@@ -762,6 +783,17 @@ mod tests {
         assert!(
             coder.recover_data_shards(&all_shards, usize::MAX).is_err(),
             "recover_data_shards with huge shard_size must fail before allocating"
+        );
+    }
+
+    #[test]
+    fn r4_m19_shard_size_does_not_wrap_down_at_usize_max() {
+        let cfg = ErasureConfig::new(1, 1).unwrap();
+        let size = cfg.shard_size(usize::MAX);
+        assert_eq!(
+            size,
+            usize::MAX,
+            "shard_size(usize::MAX) must never wrap down below usize::MAX (got {size})"
         );
     }
 }

@@ -84,7 +84,6 @@ parking_lot = "0.12.5"
 fastcdc = "3.2.1"
 
 # Zero-copy serialization
-bytemuck = { version = "1.25", features = ["derive"] }
 bytecheck = "0.8.2"
 rkyv = { version = "0.8.15", default-features = false, features = ["bytecheck", "pointer_width_64", "std"] }
 async-trait = "0.1.89"

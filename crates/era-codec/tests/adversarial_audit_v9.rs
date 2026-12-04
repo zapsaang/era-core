@@ -33,19 +33,12 @@ fn v9_d1b_zstd_compress_ratio_for_repetitive_data() {
         data.len(),
         compressed.len()
     );
-    // Ratio should be very high for all-zeros
+    // Ratio should be very high for all-zeros, while MAX_DECOMPRESSED_SIZE (256 MiB)
+    // protects decompress() from unbounded expansion bombs.
     assert!(
         ratio > 100.0,
         "V9-D1b: Compression ratio for zeros should be >100x, got {:.1}x",
         ratio
-    );
-    // This demonstrates the decompression bomb risk: a tiny compressed payload
-    // can expand to megabytes. No size limit exists in decompress().
-    println!(
-        "V9-D1b WARNING: A {}-byte compressed payload expands to {} bytes — \
-         no decompression size limit enforced! DECOMPRESSION BOMB VECTOR.",
-        compressed.len(),
-        data.len()
     );
 }
 

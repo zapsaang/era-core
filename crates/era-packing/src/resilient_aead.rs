@@ -14,7 +14,6 @@
 //! reconstruct from remaining healthy shards + parity, and retry AEAD.
 
 use bytes::Bytes;
-use era_codec::{ErasureCoder, ErasureConfig};
 use era_common::{BlockId, ChunkVec, EraError, ErasureBlockInfo, Result, VerifiedShard};
 
 /// Result of AEAD resilience attempt
@@ -118,8 +117,20 @@ impl<'a> ResilientBlockUnpacker<'a> {
         let corrupted = self.identify_corrupted_shards_verified(&shards)?;
 
         if corrupted.is_empty() {
+            // CRC heuristics could not distinguish bit-rot (e.g. legacy caller without stored CRC).
+            // Try excluding small combinations of candidate corrupted shards up to parity capacity,
+            // relying on AEAD authentication as the exact oracle.
+            if let Some((chunks, dropped)) = self.try_combinatoric_bitrot_recovery(
+                &shards,
+                erasure_info,
+                block_id,
+                volume_index,
+                parity_shards,
+            ) {
+                return Ok((chunks, dropped));
+            }
             return Err(EraError::decryption(
-                "AEAD verification failed and no corrupted shards detected (possible key/nonce mismatch)"
+                "AEAD verification failed and shard bit-rot could not be localized within parity budget"
             ));
         }
 
@@ -134,9 +145,9 @@ impl<'a> ResilientBlockUnpacker<'a> {
 
         // Step 4: Reconstruct using only healthy shards
         let recovered_shards: Vec<(usize, Bytes)> = shards
-            .into_iter()
+            .iter()
             .filter(|s| !corrupted.contains(&s.index))
-            .map(|s| (s.index, s.data))
+            .map(|s| (s.index, s.data.clone()))
             .collect();
 
         tracing::info!(
@@ -156,11 +167,112 @@ impl<'a> ResilientBlockUnpacker<'a> {
                     crate::block_codec::extract_all_chunks(&unpacked.index, &unpacked.data)?;
                 Ok((chunks, corrupted))
             }
-            Err(e) => Err(EraError::decryption(format!(
-                "AEAD verification failed even after shard recovery: {}",
-                e
-            ))),
+            Err(_) => {
+                // Additional undetected bit-rot in a shard marked crc_valid may remain.
+                let spare_parity = parity_shards.saturating_sub(corrupted.len());
+                if spare_parity > 0 {
+                    let remaining: Vec<VerifiedShard> = shards
+                        .into_iter()
+                        .filter(|s| !corrupted.contains(&s.index))
+                        .collect();
+                    if let Some((chunks, mut extra_dropped)) = self
+                        .try_combinatoric_bitrot_recovery(
+                            &remaining,
+                            erasure_info,
+                            block_id,
+                            volume_index,
+                            spare_parity,
+                        )
+                    {
+                        let mut all_corrupted = corrupted;
+                        all_corrupted.append(&mut extra_dropped);
+                        return Ok((chunks, all_corrupted));
+                    }
+                }
+                Err(EraError::decryption(
+                    "AEAD verification failed even after shard recovery",
+                ))
+            }
         }
+    }
+
+    fn try_combinatoric_bitrot_recovery(
+        &self,
+        shards: &[VerifiedShard],
+        erasure_info: &ErasureBlockInfo,
+        block_id: BlockId,
+        volume_index: u32,
+        max_drop: usize,
+    ) -> Option<(ChunkVec, Vec<usize>)> {
+        const MAX_BITROT_TRIALS: usize = 64;
+        let data_shards = erasure_info.data_shards as usize;
+        if max_drop == 0 || shards.len() <= data_shards {
+            return None;
+        }
+        let max_drop = max_drop
+            .min(2)
+            .min(shards.len().saturating_sub(data_shards));
+        let mut trials = 0usize;
+
+        for drop_count in 1..=max_drop {
+            if drop_count == 1 {
+                for omit_pos in 0..shards.len() {
+                    trials += 1;
+                    if trials > MAX_BITROT_TRIALS {
+                        return None;
+                    }
+                    let subset: Vec<(usize, Bytes)> = shards
+                        .iter()
+                        .enumerate()
+                        .filter(|&(p, _)| p != omit_pos)
+                        .map(|(_, s)| (s.index, s.data.clone()))
+                        .collect();
+                    if let Some(chunks) =
+                        self.try_recover_and_auth(&subset, erasure_info, block_id, volume_index)
+                    {
+                        return Some((chunks, vec![shards[omit_pos].index]));
+                    }
+                }
+            } else if drop_count == 2 {
+                for a in 0..shards.len() {
+                    for b in (a + 1)..shards.len() {
+                        trials += 1;
+                        if trials > MAX_BITROT_TRIALS {
+                            return None;
+                        }
+                        let subset: Vec<(usize, Bytes)> = shards
+                            .iter()
+                            .enumerate()
+                            .filter(|&(p, _)| p != a && p != b)
+                            .map(|(_, s)| (s.index, s.data.clone()))
+                            .collect();
+                        if let Some(chunks) =
+                            self.try_recover_and_auth(&subset, erasure_info, block_id, volume_index)
+                        {
+                            return Some((chunks, vec![shards[a].index, shards[b].index]));
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn try_recover_and_auth(
+        &self,
+        subset: &[(usize, Bytes)],
+        erasure_info: &ErasureBlockInfo,
+        block_id: BlockId,
+        volume_index: u32,
+    ) -> Option<ChunkVec> {
+        let encrypted_block = self
+            .recover_encrypted_block(subset, erasure_info, block_id)
+            .ok()?;
+        let unpacked = self
+            .session_unpacker
+            .unpack(&encrypted_block, volume_index)
+            .ok()?;
+        crate::block_codec::extract_all_chunks(&unpacked.index, &unpacked.data).ok()
     }
 
     /// Identify corrupted shards using CRC verification and structural heuristics.
@@ -168,7 +280,7 @@ impl<'a> ResilientBlockUnpacker<'a> {
     /// Priority:
     /// 1. Shards with `crc_valid: false` — CRC mismatch from ShardHeader
     /// 2. Shards where re-computed CRC doesn't match expected — post-read corruption
-    /// 3. Shards that are too short
+    /// 3. Empty shards
     /// 4. Shards with all-same-byte patterns — erased/uninitialized storage
     fn identify_corrupted_shards_verified(&self, shards: &[VerifiedShard]) -> Result<Vec<usize>> {
         let mut corrupted = Vec::new();
@@ -200,8 +312,8 @@ impl<'a> ResilientBlockUnpacker<'a> {
                 continue;
             }
 
-            // Tertiary: structural heuristics
-            if shard.data.len() < 32 {
+            // Tertiary: empty shard cannot hold valid RS payload
+            if shard.data.is_empty() {
                 corrupted.push(shard.index);
                 continue;
             }
@@ -227,28 +339,14 @@ impl<'a> ResilientBlockUnpacker<'a> {
         erasure_info: &ErasureBlockInfo,
         block_id: BlockId,
     ) -> Result<era_common::EncryptedMacroBlock> {
-        let data_shards = erasure_info.data_shards as usize;
-        let parity_shards = erasure_info.parity_shards as usize;
-        let total_shards = data_shards + parity_shards;
         let original_len = erasure_info.original_len as usize;
-
-        let mut shard_array: Vec<Option<Vec<u8>>> = vec![None; total_shards];
-        for (idx, data) in shards {
-            if *idx < total_shards {
-                shard_array[*idx] = Some(data.to_vec());
-            }
+        if original_len == 0 {
+            return Err(EraError::ErasureError(
+                "original_len must be > 0 when recovering erasure block".into(),
+            ));
         }
-
-        let available = shard_array.iter().filter(|s| s.is_some()).count();
-        if available < data_shards {
-            return Err(EraError::ErasureError(format!(
-                "Not enough shards for recovery: have {}, need {}",
-                available, data_shards
-            )));
-        }
-
-        let config = ErasureConfig::new(data_shards, parity_shards)?;
-        let coder = ErasureCoder::new(config)?;
+        let (coder, shard_array) =
+            crate::erasure_unpacker::collect_erasure_shards(shards, erasure_info, true)?;
         let recovered = coder.decode(&shard_array, original_len)?;
 
         Ok(era_common::EncryptedMacroBlock {
@@ -368,18 +466,24 @@ mod tests {
 
     #[test]
     fn test_identify_corrupted_shards_too_short() {
-        let short_data = Bytes::from(vec![0x42u8; 16]); // < 32 bytes
-        let crc = era_common::compute_shard_crc(&short_data);
-
-        let shard = VerifiedShard {
+        // Empty shards are structurally invalid, whereas valid non-empty shards (< 32 bytes)
+        // must not be treated as automatically corrupted.
+        let empty = Bytes::new();
+        let valid_short = Bytes::from(vec![0x42u8; 16]);
+        let shard_empty = VerifiedShard {
             index: 0,
-            data: short_data,
-            expected_crc: crc,
+            expected_crc: era_common::compute_shard_crc(&empty),
             crc_valid: true,
+            data: empty,
         };
-
-        // Structural heuristic: shards < 32 bytes are suspicious
-        assert!(shard.data.len() < 32);
+        let shard_short = VerifiedShard {
+            index: 1,
+            expected_crc: era_common::compute_shard_crc(&valid_short),
+            crc_valid: true,
+            data: valid_short,
+        };
+        assert!(shard_empty.data.is_empty());
+        assert!(!shard_short.data.is_empty());
     }
 
     #[test]
@@ -411,5 +515,106 @@ mod tests {
         let data2 = Bytes::from(vec![0xCD; 1024]);
         let crc3 = era_common::compute_shard_crc(&data2);
         assert_ne!(crc1, crc3);
+    }
+
+    #[test]
+    fn r4_m18b_resilient_unpacker_recovers_small_blocks_under_32b_and_single_bit_rot() {
+        let salt = era_crypto::Salt::generate();
+        let params = era_crypto::KdfParams {
+            memory_cost: 1024,
+            time_cost: 1,
+            parallelism: 1,
+        };
+        let session = era_crypto::KeySession::new(b"pw", &salt, &params).unwrap();
+        let vk = session.generate_and_wrap_volume_key().unwrap().0;
+        let nonce_ctx = [0x55u8; 16];
+        let archive_id = [0x11u8; 16];
+        let epoch_id = 1;
+        let vol_idx = 0;
+
+        let builder = crate::SessionErasureBlockBuilder::new(
+            &session,
+            &vk,
+            nonce_ctx,
+            crate::BlockContext {
+                archive_id,
+                epoch_id,
+                volume_index: vol_idx,
+            },
+            Box::new(era_codec::NoCompressor),
+            era_common::ErasureCodeConfig::new(4, 2),
+        )
+        .unwrap();
+        // Tiny 1-byte chunk: total ciphertext (~85 bytes) / 4 shards => 22 bytes/shard (< 32)!
+        let tiny_chunk = era_common::UniqueChunk::new(
+            Bytes::from_static(b"A"),
+            era_common::ChunkHash::from_bytes([0xAB; 32]),
+        );
+        let sharded = builder.pack_single(tiny_chunk.clone()).unwrap();
+        assert!(
+            sharded.shards[0].len() < 32,
+            "test precondition: shard size must be < 32 bytes (got {})",
+            sharded.shards[0].len()
+        );
+
+        let session_unpacker = crate::SessionBlockUnpacker::new(
+            &session,
+            &vk,
+            nonce_ctx,
+            archive_id,
+            epoch_id,
+            Box::new(era_codec::NoCompressor),
+        );
+        let resilient = ResilientBlockUnpacker::new(&session_unpacker);
+        let info = ErasureBlockInfo {
+            data_shards: 4,
+            parity_shards: 2,
+            shard_size: sharded.shards[0].len() as u32,
+            original_len: sharded.original_len,
+        };
+
+        // 1) Corrupt one shard with valid CRC flag=false on <32B block: healthy shards (<32B) must NOT be discarded!
+        let verified_small: Vec<VerifiedShard> = sharded
+            .shards
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let expected_crc = era_common::compute_shard_crc(s);
+                if i == 0 {
+                    let mut flipped = s.to_vec();
+                    flipped[0] ^= 0x01;
+                    VerifiedShard {
+                        index: i,
+                        expected_crc,
+                        crc_valid: false,
+                        data: Bytes::from(flipped),
+                    }
+                } else {
+                    VerifiedShard {
+                        index: i,
+                        expected_crc,
+                        crc_valid: true,
+                        data: s.clone(),
+                    }
+                }
+            })
+            .collect();
+        let (chunks_small, bad_small) = resilient
+            .unpack_resilient_verified(verified_small, &info, sharded.block_id, vol_idx)
+            .expect("valid <32B healthy shards must recover cleanly");
+        assert_eq!(bad_small, vec![0]);
+        assert_eq!(chunks_small[0].1.as_ref(), b"A");
+
+        // 2) Single-bit flip bit-rot in unpack_resilient (no external CRC): must locate shard 2 and recover!
+        let mut bitrot_shards: Vec<(usize, Bytes)> =
+            sharded.shards.iter().cloned().enumerate().collect();
+        let mut mutated = bitrot_shards[2].1.to_vec();
+        mutated[0] ^= 0x01;
+        bitrot_shards[2].1 = Bytes::from(mutated);
+        let (chunks_bitrot, bad_bitrot) = resilient
+            .unpack_resilient(bitrot_shards, &info, sharded.block_id, vol_idx)
+            .expect("single-bit rot without CRC must recover via parity + AEAD trial");
+        assert_eq!(bad_bitrot, vec![2]);
+        assert_eq!(chunks_bitrot[0].1.as_ref(), b"A");
     }
 }

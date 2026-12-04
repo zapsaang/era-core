@@ -19,6 +19,53 @@ pub struct ErasureBlockUnpacker {
     inner: MacroBlockUnpacker,
 }
 
+/// Validate and organize sparse `(shard_index, shard_bytes)` pairs into a fixed
+/// `total_shards`-length RS array without silently dropping out-of-range or duplicate shards.
+pub(crate) fn collect_erasure_shards(
+    shards: &[(usize, Bytes)],
+    erasure_info: &ErasureBlockInfo,
+    require_exact_shard_size: bool,
+) -> Result<(ErasureCoder, Vec<Option<Vec<u8>>>)> {
+    let data_shards = erasure_info.data_shards as usize;
+    let parity_shards = erasure_info.parity_shards as usize;
+    let config = ErasureConfig::new(data_shards, parity_shards)?;
+    let total_shards = config.total_shards();
+    let coder = ErasureCoder::new(config)?;
+
+    let mut shard_array: Vec<Option<Vec<u8>>> = vec![None; total_shards];
+    for (idx, data) in shards {
+        if *idx >= total_shards {
+            return Err(EraError::ErasureError(format!(
+                "Shard index {idx} out of range for total_shards {total_shards}"
+            )));
+        }
+        if shard_array[*idx].is_some() {
+            return Err(EraError::ErasureError(format!(
+                "Duplicate shard index {idx}"
+            )));
+        }
+        if require_exact_shard_size
+            && erasure_info.shard_size != 0
+            && data.len() != erasure_info.shard_size as usize
+        {
+            return Err(EraError::ErasureError(format!(
+                "Shard {idx} length {} does not match expected shard_size {}",
+                data.len(),
+                erasure_info.shard_size
+            )));
+        }
+        shard_array[*idx] = Some(data.to_vec());
+    }
+
+    let available = shard_array.iter().filter(|s| s.is_some()).count();
+    if available < data_shards {
+        return Err(EraError::ErasureError(format!(
+            "Not enough shards for recovery: have {available}, need {data_shards}"
+        )));
+    }
+    Ok((coder, shard_array))
+}
+
 impl ErasureBlockUnpacker {
     /// Create a new erasure block unpacker
     pub fn new(
@@ -82,31 +129,13 @@ impl ErasureBlockUnpacker {
         erasure_info: &ErasureBlockInfo,
         block_id: BlockId,
     ) -> Result<EncryptedMacroBlock> {
-        let data_shards = erasure_info.data_shards as usize;
-        let parity_shards = erasure_info.parity_shards as usize;
-        let total_shards = data_shards + parity_shards;
         let original_len = erasure_info.original_len as usize;
-
-        // Create erasure coder
-        let config = ErasureConfig::new(data_shards, parity_shards)?;
-        let coder = ErasureCoder::new(config)?;
-
-        // Build shard array with None for missing shards
-        let mut shard_array: Vec<Option<Vec<u8>>> = vec![None; total_shards];
-        for (idx, data) in shards {
-            if idx < total_shards {
-                shard_array[idx] = Some(data.to_vec());
-            }
+        if original_len == 0 {
+            return Err(EraError::ErasureError(
+                "original_len must be > 0 when decoding erasure block".into(),
+            ));
         }
-
-        // Check if we have enough shards
-        let available = shard_array.iter().filter(|s| s.is_some()).count();
-        if available < data_shards {
-            return Err(EraError::ErasureError(format!(
-                "Not enough shards for recovery: have {}, need {}",
-                available, data_shards
-            )));
-        }
+        let (coder, shard_array) = collect_erasure_shards(&shards, erasure_info, true)?;
 
         // Decode
         let recovered_data = coder.decode(&shard_array, original_len)?;
@@ -324,5 +353,76 @@ mod tests {
         // Should fail due to insufficient shards
         let result = unpacker.decode_and_extract_all(shards, &erasure_info, sharded_block.block_id);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn r4_m18_erasure_unpacker_rejects_bad_indices_duplicates_and_zero_len() {
+        let (key, nonce_context, archive_id, epoch_id) = setup_keys();
+        let builder = crate::ErasureBlockBuilder::new(
+            key.try_clone().unwrap(),
+            nonce_context,
+            archive_id,
+            epoch_id,
+            TEST_VOLUME_INDEX,
+            Box::new(era_codec::ZstdCompressor::new(3)),
+            era_common::ErasureCodeConfig::new(2, 1),
+        )
+        .unwrap();
+        let chunk = era_common::UniqueChunk::new(
+            Bytes::from_static(b"hello"),
+            ChunkHash::from_bytes([9; 32]),
+        );
+        let sharded = builder.pack_single(chunk).unwrap();
+        let unpacker = ErasureBlockUnpacker::new(
+            key,
+            nonce_context,
+            archive_id,
+            epoch_id,
+            TEST_VOLUME_INDEX,
+            Box::new(era_codec::ZstdCompressor::new(3)),
+        );
+        let info = ErasureBlockInfo {
+            data_shards: 2,
+            parity_shards: 1,
+            shard_size: sharded.shards[0].len() as u32,
+            original_len: sharded.original_len,
+        };
+
+        // Out-of-range shard index must error cleanly instead of being silently dropped.
+        let oob = vec![
+            (0, sharded.shards[0].clone()),
+            (1, sharded.shards[1].clone()),
+            (99, sharded.shards[2].clone()),
+        ];
+        assert!(
+            unpacker
+                .decode_shards(oob, &info, sharded.block_id)
+                .is_err(),
+            "out-of-range shard index must be rejected"
+        );
+
+        // Duplicate shard index must error cleanly.
+        let dup = vec![
+            (0, sharded.shards[0].clone()),
+            (0, sharded.shards[0].clone()),
+            (1, sharded.shards[1].clone()),
+        ];
+        assert!(
+            unpacker
+                .decode_shards(dup, &info, sharded.block_id)
+                .is_err(),
+            "duplicate shard index must be rejected"
+        );
+
+        // Zero original_len must be rejected.
+        let mut zero_len = info;
+        zero_len.original_len = 0;
+        let ok_shards: Vec<(usize, Bytes)> = sharded.shards.iter().cloned().enumerate().collect();
+        assert!(
+            unpacker
+                .decode_shards(ok_shards, &zero_len, sharded.block_id)
+                .is_err(),
+            "zero original_len must be rejected"
+        );
     }
 }

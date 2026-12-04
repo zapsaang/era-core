@@ -4,8 +4,121 @@ use bytes::Bytes;
 use era_common::{CompressionAlgorithm, EraError, Result};
 use std::io::Read;
 
-/// Maximum decompressed output size (256 MB) to prevent decompression bombs.
+/// Maximum uncompressed input/output size (256 MB) to keep compress and decompress symmetric.
 const MAX_DECOMPRESSED_SIZE: usize = 256 * 1024 * 1024;
+
+#[inline]
+fn check_codec_size_limit(len: usize, is_compress: bool) -> Result<()> {
+    if len > MAX_DECOMPRESSED_SIZE {
+        let msg = format!(
+            "Codec input/output size {} exceeds maximum allowed size of {} bytes",
+            len, MAX_DECOMPRESSED_SIZE
+        );
+        return Err(if is_compress {
+            EraError::compression(msg)
+        } else {
+            EraError::decompression(msg)
+        });
+    }
+    Ok(())
+}
+
+/// Parse an LZ4 block token stream without allocating memory, validating all
+/// offsets/lengths and confirming the decoded length matches `expected_out_len`.
+fn validate_lz4_block_len(src: &[u8], expected_out_len: usize) -> Result<()> {
+    if src.is_empty() {
+        return if expected_out_len == 0 {
+            Ok(())
+        } else {
+            Err(EraError::decompression(
+                "LZ4 stream truncated: missing block sequences".to_string(),
+            ))
+        };
+    }
+
+    let mut pos = 0usize;
+    let mut out_len = 0usize;
+    while pos < src.len() {
+        let token = src[pos];
+        pos += 1;
+
+        let mut lit_len = usize::from(token >> 4);
+        if lit_len == 15 {
+            loop {
+                let b = *src.get(pos).ok_or_else(|| {
+                    EraError::decompression("LZ4 truncated literal length".to_string())
+                })?;
+                pos += 1;
+                lit_len = lit_len
+                    .checked_add(usize::from(b))
+                    .ok_or_else(|| EraError::decompression("LZ4 literal length overflow"))?;
+                if b != 255 {
+                    break;
+                }
+            }
+        }
+        pos = pos
+            .checked_add(lit_len)
+            .filter(|&end| end <= src.len())
+            .ok_or_else(|| {
+                EraError::decompression("LZ4 literal extends past input end".to_string())
+            })?;
+        out_len = out_len
+            .checked_add(lit_len)
+            .filter(|&len| len <= MAX_DECOMPRESSED_SIZE && len <= expected_out_len)
+            .ok_or_else(|| {
+                EraError::decompression("LZ4 output exceeds declared/maximum bound".to_string())
+            })?;
+
+        if pos == src.len() {
+            break;
+        }
+        if pos + 2 > src.len() {
+            return Err(EraError::decompression(
+                "LZ4 truncated match offset".to_string(),
+            ));
+        }
+        let offset = usize::from(u16::from_le_bytes([src[pos], src[pos + 1]]));
+        pos += 2;
+        if offset == 0 || offset > out_len {
+            return Err(EraError::decompression(
+                "LZ4 match offset invalid (zero or beyond decoded output)".to_string(),
+            ));
+        }
+
+        let mut match_len = usize::from(token & 0x0F);
+        if match_len == 15 {
+            loop {
+                let b = *src.get(pos).ok_or_else(|| {
+                    EraError::decompression("LZ4 truncated match length".to_string())
+                })?;
+                pos += 1;
+                match_len = match_len
+                    .checked_add(usize::from(b))
+                    .ok_or_else(|| EraError::decompression("LZ4 match length overflow"))?;
+                if b != 255 {
+                    break;
+                }
+            }
+        }
+        match_len = match_len
+            .checked_add(4)
+            .ok_or_else(|| EraError::decompression("LZ4 match length overflow"))?;
+        out_len = out_len
+            .checked_add(match_len)
+            .filter(|&len| len <= MAX_DECOMPRESSED_SIZE && len <= expected_out_len)
+            .ok_or_else(|| {
+                EraError::decompression("LZ4 output exceeds declared/maximum bound".to_string())
+            })?;
+    }
+
+    if out_len != expected_out_len {
+        return Err(EraError::decompression(format!(
+            "LZ4 decoded size mismatch: declared {expected_out_len}, stream decodes {out_len}"
+        )));
+    }
+    Ok(())
+}
 
 /// Trait for compression implementations
 pub trait Compressor: Send + Sync {
@@ -46,6 +159,7 @@ impl Default for ZstdCompressor {
 
 impl Compressor for ZstdCompressor {
     fn compress(&self, data: &[u8]) -> Result<Bytes> {
+        check_codec_size_limit(data.len(), true)?;
         let compressed =
             zstd::encode_all(data, self.level).map_err(|e| EraError::compression(e.to_string()))?;
         Ok(Bytes::from(compressed))
@@ -88,10 +202,12 @@ pub struct NoCompressor;
 
 impl Compressor for NoCompressor {
     fn compress(&self, data: &[u8]) -> Result<Bytes> {
+        check_codec_size_limit(data.len(), true)?;
         Ok(Bytes::copy_from_slice(data))
     }
 
     fn decompress(&self, data: &[u8]) -> Result<Bytes> {
+        check_codec_size_limit(data.len(), false)?;
         Ok(Bytes::copy_from_slice(data))
     }
 
@@ -127,6 +243,7 @@ impl Default for LZ4Compressor {
 
 impl Compressor for LZ4Compressor {
     fn compress(&self, data: &[u8]) -> Result<Bytes> {
+        check_codec_size_limit(data.len(), true)?;
         // LZ4 compression - very fast, lower compression ratio than Zstd
         // We use the default acceleration factor based on compression level
         let _level = self.level;
@@ -150,7 +267,7 @@ impl Compressor for LZ4Compressor {
         }
         let payload_len = data.len() - 4;
         // Each LZ4 block byte can amplify output at most ~255x; reject impossible declared sizes
-        // before lz4_flex pre-allocates Vec::with_capacity(declared_size).
+        // before scanning the token stream.
         let max_possible = if payload_len == 0 {
             0
         } else {
@@ -162,11 +279,22 @@ impl Compressor for LZ4Compressor {
                 declared_size, max_possible, payload_len
             )));
         }
-        match lz4_flex::decompress_size_prepended(data) {
-            Ok(decompressed) => Ok(Bytes::from(decompressed)),
+
+        // Pre-validate LZ4 block stream with zero heap allocation so forged headers
+        // (e.g. 1 MB garbage claiming 256 MiB output) never trigger 256 MiB allocations.
+        let payload = &data[4..];
+        validate_lz4_block_len(payload, declared_size)?;
+        if declared_size == 0 {
+            return Ok(Bytes::new());
+        }
+        let mut output = vec![0u8; declared_size];
+        match lz4_flex::block::decompress_into(payload, &mut output) {
+            Ok(written) if written == declared_size => Ok(Bytes::from(output)),
+            Ok(written) => Err(EraError::decompression(format!(
+                "LZ4 decompression size mismatch: wrote {written}, expected {declared_size}"
+            ))),
             Err(e) => Err(EraError::decompression(format!(
-                "LZ4 decompression failed: {}",
-                e
+                "LZ4 decompression failed: {e}"
             ))),
         }
     }
@@ -247,5 +375,32 @@ mod tests {
                 || msg.contains("bound"),
             "expected pre-allocation amplification guard error, got: {msg}"
         );
+    }
+
+    #[test]
+    fn r4_m16_lz4_rejects_forged_large_declared_size_with_1mb_payload_and_symmetric_compress_cap() {
+        let lz4 = LZ4Compressor::default();
+        // ~1.01 MiB invalid payload claiming 256 MiB decompressed output passes naive 255x heuristic!
+        let mut forged = Vec::with_capacity(4 + 1_060_000);
+        forged.extend_from_slice(&(MAX_DECOMPRESSED_SIZE as u32).to_le_bytes());
+        forged.resize(4 + 1_060_000, 0xF0);
+        // Should be rejected directly by LZ4 stream validation before allocating 256 MiB.
+        let err = lz4
+            .decompress(&forged)
+            .expect_err("forged 256 MiB LZ4 header with invalid 1 MiB token stream must fail");
+        assert!(
+            err.to_string().contains("mismatch")
+                || err.to_string().contains("invalid")
+                || err.to_string().contains("truncated")
+                || err.to_string().contains("exceeds"),
+            "unexpected LZ4 error: {err}"
+        );
+
+        // Symmetric MAX_DECOMPRESSED_SIZE bound on compress / NoCompressor::decompress.
+        let oversized = vec![0u8; MAX_DECOMPRESSED_SIZE + 1];
+        assert!(ZstdCompressor::default().compress(&oversized).is_err());
+        assert!(lz4.compress(&oversized).is_err());
+        assert!(NoCompressor.compress(&oversized).is_err());
+        assert!(NoCompressor.decompress(&oversized).is_err());
     }
 }

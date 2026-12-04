@@ -50,13 +50,12 @@ fn test_decode_inconsistent_shard_sizes() {
     // Remove shard 0 to force recovery
     shard_options[0] = None;
 
-    // The decoder will use shard 1's truncated length as shard_size for the decoder,
-    // which will cause a mismatch. This should fail, not silently corrupt.
+    // The decoder rejects inconsistent shard lengths deterministically.
     let result = coder.decode(&shard_options, original.len());
-    // Either succeeds with correct data or fails — must not silently corrupt
-    if let Ok(recovered) = result {
-        assert_eq!(recovered, original, "Recovery must be exact");
-    }
+    assert!(
+        result.is_err(),
+        "inconsistent shard lengths must be rejected"
+    );
 }
 
 /// FINDING-EC-4: recover_data_shards rejects oversized shards.

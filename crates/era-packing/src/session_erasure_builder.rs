@@ -296,31 +296,14 @@ impl<'a> SessionErasureBlockUnpacker<'a> {
         erasure_info: &era_common::ErasureBlockInfo,
         block_id: era_common::BlockId,
     ) -> Result<era_common::EncryptedMacroBlock> {
-        let data_shards = erasure_info.data_shards as usize;
-        let parity_shards = erasure_info.parity_shards as usize;
-        let total_shards = data_shards + parity_shards;
         let original_len = erasure_info.original_len as usize;
-
-        // Create erasure coder
-        let config = ErasureConfig::new(data_shards, parity_shards)?;
-        let coder = ErasureCoder::new(config)?;
-
-        // Build shard array with None for missing shards
-        let mut shard_array: Vec<Option<Vec<u8>>> = vec![None; total_shards];
-        for (idx, data) in shards {
-            if idx < total_shards {
-                shard_array[idx] = Some(data.to_vec());
-            }
+        if original_len == 0 {
+            return Err(era_common::EraError::ErasureError(
+                "original_len must be > 0 when decoding erasure block".into(),
+            ));
         }
-
-        // Check if we have enough shards
-        let available = shard_array.iter().filter(|s| s.is_some()).count();
-        if available < data_shards {
-            return Err(era_common::EraError::ErasureError(format!(
-                "Not enough shards for recovery: have {}, need {}",
-                available, data_shards
-            )));
-        }
+        let (coder, shard_array) =
+            crate::erasure_unpacker::collect_erasure_shards(&shards, erasure_info, true)?;
 
         // Decode
         let recovered_data = coder.decode(&shard_array, original_len)?;
@@ -345,8 +328,6 @@ impl<'a> SessionErasureBlockUnpacker<'a> {
         shard_index: usize,
     ) -> Result<era_common::EncryptedMacroBlock> {
         let data_shards = erasure_info.data_shards as usize;
-        let parity_shards = erasure_info.parity_shards as usize;
-        let total_shards = data_shards + parity_shards;
         let shard_size = erasure_info.shard_size as usize;
         let original_len = erasure_info.original_len as usize;
 
@@ -356,18 +337,15 @@ impl<'a> SessionErasureBlockUnpacker<'a> {
                 shard_index, data_shards
             )));
         }
-
-        // Create erasure coder
-        let config = ErasureConfig::new(data_shards, parity_shards)?;
-        let coder = ErasureCoder::new(config)?;
-
-        // Build shard array with None for missing shards
-        let mut shard_array: Vec<Option<Vec<u8>>> = vec![None; total_shards];
-        for (idx, data) in shards {
-            if idx < total_shards {
-                shard_array[idx] = Some(data.to_vec());
-            }
+        if original_len == 0 || original_len > shard_size {
+            return Err(era_common::EraError::ErasureError(format!(
+                "original_len {original_len} invalid for shard_size {shard_size}"
+            )));
         }
+
+        // Virtual-striping data shards may be shorter/unpadded on disk; validate index/duplicates only.
+        let (coder, shard_array) =
+            crate::erasure_unpacker::collect_erasure_shards(&shards, erasure_info, false)?;
 
         // Decode all data shards (padded)
         let mut recovered = coder.recover_data_shards(&shard_array, shard_size)?;
@@ -602,5 +580,81 @@ mod tests {
         let all_shards: Vec<_> = block.shards.iter().map(|s| Some(s.to_vec())).collect();
         let original = coder.decode(&all_shards, original_len).unwrap();
         assert_eq!(recovered, original);
+    }
+
+    #[test]
+    fn r4_m18_session_erasure_rejects_bad_indices_duplicates_and_oversize_original_len() {
+        let salt = era_crypto::Salt::generate();
+        let session = era_crypto::KeySession::new(
+            b"pw",
+            &salt,
+            &era_crypto::KdfParams {
+                memory_cost: 1024,
+                time_cost: 1,
+                parallelism: 1,
+            },
+        )
+        .unwrap();
+        let vk = session.generate_and_wrap_volume_key().unwrap().0;
+        let ctx = crate::BlockContext {
+            archive_id: [1u8; 16],
+            epoch_id: 1,
+            volume_index: 0,
+        };
+        let builder = SessionErasureBlockBuilder::new(
+            &session,
+            &vk,
+            [2u8; 16],
+            ctx,
+            Box::new(era_codec::ZstdCompressor::default()),
+            era_common::ErasureCodeConfig::new(2, 1),
+        )
+        .unwrap();
+        let chunk = era_common::UniqueChunk::new(
+            bytes::Bytes::from_static(b"session test"),
+            era_common::ChunkHash::from_bytes([4; 32]),
+        );
+        let sharded = builder.pack_single(chunk).unwrap();
+        let unpacker = SessionErasureBlockUnpacker::new(
+            &session,
+            &vk,
+            [2u8; 16],
+            [1u8; 16],
+            1,
+            Box::new(era_codec::ZstdCompressor::default()),
+        );
+        let info = era_common::ErasureBlockInfo {
+            data_shards: 2,
+            parity_shards: 1,
+            shard_size: sharded.shards[0].len() as u32,
+            original_len: sharded.original_len,
+        };
+
+        let oob = vec![
+            (0, sharded.shards[0].clone()),
+            (5, sharded.shards[1].clone()),
+        ];
+        assert!(unpacker
+            .decode_shards(oob, &info, sharded.block_id)
+            .is_err());
+
+        let dup = vec![
+            (0, sharded.shards[0].clone()),
+            (0, sharded.shards[0].clone()),
+        ];
+        assert!(unpacker
+            .decode_shards(dup, &info, sharded.block_id)
+            .is_err());
+
+        let mut bad_info = info;
+        bad_info.original_len = bad_info.shard_size + 100;
+        let ok_shards: Vec<(usize, bytes::Bytes)> =
+            sharded.shards.iter().cloned().enumerate().collect();
+        assert!(
+            unpacker
+                .decode_shard(ok_shards, &bad_info, sharded.block_id, 0)
+                .is_err(),
+            "decode_shard must reject original_len > shard_size"
+        );
     }
 }

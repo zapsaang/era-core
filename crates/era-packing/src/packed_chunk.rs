@@ -18,18 +18,17 @@
 //! +------------------+
 //! ```
 
-use bytemuck::{Pod, Zeroable};
 use std::io::{self, Cursor, Read, Write};
 
 const PACKED_MAGIC: &[u8; 4] = b"PACK";
 const PACKED_VERSION: u8 = 1;
+const PACKED_HEADER_SIZE: usize = 17;
+const PACKED_ENTRY_SIZE: usize = 48;
 const MAX_PACKED_ENTRIES: usize = 65_536;
 const MAX_PACKED_DATA_SIZE: usize = 256 * 1024 * 1024;
 
-/// Packed chunk header
-///
-/// Uses bytemuck for zero-copy serialization and cross-platform compatibility.
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+/// Packed chunk header (17 bytes on wire, canonical little-endian).
+#[derive(Debug, Clone, Copy)]
 #[repr(C, packed)]
 pub struct PackedHeader {
     pub magic: [u8; 4],
@@ -48,45 +47,64 @@ impl PackedHeader {
         }
     }
 
-    /// Zero-copy serialization: returns the raw byte view
-    pub fn as_bytes(&self) -> &[u8] {
-        bytemuck::bytes_of(self)
+    /// Encode header in canonical little-endian byte order.
+    #[must_use]
+    pub fn to_bytes(&self) -> [u8; PACKED_HEADER_SIZE] {
+        let mut buf = [0u8; PACKED_HEADER_SIZE];
+        let entry_count = self.entry_count;
+        let total_data_size = self.total_data_size;
+        buf[0..4].copy_from_slice(&self.magic);
+        buf[4] = self.version;
+        buf[5..9].copy_from_slice(&entry_count.to_le_bytes());
+        buf[9..17].copy_from_slice(&total_data_size.to_le_bytes());
+        buf
     }
 
-    /// Deserialize from a byte slice
+    /// Deserialize from a byte slice (canonical little-endian).
     pub fn from_bytes(data: &[u8]) -> io::Result<Self> {
-        if data.len() < std::mem::size_of::<Self>() {
+        if data.len() < PACKED_HEADER_SIZE {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "Packed header too short",
             ));
         }
 
-        let header: Self = *bytemuck::try_from_bytes(&data[..std::mem::size_of::<Self>()])
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        let magic: [u8; 4] = data[0..4]
+            .try_into()
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid magic slice"))?;
+        let version = data[4];
+        let entry_count = u32::from_le_bytes(data[5..9].try_into().map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "invalid entry_count slice")
+        })?);
+        let total_data_size = u64::from_le_bytes(data[9..17].try_into().map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "invalid total_data_size slice")
+        })?);
 
-        if &header.magic != PACKED_MAGIC {
+        if &magic != PACKED_MAGIC {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("Invalid packed magic: {:?}", header.magic),
+                format!("Invalid packed magic: {:?}", magic),
             ));
         }
 
-        if header.version != PACKED_VERSION {
+        if version != PACKED_VERSION {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("Unsupported packed version: {}", header.version),
+                format!("Unsupported packed version: {}", version),
             ));
         }
 
-        Ok(header)
+        Ok(Self {
+            magic,
+            version,
+            entry_count,
+            total_data_size,
+        })
     }
 }
 
-/// Single file entry inside a packed chunk
-///
-/// Uses bytemuck for zero-copy serialization.
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+/// Single file entry inside a packed chunk (48 bytes on wire, canonical little-endian).
+#[derive(Debug, Clone, Copy)]
 #[repr(C, packed)]
 pub struct PackedEntry {
     /// Offset in the data section
@@ -106,23 +124,46 @@ impl PackedEntry {
         }
     }
 
-    /// Zero-copy serialization: returns the raw byte view
-    pub fn as_bytes(&self) -> &[u8] {
-        bytemuck::bytes_of(self)
+    /// Encode entry in canonical little-endian byte order.
+    #[must_use]
+    pub fn to_bytes(&self) -> [u8; PACKED_ENTRY_SIZE] {
+        let mut buf = [0u8; PACKED_ENTRY_SIZE];
+        let offset = self.offset;
+        let size = self.size;
+        buf[0..8].copy_from_slice(&offset.to_le_bytes());
+        buf[8..16].copy_from_slice(&size.to_le_bytes());
+        buf[16..48].copy_from_slice(&self.checksum);
+        buf
     }
 
-    /// Deserialize from a byte slice
+    /// Deserialize from a byte slice (canonical little-endian).
     pub fn from_bytes(data: &[u8]) -> io::Result<Self> {
-        if data.len() < std::mem::size_of::<Self>() {
+        if data.len() < PACKED_ENTRY_SIZE {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "Packed entry too short",
             ));
         }
 
-        bytemuck::try_from_bytes(&data[..std::mem::size_of::<Self>()])
-            .copied()
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
+        let offset = u64::from_le_bytes(
+            data[0..8]
+                .try_into()
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid offset slice"))?,
+        );
+        let size = u64::from_le_bytes(
+            data[8..16]
+                .try_into()
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid size slice"))?,
+        );
+        let checksum: [u8; 32] = data[16..48]
+            .try_into()
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid checksum slice"))?;
+
+        Ok(Self {
+            offset,
+            size,
+            checksum,
+        })
     }
 }
 
@@ -203,12 +244,12 @@ impl PackedChunk {
 
         let mut buf = Vec::with_capacity(total_size);
 
-        // Write header (zero-copy)
-        buf.write_all(self.header.as_bytes())?;
+        // Write header (canonical little-endian)
+        buf.write_all(&self.header.to_bytes())?;
 
-        // Write all entries (zero-copy)
+        // Write all entries (canonical little-endian)
         for entry in &self.entries {
-            buf.write_all(entry.as_bytes())?;
+            buf.write_all(&entry.to_bytes())?;
         }
 
         // Write data
@@ -261,11 +302,11 @@ impl PackedChunk {
             .checked_add(total_data_usize)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "payload length overflow"))?;
         let remaining = data.len().saturating_sub(cursor.position() as usize);
-        if required_remaining > remaining {
+        if required_remaining != remaining {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
-                    "declared entries + data ({required_remaining}) exceeds remaining data length {remaining}"
+                    "declared entries + data ({required_remaining}) does not match remaining length {remaining}"
                 ),
             ));
         }
@@ -387,8 +428,8 @@ mod tests {
     #[test]
     fn test_packed_header_roundtrip() {
         let header = PackedHeader::new(10, 1024);
-        let serialized = header.as_bytes();
-        let deserialized = PackedHeader::from_bytes(serialized).unwrap();
+        let serialized = header.to_bytes();
+        let deserialized = PackedHeader::from_bytes(&serialized).unwrap();
 
         assert_eq!(header.magic, deserialized.magic);
         assert_eq!(header.version, deserialized.version);
@@ -405,8 +446,8 @@ mod tests {
     fn test_packed_entry_roundtrip() {
         let checksum = blake3::hash(b"test data");
         let entry = PackedEntry::new(0, 100, *checksum.as_bytes());
-        let serialized = entry.as_bytes();
-        let deserialized = PackedEntry::from_bytes(serialized).unwrap();
+        let serialized = entry.to_bytes();
+        let deserialized = PackedEntry::from_bytes(&serialized).unwrap();
 
         // Copy packed fields to avoid unaligned access
         let orig_offset = entry.offset;
@@ -519,6 +560,21 @@ mod tests {
         assert!(
             forged.extract_file(0).is_err(),
             "extract_file must reject offset+size overflow without panicking"
+        );
+    }
+
+    #[test]
+    fn r4_m19b_packed_chunk_rejects_trailing_garbage_and_uses_canonical_le() {
+        let mut packed = PackedChunk::new();
+        packed.add_file(b"hello").unwrap();
+        let mut serialized = packed.serialize().unwrap();
+        // Verify canonical LE fields directly at wire offsets: entry_count @ 5..9, total_data_size @ 9..17
+        assert_eq!(u32::from_le_bytes(serialized[5..9].try_into().unwrap()), 1);
+        assert_eq!(u64::from_le_bytes(serialized[9..17].try_into().unwrap()), 5);
+        serialized.extend_from_slice(b"TRAILING");
+        assert!(
+            PackedChunk::deserialize(&serialized).is_err(),
+            "PackedChunk::deserialize must reject trailing unauthenticated bytes"
         );
     }
 }
