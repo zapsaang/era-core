@@ -232,7 +232,8 @@ fn lazy_multi_chunk_evicted_handle_rejects_symlink_and_inode_swap() {
         fs::write(&outside, b"do not clobber").unwrap();
 
         let mut ctx = ExtractionContext::new();
-        ctx.set_canonical_output_dir(fs::canonicalize(&out_dir).unwrap());
+        ctx.set_canonical_output_dir(fs::canonicalize(&out_dir).unwrap())
+            .unwrap();
         ctx.set_overwrite(false);
 
         let mut first_chunks = Vec::with_capacity(65);
@@ -279,7 +280,8 @@ fn lazy_multi_chunk_evicted_handle_rejects_symlink_and_inode_swap() {
         fs::create_dir_all(&out_dir).unwrap();
 
         let mut ctx = ExtractionContext::new();
-        ctx.set_canonical_output_dir(fs::canonicalize(&out_dir).unwrap());
+        ctx.set_canonical_output_dir(fs::canonicalize(&out_dir).unwrap())
+            .unwrap();
         ctx.set_overwrite(false);
 
         let mut first_chunks = Vec::with_capacity(65);

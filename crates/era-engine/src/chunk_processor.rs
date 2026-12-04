@@ -28,6 +28,21 @@ static EXTRACTION_IDENTITY_SEQ: AtomicU64 = AtomicU64::new(0);
 #[cfg(unix)]
 static EXTRACTION_STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(test)]
+static LAST_DROP_USED_SPAWN_BLOCKING: AtomicBool = AtomicBool::new(false);
+
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
+
+#[derive(Clone)]
+struct IdentityLinkRecord {
+    link_path: PathBuf,
+    #[cfg(unix)]
+    rel_parent: PathBuf,
+    #[cfg(unix)]
+    identity_name: OsString,
+}
+
 #[derive(Clone)]
 pub(crate) struct OverwrittenBackupRecord {
     original_path: PathBuf,
@@ -47,6 +62,7 @@ struct LazyMultiChunkState {
     #[cfg(unix)]
     file_name: OsString,
     expected_size: u64,
+    reserved_remaining: u64,
     chunks_written: Vec<bool>,
     total_chunks: usize,
     written_count: usize,
@@ -80,6 +96,8 @@ pub struct ExtractionContext {
     root_dir_fd: Option<OwnedFd>,
     /// Optional streaming cumulative write budget across all extracted files
     max_total_output_bytes: Option<u64>,
+    /// Bytes already reserved via sparse `set_len` across active multi-chunk files
+    reserved_remaining_bytes: u64,
     /// Whether existing target files/symlinks should be moved aside before extraction
     overwrite: bool,
     /// Output files created by `process_chunks`
@@ -110,6 +128,7 @@ impl ExtractionContext {
             #[cfg(unix)]
             root_dir_fd: None,
             max_total_output_bytes: None,
+            reserved_remaining_bytes: 0,
             overwrite: false,
             created_output_paths: Vec::new(),
             overwritten_backups: Vec::new(),
@@ -121,13 +140,21 @@ impl ExtractionContext {
         }
     }
 
-    /// Set the canonical output directory for path containment checking
-    pub fn set_canonical_output_dir(&mut self, path: PathBuf) {
+    #[cfg(unix)]
+    fn cloned_root_dir_fd(&self) -> Option<OwnedFd> {
+        self.root_dir_fd
+            .as_ref()
+            .and_then(|fd| fd.as_fd().try_clone_to_owned().ok())
+    }
+
+    /// Set the canonical output directory for path containment checking and pin its root FD.
+    pub fn set_canonical_output_dir(&mut self, path: PathBuf) -> Result<()> {
         #[cfg(unix)]
         {
-            self.root_dir_fd = open_root_dir_fd(&path).ok();
+            self.root_dir_fd = Some(open_root_dir_fd(&path)?);
         }
         self.canonical_output_dir = Some(path);
+        Ok(())
     }
 
     /// Configure the optional cumulative streaming output byte budget.
@@ -151,33 +178,50 @@ impl ExtractionContext {
         if backups.is_empty() {
             return;
         }
-        #[cfg(unix)]
         let canonical_dir = self.canonical_output_dir.clone();
+        #[cfg(unix)]
+        let root_fd = self.cloned_root_dir_fd();
         if let Err(err) = tokio::task::spawn_blocking(move || {
             #[cfg(unix)]
-            let root_fd = canonical_dir
-                .as_deref()
-                .and_then(|d| open_root_dir_fd(d).ok());
+            let root_fd = root_fd.or_else(|| canonical_dir.as_deref().and_then(|d| open_root_dir_fd(d).ok()));
             for record in backups {
                 #[cfg(unix)]
-                if let Some(ref root) = root_fd {
-                    if let Ok(parent_fd) =
-                        open_parent_dir_no_follow(root, &record.rel_parent, false)
-                    {
-                        if let Err(errno) =
-                            rustix::fs::unlinkat(&parent_fd, &record.backup_name, AtFlags::empty())
-                        {
-                            if errno != rustix::io::Errno::NOENT {
-                                warn!(
-                                    "Failed to delete overwrite backup {}: {}",
-                                    record.backup_path.display(),
-                                    std::io::Error::from_raw_os_error(errno.raw_os_error())
-                                );
+                if canonical_dir.is_some() || root_fd.is_some() {
+                    let Some(ref root) = root_fd else {
+                        warn!(
+                            "Refusing unsafe overwrite backup cleanup without root descriptor for {}",
+                            record.backup_path.display()
+                        );
+                        continue;
+                    };
+                    match open_parent_dir_no_follow(root, &record.rel_parent, false) {
+                        Ok(parent_fd) => {
+                            if let Err(errno) = rustix::fs::unlinkat(
+                                &parent_fd,
+                                &record.backup_name,
+                                AtFlags::empty(),
+                            ) {
+                                if errno != rustix::io::Errno::NOENT {
+                                    warn!(
+                                        "Failed to delete overwrite backup {}: {}",
+                                        record.backup_path.display(),
+                                        std::io::Error::from_raw_os_error(errno.raw_os_error())
+                                    );
+                                }
                             }
                         }
-                        continue;
+                        Err(e) => {
+                            warn!(
+                                "Refusing unsafe overwrite backup cleanup for {}: {}",
+                                record.backup_path.display(),
+                                e
+                            );
+                        }
                     }
+                    continue;
                 }
+                #[cfg(not(unix))]
+                let _ = &canonical_dir;
                 if let Err(e) = fs::remove_file(&record.backup_path) {
                     if e.kind() != std::io::ErrorKind::NotFound {
                         warn!(
@@ -195,20 +239,37 @@ impl ExtractionContext {
         }
     }
 
-    /// Restore sibling backups back to their original paths after failed extraction cleanup.
-    pub(crate) async fn restore_overwritten_backups(&mut self) {
+    /// Clean up partial created outputs, identity links, and restore overwritten backups off the Tokio worker.
+    pub(crate) async fn abort_and_restore(&mut self) {
+        self.close_open_handles();
+        let created_paths = self.take_created_output_paths();
+        let identity_records = self.take_identity_link_records();
         let backups = std::mem::take(&mut self.overwritten_backups);
-        if backups.is_empty() {
+        let canonical_dir = self.canonical_output_dir.clone();
+        #[cfg(unix)]
+        let root_fd = self.root_dir_fd.take();
+
+        if created_paths.is_empty() && identity_records.is_empty() && backups.is_empty() {
             return;
         }
-        #[cfg(unix)]
-        let canonical_dir = self.canonical_output_dir.clone();
         if let Err(err) = tokio::task::spawn_blocking(move || {
-            restore_overwritten_backups_sync(backups, canonical_dir.as_deref());
+            cleanup_created_paths_sync(
+                &created_paths,
+                canonical_dir.as_deref(),
+                #[cfg(unix)]
+                root_fd.as_ref(),
+            );
+            run_abort_cleanup(
+                identity_records,
+                backups,
+                canonical_dir.as_deref(),
+                #[cfg(unix)]
+                root_fd.as_ref(),
+            );
         })
         .await
         {
-            warn!("Overwrite backup restore task failed: {}", err);
+            warn!("Failed to join extraction abort cleanup task: {}", err);
         }
     }
 
@@ -262,6 +323,7 @@ impl ExtractionContext {
                 #[cfg(unix)]
                 file_name: OsString::new(),
                 expected_size,
+                reserved_remaining: 0,
                 chunks_written: vec![false; total_chunks],
                 total_chunks,
                 written_count: 0,
@@ -293,37 +355,42 @@ impl ExtractionContext {
         self.open_handle_lru.clear();
     }
 
-    /// Take the hardlink identity anchors that still belong to incomplete output files.
-    pub(crate) fn take_identity_links(&mut self) -> Vec<PathBuf> {
-        let mut links = Vec::new();
+    fn take_identity_link_records(&mut self) -> Vec<IdentityLinkRecord> {
+        let mut records = Vec::new();
         #[cfg(unix)]
         for state in self.lazy_multi_chunk_files.values_mut() {
-            state.identity_name = None;
-            if let Some(link) = state.identity_link.take() {
-                links.push(link);
+            let name_opt = state.identity_name.take();
+            if let Some(link_path) = state.identity_link.take() {
+                if let Some(identity_name) =
+                    name_opt.or_else(|| link_path.file_name().map(std::ffi::OsStr::to_os_string))
+                {
+                    records.push(IdentityLinkRecord {
+                        link_path,
+                        rel_parent: state.rel_parent.clone(),
+                        identity_name,
+                    });
+                }
             }
         }
-        links
+        records
     }
 
     /// Remove identity anchors left after a successful extraction pass.
     pub(crate) async fn commit_identity_links(&mut self) {
-        let links = self.take_identity_links();
-        if links.is_empty() {
+        let records = self.take_identity_link_records();
+        if records.is_empty() {
             return;
         }
+        let canonical_dir = self.canonical_output_dir.clone();
+        #[cfg(unix)]
+        let root_fd = self.cloned_root_dir_fd();
         if let Err(err) = tokio::task::spawn_blocking(move || {
-            for link in links {
-                if let Err(e) = fs::remove_file(&link) {
-                    if e.kind() != std::io::ErrorKind::NotFound {
-                        warn!(
-                            "Failed to remove extraction identity link {}: {}",
-                            link.display(),
-                            e
-                        );
-                    }
-                }
-            }
+            cleanup_identity_records_sync(
+                records,
+                canonical_dir.as_deref(),
+                #[cfg(unix)]
+                root_fd.as_ref(),
+            );
         })
         .await
         {
@@ -345,17 +412,14 @@ impl ExtractionContext {
         }
     }
 
-    fn open_or_get_lazy_handle(&mut self, file_idx: usize) -> Result<&mut File> {
+    fn ensure_lazy_handle_opened(
+        &mut self,
+        file_idx: usize,
+        current_bytes_written: u64,
+    ) -> Result<()> {
         if self.open_multi_chunk_handles.contains_key(&file_idx) {
             self.touch_open_handle_lru(file_idx);
-            return self
-                .open_multi_chunk_handles
-                .get_mut(&file_idx)
-                .ok_or_else(|| {
-                    EraError::IntegrityError(
-                        "Open extraction file handle missing from cache".into(),
-                    )
-                });
+            return Ok(());
         }
 
         while self.open_multi_chunk_handles.len() >= MAX_OPEN_EXTRACTION_FILES {
@@ -411,6 +475,14 @@ impl ExtractionContext {
             let canonical_output_dir = self.canonical_output_dir.as_ref().ok_or_else(|| {
                 EraError::Security("Canonical output directory not initialized".into())
             })?;
+            if !initialized {
+                check_budget_for_reservation(
+                    self.max_total_output_bytes,
+                    current_bytes_written,
+                    self.reserved_remaining_bytes,
+                    expected_size,
+                )?;
+            }
             if self.root_dir_fd.is_none() {
                 self.root_dir_fd = Some(open_root_dir_fd(canonical_output_dir)?);
             }
@@ -422,53 +494,33 @@ impl ExtractionContext {
                 let (rel_parent, file_name) =
                     relative_target_in_root(&output_path, canonical_output_dir)?;
                 let parent_fd = open_parent_dir_no_follow(root_fd, &rel_parent, true)?;
-                let (file, backup) = open_new_output_at(
+                let opened = open_new_output_with_expected_size_at(
                     &parent_fd,
                     &rel_parent,
                     &file_name,
                     &output_path,
+                    expected_size,
                     self.overwrite,
                 )?;
-                if let Err(err) = file.set_len(expected_size) {
-                    drop(file);
-                    let _ = rustix::fs::unlinkat(&parent_fd, &file_name, AtFlags::empty());
-                    if let Some(bak) = backup {
-                        let _ = rustix::fs::renameat(
-                            &parent_fd,
-                            &bak.backup_name,
-                            &parent_fd,
-                            &bak.file_name,
-                        );
-                    }
-                    return Err(EraError::Io(err));
-                }
-
-                use std::os::unix::fs::MetadataExt;
-                let meta = file.metadata()?;
-                let (id_link, id_name) =
-                    match create_identity_link_at(&parent_fd, &file_name, &output_path) {
-                        Ok(pair) => pair,
-                        Err(err) => {
-                            drop(file);
-                            let _ = rustix::fs::unlinkat(&parent_fd, &file_name, AtFlags::empty());
-                            if let Some(bak) = backup {
-                                let _ = rustix::fs::renameat(
-                                    &parent_fd,
-                                    &bak.backup_name,
-                                    &parent_fd,
-                                    &bak.file_name,
-                                );
-                            }
-                            return Err(EraError::Io(err));
-                        }
-                    };
+                let (file, backup, id_link, id_name, meta) = opened;
 
                 self.created_output_paths.push(output_path);
                 if let Some(bak) = backup {
                     self.overwritten_backups.push(bak);
                 }
+                self.reserved_remaining_bytes = self
+                    .reserved_remaining_bytes
+                    .checked_add(expected_size)
+                    .ok_or_else(|| {
+                        EraError::Security(
+                            "Extraction reserved output size overflow: possible decompression bomb"
+                                .into(),
+                        )
+                    })?;
+                use std::os::unix::fs::MetadataExt;
                 if let Some(state) = self.lazy_multi_chunk_files.get_mut(&file_idx) {
                     state.initialized = true;
+                    state.reserved_remaining = expected_size;
                     state.rel_parent = rel_parent;
                     state.file_name = file_name;
                     state.initial_file_id = Some((meta.dev(), meta.ino()));
@@ -541,6 +593,12 @@ impl ExtractionContext {
         let file = {
             self.ensure_contained_output_target(&output_path)?;
             if !initialized {
+                check_budget_for_reservation(
+                    self.max_total_output_bytes,
+                    current_bytes_written,
+                    self.reserved_remaining_bytes,
+                    expected_size,
+                )?;
                 let (file, backup) = open_output_for_extract(&output_path, self.overwrite)?;
                 if let Err(err) = file.set_len(expected_size) {
                     drop(file);
@@ -554,8 +612,18 @@ impl ExtractionContext {
                 if let Some(bak) = backup {
                     self.overwritten_backups.push(bak);
                 }
+                self.reserved_remaining_bytes = self
+                    .reserved_remaining_bytes
+                    .checked_add(expected_size)
+                    .ok_or_else(|| {
+                        EraError::Security(
+                            "Extraction reserved output size overflow: possible decompression bomb"
+                                .into(),
+                        )
+                    })?;
                 if let Some(state) = self.lazy_multi_chunk_files.get_mut(&file_idx) {
                     state.initialized = true;
+                    state.reserved_remaining = expected_size;
                 }
                 file
             } else {
@@ -573,18 +641,19 @@ impl ExtractionContext {
 
         self.open_multi_chunk_handles.insert(file_idx, file);
         self.open_handle_lru.push_back(file_idx);
-        self.open_multi_chunk_handles
-            .get_mut(&file_idx)
-            .ok_or_else(|| {
-                EraError::IntegrityError("Newly opened extraction handle missing from cache".into())
-            })
+        Ok(())
     }
 
     fn ensure_contained_output_target(&self, output_path: &Path) -> Result<()> {
         let canonical_output_dir = self.canonical_output_dir.as_ref().ok_or_else(|| {
             EraError::Security("Canonical output directory not initialized".into())
         })?;
-        enforce_output_containment(output_path, canonical_output_dir)
+        enforce_output_containment_with_root(
+            output_path,
+            canonical_output_dir,
+            #[cfg(unix)]
+            self.root_dir_fd.as_ref(),
+        )
     }
 
     fn write_single_shot_output(&mut self, output_path: &Path, payload: &[u8]) -> Result<()> {
@@ -653,42 +722,16 @@ impl ExtractionContext {
             }
             drop(stage_file);
 
-            let backup = match rustix::fs::statat(&parent_fd, &file_name, AtFlags::SYMLINK_NOFOLLOW)
-            {
-                Ok(st) => {
-                    if rustix::fs::FileType::from_raw_mode(st.st_mode)
-                        == rustix::fs::FileType::Directory
-                    {
-                        let _ = rustix::fs::unlinkat(&parent_fd, &stage_name, AtFlags::empty());
-                        return Err(EraError::Io(std::io::Error::new(
-                            std::io::ErrorKind::IsADirectory,
-                            format!("Cannot overwrite directory '{}'", output_path.display()),
-                        )));
-                    }
-                    let backup_name =
-                        allocate_unique_dotfile_at(&parent_fd, ".era_overwrite_backup_")?;
-                    if let Err(errno) =
-                        rustix::fs::renameat(&parent_fd, &file_name, &parent_fd, &backup_name)
-                    {
-                        let _ = rustix::fs::unlinkat(&parent_fd, &stage_name, AtFlags::empty());
-                        return Err(EraError::Io(std::io::Error::from_raw_os_error(
-                            errno.raw_os_error(),
-                        )));
-                    }
-                    Some(OverwrittenBackupRecord {
-                        original_path: output_path.to_path_buf(),
-                        backup_path: output_path.with_file_name(&backup_name),
-                        rel_parent,
-                        file_name: file_name.clone(),
-                        backup_name,
-                    })
-                }
-                Err(errno) if errno == rustix::io::Errno::NOENT => None,
-                Err(errno) => {
+            let preserved = match preserve_existing_for_overwrite_at(
+                &parent_fd,
+                &rel_parent,
+                &file_name,
+                output_path,
+            ) {
+                Ok(p) => p,
+                Err(err) => {
                     let _ = rustix::fs::unlinkat(&parent_fd, &stage_name, AtFlags::empty());
-                    return Err(EraError::Io(std::io::Error::from_raw_os_error(
-                        errno.raw_os_error(),
-                    )));
+                    return Err(EraError::Io(err));
                 }
             };
 
@@ -696,13 +739,8 @@ impl ExtractionContext {
                 rustix::fs::renameat(&parent_fd, &stage_name, &parent_fd, &file_name)
             {
                 let _ = rustix::fs::unlinkat(&parent_fd, &stage_name, AtFlags::empty());
-                if let Some(bak) = backup {
-                    let _ = rustix::fs::renameat(
-                        &parent_fd,
-                        &bak.backup_name,
-                        &parent_fd,
-                        &bak.file_name,
-                    );
+                if let Some((bak, used_hardlink)) = preserved {
+                    rollback_preserved_backup_at(&parent_fd, &bak, used_hardlink);
                 }
                 return Err(EraError::Io(std::io::Error::from_raw_os_error(
                     errno.raw_os_error(),
@@ -710,7 +748,7 @@ impl ExtractionContext {
             }
 
             self.created_output_paths.push(output_path.to_path_buf());
-            if let Some(bak) = backup {
+            if let Some((bak, _)) = preserved {
                 self.overwritten_backups.push(bak);
             }
             Ok(())
@@ -772,6 +810,7 @@ impl ExtractionContext {
                     charge_output_budget(
                         self.max_total_output_bytes,
                         stats,
+                        self.reserved_remaining_bytes,
                         file_data.len() as u64,
                     )?;
                     self.write_single_shot_output(&output_path, &file_data)?;
@@ -797,7 +836,12 @@ impl ExtractionContext {
                         }
                     }
                     self.ensure_contained_output_target(&output_path)?;
-                    charge_output_budget(self.max_total_output_bytes, stats, data.len() as u64)?;
+                    charge_output_budget(
+                        self.max_total_output_bytes,
+                        stats,
+                        self.reserved_remaining_bytes,
+                        data.len() as u64,
+                    )?;
                     self.write_single_shot_output(&output_path, &data)?;
 
                     debug!("Extracted: {}", output_path.display());
@@ -861,15 +905,36 @@ impl ExtractionContext {
                             )));
                         }
 
+                        self.ensure_lazy_handle_opened(file_idx, stats.bytes_written)?;
+
                         if !already_written {
+                            let write_len = data.len() as u64;
+                            let deduct =
+                                self.lazy_multi_chunk_files
+                                    .get_mut(&file_idx)
+                                    .map_or(0, |state| {
+                                        let d = write_len.min(state.reserved_remaining);
+                                        state.reserved_remaining -= d;
+                                        d
+                                    });
+                            self.reserved_remaining_bytes =
+                                self.reserved_remaining_bytes.saturating_sub(deduct);
                             charge_output_budget(
                                 self.max_total_output_bytes,
                                 stats,
-                                data.len() as u64,
+                                self.reserved_remaining_bytes,
+                                write_len,
                             )?;
                         }
 
-                        let file = self.open_or_get_lazy_handle(file_idx)?;
+                        let file = self
+                            .open_multi_chunk_handles
+                            .get_mut(&file_idx)
+                            .ok_or_else(|| {
+                                EraError::IntegrityError(
+                                    "Opened extraction file handle missing from cache".into(),
+                                )
+                            })?;
                         file.seek(SeekFrom::Start(chunk_offset))?;
                         file.write_all(&data)?;
 
@@ -894,40 +959,23 @@ impl ExtractionContext {
                             }
                             self.evict_open_handle(file_idx);
                             if let Some(state) = self.lazy_multi_chunk_files.remove(&file_idx) {
+                                self.reserved_remaining_bytes = self
+                                    .reserved_remaining_bytes
+                                    .saturating_sub(state.reserved_remaining);
                                 #[cfg(unix)]
-                                if let Some(identity_name) = state.identity_name.as_ref() {
-                                    let unlinked_via_fd = self
-                                        .root_dir_fd
-                                        .as_ref()
-                                        .and_then(|root| {
-                                            open_parent_dir_no_follow(
-                                                root,
-                                                &state.rel_parent,
-                                                false,
-                                            )
-                                            .ok()
-                                        })
-                                        .is_some_and(|parent_fd| {
-                                            rustix::fs::unlinkat(
-                                                &parent_fd,
-                                                identity_name,
-                                                AtFlags::empty(),
-                                            )
-                                            .is_ok()
-                                        });
-                                    if !unlinked_via_fd {
-                                        if let Some(identity_link) = state.identity_link.as_ref() {
-                                            if let Err(err) = fs::remove_file(identity_link) {
-                                                if err.kind() != std::io::ErrorKind::NotFound {
-                                                    warn!(
-                                                        "Failed to remove extraction identity link {}: {}",
-                                                        identity_link.display(),
-                                                        err
-                                                    );
-                                                }
-                                            }
-                                        }
-                                    }
+                                if let (Some(identity_name), Some(identity_link)) =
+                                    (state.identity_name, state.identity_link)
+                                {
+                                    let record = IdentityLinkRecord {
+                                        link_path: identity_link,
+                                        rel_parent: state.rel_parent,
+                                        identity_name,
+                                    };
+                                    cleanup_identity_records_sync(
+                                        vec![record],
+                                        self.canonical_output_dir.as_deref(),
+                                        self.root_dir_fd.as_ref(),
+                                    );
                                 }
                                 debug!("Extracted (chunked): {}", state.output_path.display());
                                 stats.extracted += 1;
@@ -960,86 +1008,306 @@ impl ExtractionContext {
 impl Drop for ExtractionContext {
     fn drop(&mut self) {
         self.close_open_handles();
-        #[cfg(unix)]
-        for state in self.lazy_multi_chunk_files.values_mut() {
-            if let Some(identity_name) = state.identity_name.take() {
-                if let Some(ref root) = self.root_dir_fd {
-                    if let Ok(parent_fd) = open_parent_dir_no_follow(root, &state.rel_parent, false)
-                    {
-                        let _ = rustix::fs::unlinkat(&parent_fd, identity_name, AtFlags::empty());
-                    }
-                }
-            }
-            if let Some(link) = state.identity_link.take() {
-                let _ = fs::remove_file(link);
-            }
-        }
+        let identity_records = self.take_identity_link_records();
         let backups = std::mem::take(&mut self.overwritten_backups);
-        if !backups.is_empty() {
-            restore_overwritten_backups_sync(backups, self.canonical_output_dir.as_deref());
+        if identity_records.is_empty() && backups.is_empty() {
+            return;
+        }
+        let canonical_dir = self.canonical_output_dir.take();
+        #[cfg(unix)]
+        let root_fd = self.root_dir_fd.take();
+
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            #[cfg(test)]
+            LAST_DROP_USED_SPAWN_BLOCKING.store(true, Ordering::SeqCst);
+            drop(handle.spawn_blocking(move || {
+                run_abort_cleanup(
+                    identity_records,
+                    backups,
+                    canonical_dir.as_deref(),
+                    #[cfg(unix)]
+                    root_fd.as_ref(),
+                );
+            }));
+        } else {
+            #[cfg(test)]
+            LAST_DROP_USED_SPAWN_BLOCKING.store(false, Ordering::SeqCst);
+            run_abort_cleanup(
+                identity_records,
+                backups,
+                canonical_dir.as_deref(),
+                #[cfg(unix)]
+                root_fd.as_ref(),
+            );
         }
     }
 }
 
-fn charge_output_budget(
+fn check_budget_for_reservation(
     max_total_output_bytes: Option<u64>,
-    stats: &mut ExtractStats,
-    write_len: u64,
+    bytes_written: u64,
+    reserved_remaining_bytes: u64,
+    additional_bytes: u64,
 ) -> Result<()> {
-    let next = stats.bytes_written.checked_add(write_len).ok_or_else(|| {
-        EraError::Security("Extraction output size overflow: possible decompression bomb".into())
-    })?;
-    stats.bytes_written = next;
+    let total = bytes_written
+        .checked_add(reserved_remaining_bytes)
+        .and_then(|v| v.checked_add(additional_bytes))
+        .ok_or_else(|| {
+            EraError::Security(
+                "Extraction output size overflow: possible decompression bomb".into(),
+            )
+        })?;
     if let Some(budget) = max_total_output_bytes {
-        if stats.bytes_written > budget {
+        if total > budget {
             return Err(EraError::Security(format!(
-                "Extraction output budget exceeded: wrote {} bytes to disk in one pass, configured limit is {budget} bytes (possible decompression bomb, deduplicated fan-out, or oversized archive)",
-                stats.bytes_written
+                "Extraction output budget exceeded: committed + reserved {total} bytes exceeds configured limit {budget} bytes (possible decompression bomb, sparse file inflation, or oversized archive)"
             )));
         }
     }
     Ok(())
 }
 
+fn charge_output_budget(
+    max_total_output_bytes: Option<u64>,
+    stats: &mut ExtractStats,
+    reserved_remaining_bytes: u64,
+    write_len: u64,
+) -> Result<()> {
+    let next = stats.bytes_written.checked_add(write_len).ok_or_else(|| {
+        EraError::Security("Extraction output size overflow: possible decompression bomb".into())
+    })?;
+    stats.bytes_written = next;
+    let total = stats
+        .bytes_written
+        .checked_add(reserved_remaining_bytes)
+        .ok_or_else(|| {
+            EraError::Security(
+                "Extraction output size overflow: possible decompression bomb".into(),
+            )
+        })?;
+    if let Some(budget) = max_total_output_bytes {
+        if total > budget {
+            return Err(EraError::Security(format!(
+                "Extraction output budget exceeded: wrote {} bytes (+ {} reserved) to disk in one pass, configured limit is {budget} bytes (possible decompression bomb, deduplicated fan-out, or oversized archive)",
+                stats.bytes_written, reserved_remaining_bytes
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn cleanup_identity_records_sync(
+    records: Vec<IdentityLinkRecord>,
+    canonical_output_dir: Option<&Path>,
+    #[cfg(unix)] root_fd: Option<&OwnedFd>,
+) {
+    #[cfg(unix)]
+    let owned_root = if root_fd.is_none() {
+        canonical_output_dir.and_then(|d| open_root_dir_fd(d).ok())
+    } else {
+        None
+    };
+    #[cfg(unix)]
+    let effective_root = root_fd.or(owned_root.as_ref());
+
+    for record in records {
+        #[cfg(unix)]
+        if canonical_output_dir.is_some() || effective_root.is_some() {
+            let Some(root) = effective_root else {
+                warn!(
+                    "Refusing unsafe identity link cleanup without root descriptor for {}",
+                    record.link_path.display()
+                );
+                continue;
+            };
+            match open_parent_dir_no_follow(root, &record.rel_parent, false) {
+                Ok(parent_fd) => {
+                    if let Err(errno) =
+                        rustix::fs::unlinkat(&parent_fd, &record.identity_name, AtFlags::empty())
+                    {
+                        if errno != rustix::io::Errno::NOENT {
+                            warn!(
+                                "Failed to remove extraction identity link {}: {}",
+                                record.link_path.display(),
+                                std::io::Error::from_raw_os_error(errno.raw_os_error())
+                            );
+                        }
+                    }
+                }
+                Err(err) => {
+                    warn!(
+                        "Refusing unsafe identity link cleanup for {}: {}",
+                        record.link_path.display(),
+                        err
+                    );
+                }
+            }
+            continue;
+        }
+        #[cfg(not(unix))]
+        let _ = canonical_output_dir;
+        if let Err(e) = fs::remove_file(&record.link_path) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                warn!(
+                    "Failed to remove extraction identity link {}: {}",
+                    record.link_path.display(),
+                    e
+                );
+            }
+        }
+    }
+}
+
+fn cleanup_created_paths_sync(
+    paths: &[PathBuf],
+    canonical_output_dir: Option<&Path>,
+    #[cfg(unix)] root_fd: Option<&OwnedFd>,
+) {
+    if paths.is_empty() {
+        return;
+    }
+    #[cfg(unix)]
+    let owned_root = if root_fd.is_none() {
+        canonical_output_dir.and_then(|d| open_root_dir_fd(d).ok())
+    } else {
+        None
+    };
+    #[cfg(unix)]
+    let effective_root = root_fd.or(owned_root.as_ref());
+
+    for path in paths.iter().rev() {
+        #[cfg(unix)]
+        if let Some(canon_root) = canonical_output_dir {
+            let Some(root) = effective_root else {
+                warn!(
+                    "Refusing unsafe partial cleanup without root descriptor for {}",
+                    path.display()
+                );
+                continue;
+            };
+            let unlink_target =
+                relative_target_in_root(path, canon_root).and_then(|(rel_parent, file_name)| {
+                    let parent_fd = open_parent_dir_no_follow(root, &rel_parent, false)?;
+                    Ok((parent_fd, file_name))
+                });
+            match unlink_target {
+                Ok((parent_fd, file_name)) => {
+                    if let Err(errno) =
+                        rustix::fs::unlinkat(&parent_fd, &file_name, AtFlags::empty())
+                    {
+                        if errno != rustix::io::Errno::NOENT {
+                            warn!(
+                                "Failed to clean up partial extracted file {}: {}",
+                                path.display(),
+                                std::io::Error::from_raw_os_error(errno.raw_os_error())
+                            );
+                        }
+                    }
+                }
+                Err(err) => {
+                    warn!(
+                        "Refusing unsafe partial cleanup for {}: {}",
+                        path.display(),
+                        err
+                    );
+                }
+            }
+            continue;
+        }
+        if let Err(err) = std::fs::remove_file(path) {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                warn!(
+                    "Failed to clean up partial extracted file {}: {}",
+                    path.display(),
+                    err
+                );
+            }
+        }
+    }
+}
+
+fn run_abort_cleanup(
+    identity_records: Vec<IdentityLinkRecord>,
+    backups: Vec<OverwrittenBackupRecord>,
+    canonical_output_dir: Option<&Path>,
+    #[cfg(unix)] root_fd: Option<&OwnedFd>,
+) {
+    cleanup_identity_records_sync(
+        identity_records,
+        canonical_output_dir,
+        #[cfg(unix)]
+        root_fd,
+    );
+    restore_overwritten_backups_sync(
+        backups,
+        canonical_output_dir,
+        #[cfg(unix)]
+        root_fd,
+    );
+}
+
 fn restore_overwritten_backups_sync(
     backups: Vec<OverwrittenBackupRecord>,
     canonical_output_dir: Option<&Path>,
+    #[cfg(unix)] root_fd: Option<&OwnedFd>,
 ) {
     #[cfg(unix)]
-    let root_fd = canonical_output_dir.and_then(|d| open_root_dir_fd(d).ok());
+    let owned_root = if root_fd.is_none() {
+        canonical_output_dir.and_then(|d| open_root_dir_fd(d).ok())
+    } else {
+        None
+    };
+    #[cfg(unix)]
+    let effective_root = root_fd.or(owned_root.as_ref());
     #[cfg(not(unix))]
     let _ = canonical_output_dir;
 
     for record in backups.into_iter().rev() {
         #[cfg(unix)]
-        if let Some(ref root) = root_fd {
-            if let Ok(parent_fd) = open_parent_dir_no_follow(root, &record.rel_parent, false) {
-                match rustix::fs::unlinkat(&parent_fd, &record.file_name, AtFlags::empty()) {
-                    Ok(()) => {}
-                    Err(e) if e == rustix::io::Errno::NOENT => {}
-                    Err(e) => {
+        if canonical_output_dir.is_some() || effective_root.is_some() {
+            let Some(root) = effective_root else {
+                warn!(
+                    "Refusing unsafe backup restore without root descriptor for {}",
+                    record.original_path.display()
+                );
+                continue;
+            };
+            match open_parent_dir_no_follow(root, &record.rel_parent, false) {
+                Ok(parent_fd) => {
+                    match rustix::fs::unlinkat(&parent_fd, &record.file_name, AtFlags::empty()) {
+                        Ok(()) => {}
+                        Err(e) if e == rustix::io::Errno::NOENT => {}
+                        Err(e) => {
+                            warn!(
+                                "Failed to remove partial overwritten target {}: {}",
+                                record.original_path.display(),
+                                std::io::Error::from_raw_os_error(e.raw_os_error())
+                            );
+                        }
+                    }
+                    if let Err(errno) = rustix::fs::renameat(
+                        &parent_fd,
+                        &record.backup_name,
+                        &parent_fd,
+                        &record.file_name,
+                    ) {
                         warn!(
-                            "Failed to remove partial overwritten target {}: {}",
+                            "Failed to restore overwritten target {} from {}: {}",
                             record.original_path.display(),
-                            std::io::Error::from_raw_os_error(e.raw_os_error())
+                            record.backup_path.display(),
+                            std::io::Error::from_raw_os_error(errno.raw_os_error())
                         );
                     }
                 }
-                if let Err(errno) = rustix::fs::renameat(
-                    &parent_fd,
-                    &record.backup_name,
-                    &parent_fd,
-                    &record.file_name,
-                ) {
+                Err(e) => {
                     warn!(
-                        "Failed to restore overwritten target {} from {}: {}",
+                        "Refusing unsafe backup restore for {}: {}",
                         record.original_path.display(),
-                        record.backup_path.display(),
-                        std::io::Error::from_raw_os_error(errno.raw_os_error())
+                        e
                     );
                 }
-                continue;
             }
+            continue;
         }
         let _ = fs::remove_file(&record.original_path);
         if let Err(e) = fs::rename(&record.backup_path, &record.original_path) {
@@ -1229,55 +1497,164 @@ fn create_identity_link_at(
 }
 
 #[cfg(unix)]
-fn open_new_output_at(
+fn preserve_existing_for_overwrite_at(
     parent_fd: &OwnedFd,
     rel_parent: &Path,
     file_name: &std::ffi::OsStr,
     output_path: &Path,
-    overwrite: bool,
-) -> std::io::Result<(File, Option<OverwrittenBackupRecord>)> {
-    let mut backup = None;
-    if overwrite {
-        match rustix::fs::statat(parent_fd, file_name, AtFlags::SYMLINK_NOFOLLOW) {
-            Ok(st) => {
-                if rustix::fs::FileType::from_raw_mode(st.st_mode)
-                    == rustix::fs::FileType::Directory
+) -> std::io::Result<Option<(OverwrittenBackupRecord, bool)>> {
+    match rustix::fs::statat(parent_fd, file_name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) => {
+            if rustix::fs::FileType::from_raw_mode(st.st_mode) == rustix::fs::FileType::Directory {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::IsADirectory,
+                    format!("Cannot overwrite directory '{}'", output_path.display()),
+                ));
+            }
+            let backup_name = allocate_unique_dotfile_at(parent_fd, ".era_overwrite_backup_")?;
+            let used_hardlink = match rustix::fs::linkat(
+                parent_fd,
+                file_name,
+                parent_fd,
+                &backup_name,
+                AtFlags::empty(),
+            ) {
+                Ok(()) => true,
+                Err(errno)
+                    if errno == rustix::io::Errno::PERM
+                        || errno == rustix::io::Errno::ACCESS
+                        || errno == rustix::io::Errno::NOTSUP
+                        || errno == rustix::io::Errno::OPNOTSUPP =>
                 {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::IsADirectory,
-                        format!("Cannot overwrite directory '{}'", output_path.display()),
-                    ));
+                    rustix::fs::renameat(parent_fd, file_name, parent_fd, &backup_name)
+                        .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))?;
+                    false
                 }
-                let backup_name = allocate_unique_dotfile_at(parent_fd, ".era_overwrite_backup_")?;
-                rustix::fs::renameat(parent_fd, file_name, parent_fd, &backup_name)
-                    .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))?;
-                backup = Some(OverwrittenBackupRecord {
+                Err(errno) => {
+                    return Err(std::io::Error::from_raw_os_error(errno.raw_os_error()));
+                }
+            };
+            Ok(Some((
+                OverwrittenBackupRecord {
                     original_path: output_path.to_path_buf(),
                     backup_path: output_path.with_file_name(&backup_name),
                     rel_parent: rel_parent.to_path_buf(),
                     file_name: file_name.to_os_string(),
                     backup_name,
-                });
-            }
-            Err(errno) if errno == rustix::io::Errno::NOENT => {}
-            Err(errno) => return Err(std::io::Error::from_raw_os_error(errno.raw_os_error())),
+                },
+                used_hardlink,
+            )))
         }
+        Err(errno) if errno == rustix::io::Errno::NOENT => Ok(None),
+        Err(errno) => Err(std::io::Error::from_raw_os_error(errno.raw_os_error())),
     }
-    match rustix::fs::openat(
+}
+
+#[cfg(unix)]
+fn rollback_preserved_backup_at(
+    parent_fd: &OwnedFd,
+    backup: &OverwrittenBackupRecord,
+    used_hardlink: bool,
+) {
+    if used_hardlink {
+        let _ = rustix::fs::unlinkat(parent_fd, &backup.backup_name, AtFlags::empty());
+    } else {
+        let _ = rustix::fs::renameat(parent_fd, &backup.backup_name, parent_fd, &backup.file_name);
+    }
+}
+
+#[cfg(unix)]
+type OpenedMultiChunkTarget = (
+    File,
+    Option<OverwrittenBackupRecord>,
+    PathBuf,
+    OsString,
+    fs::Metadata,
+);
+
+#[cfg(unix)]
+fn open_new_output_with_expected_size_at(
+    parent_fd: &OwnedFd,
+    rel_parent: &Path,
+    file_name: &std::ffi::OsStr,
+    output_path: &Path,
+    expected_size: u64,
+    overwrite: bool,
+) -> std::io::Result<OpenedMultiChunkTarget> {
+    if !overwrite {
+        let fd = rustix::fs::openat(
+            parent_fd,
+            file_name,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o644),
+        )
+        .map_err(|errno| std::io::Error::from_raw_os_error(errno.raw_os_error()))?;
+        let file = File::from(fd);
+        if let Err(err) = file.set_len(expected_size) {
+            drop(file);
+            let _ = rustix::fs::unlinkat(parent_fd, file_name, AtFlags::empty());
+            return Err(err);
+        }
+        let meta = file.metadata()?;
+        let (id_link, id_name) = match create_identity_link_at(parent_fd, file_name, output_path) {
+            Ok(pair) => pair,
+            Err(err) => {
+                drop(file);
+                let _ = rustix::fs::unlinkat(parent_fd, file_name, AtFlags::empty());
+                return Err(err);
+            }
+        };
+        return Ok((file, None, id_link, id_name, meta));
+    }
+
+    // Stage the sparse file + identity anchor first, then link existing target + atomic renameat
+    // so `file_name` never disappears from the output directory while replacing an existing file.
+    let stage_name = allocate_unique_dotfile_at(parent_fd, ".era_stage_")?;
+    let fd = rustix::fs::openat(
         parent_fd,
-        file_name,
+        &stage_name,
         OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::from_raw_mode(0o644),
-    ) {
-        Ok(fd) => Ok((File::from(fd), backup)),
-        Err(errno) => {
-            if let Some(bak) = backup {
-                let _ =
-                    rustix::fs::renameat(parent_fd, &bak.backup_name, parent_fd, &bak.file_name);
-            }
-            Err(std::io::Error::from_raw_os_error(errno.raw_os_error()))
-        }
+    )
+    .map_err(|errno| std::io::Error::from_raw_os_error(errno.raw_os_error()))?;
+    let file = File::from(fd);
+    if let Err(err) = file.set_len(expected_size) {
+        drop(file);
+        let _ = rustix::fs::unlinkat(parent_fd, &stage_name, AtFlags::empty());
+        return Err(err);
     }
+    let meta = file.metadata()?;
+    let (id_link, id_name) = match create_identity_link_at(parent_fd, &stage_name, output_path) {
+        Ok(pair) => pair,
+        Err(err) => {
+            drop(file);
+            let _ = rustix::fs::unlinkat(parent_fd, &stage_name, AtFlags::empty());
+            return Err(err);
+        }
+    };
+
+    let preserved =
+        match preserve_existing_for_overwrite_at(parent_fd, rel_parent, file_name, output_path) {
+            Ok(p) => p,
+            Err(err) => {
+                drop(file);
+                let _ = rustix::fs::unlinkat(parent_fd, &id_name, AtFlags::empty());
+                let _ = rustix::fs::unlinkat(parent_fd, &stage_name, AtFlags::empty());
+                return Err(err);
+            }
+        };
+
+    if let Err(errno) = rustix::fs::renameat(parent_fd, &stage_name, parent_fd, file_name) {
+        drop(file);
+        let _ = rustix::fs::unlinkat(parent_fd, &id_name, AtFlags::empty());
+        let _ = rustix::fs::unlinkat(parent_fd, &stage_name, AtFlags::empty());
+        if let Some((bak, used_hardlink)) = preserved {
+            rollback_preserved_backup_at(parent_fd, &bak, used_hardlink);
+        }
+        return Err(std::io::Error::from_raw_os_error(errno.raw_os_error()));
+    }
+
+    Ok((file, preserved.map(|(bak, _)| bak), id_link, id_name, meta))
 }
 
 /// Open a new output file for extraction after output containment has been verified.
@@ -1343,11 +1720,31 @@ pub(crate) fn enforce_output_containment(
     output_path: &Path,
     canonical_output_dir: &Path,
 ) -> Result<()> {
+    enforce_output_containment_with_root(
+        output_path,
+        canonical_output_dir,
+        #[cfg(unix)]
+        None,
+    )
+}
+
+pub(crate) fn enforce_output_containment_with_root(
+    output_path: &Path,
+    canonical_output_dir: &Path,
+    #[cfg(unix)] pinned_root_fd: Option<&OwnedFd>,
+) -> Result<()> {
     #[cfg(unix)]
     {
-        let root_fd = open_root_dir_fd(canonical_output_dir)?;
+        let owned_root = if pinned_root_fd.is_none() {
+            Some(open_root_dir_fd(canonical_output_dir)?)
+        } else {
+            None
+        };
+        let root_fd = pinned_root_fd.or(owned_root.as_ref()).ok_or_else(|| {
+            EraError::Security("Root output directory descriptor unavailable".into())
+        })?;
         let (rel_parent, _file_name) = relative_target_in_root(output_path, canonical_output_dir)?;
-        let _parent_fd = open_parent_dir_no_follow(&root_fd, &rel_parent, true)?;
+        let _parent_fd = open_parent_dir_no_follow(root_fd, &rel_parent, true)?;
         Ok(())
     }
 
@@ -1796,5 +2193,40 @@ mod tests {
         assert!(!incomplete.is_healthy());
         assert!(!incomplete.is_degraded());
         assert!(incomplete.is_incomplete());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_r4_m28_drop_inside_tokio_runtime_offloads_rollback() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let out_dir = temp.path().join("out");
+        fs::create_dir_all(&out_dir).unwrap();
+        let target = out_dir.join("target.bin");
+        fs::write(&target, b"original").unwrap();
+
+        LAST_DROP_USED_SPAWN_BLOCKING.store(false, Ordering::SeqCst);
+        {
+            let mut ctx = ExtractionContext::new();
+            ctx.set_canonical_output_dir(fs::canonicalize(&out_dir).unwrap())
+                .unwrap();
+            ctx.set_overwrite(true);
+            let payload = Bytes::from_static(b"updated");
+            let hash = era_crypto::hash(&payload);
+            ctx.register_single_chunk_file(0, hash, target.clone(), payload.len() as u64);
+            let mut stats = ExtractStats::default();
+            ctx.process_chunks(vec![(hash, payload)].into(), &mut stats)
+                .unwrap();
+        }
+        assert!(
+            LAST_DROP_USED_SPAWN_BLOCKING.load(Ordering::SeqCst),
+            "R4-M28: Drop inside Tokio runtime must offload backup restore via spawn_blocking"
+        );
+        for _ in 0..50 {
+            if fs::read(&target).ok().as_deref() == Some(b"original".as_slice()) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(fs::read(&target).unwrap(), b"original");
     }
 }

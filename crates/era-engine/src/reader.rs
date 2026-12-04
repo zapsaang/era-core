@@ -2247,7 +2247,7 @@ impl ArchiveReader {
 
         // Build maps for extraction
         let mut context = ExtractionContext::new();
-        context.set_canonical_output_dir(canonical_output_dir.clone());
+        context.set_canonical_output_dir(canonical_output_dir.clone())?;
         context.set_max_total_output_bytes(options.max_total_output_bytes);
         context.set_overwrite(options.overwrite);
 
@@ -2807,108 +2807,11 @@ impl ArchiveReader {
         }
     }
 
-    async fn cleanup_partial_files(
-        canonical_output_dir: Option<&Path>,
-        paths: &[PathBuf],
-    ) -> Result<()> {
-        let mut unique_paths: Vec<PathBuf> = Vec::new();
-        for path in paths {
-            if !unique_paths.iter().any(|p| p == path) {
-                unique_paths.push(path.clone());
-            }
-        }
-        #[cfg(unix)]
-        let canonical_output_dir = canonical_output_dir.map(Path::to_path_buf);
-        #[cfg(not(unix))]
-        let _ = canonical_output_dir;
-
-        tokio::task::spawn_blocking(move || {
-            #[cfg(unix)]
-            let root_fd = canonical_output_dir
-                .as_deref()
-                .and_then(|root| crate::chunk_processor::open_root_dir_fd(root).ok());
-
-            for path in unique_paths.into_iter().rev() {
-                #[cfg(unix)]
-                if let Some(canon_root) = canonical_output_dir.as_deref() {
-                    let unlink_target = root_fd
-                        .as_ref()
-                        .ok_or_else(|| {
-                            EraError::Security(
-                                "Root output directory descriptor unavailable".into(),
-                            )
-                        })
-                        .and_then(|root_fd| {
-                            let (rel_parent, file_name) =
-                                crate::chunk_processor::relative_target_in_root(&path, canon_root)?;
-                            let parent_fd = crate::chunk_processor::open_parent_dir_no_follow(
-                                root_fd,
-                                &rel_parent,
-                                false,
-                            )?;
-                            Ok((parent_fd, file_name))
-                        });
-                    match unlink_target {
-                        Ok((parent_fd, file_name)) => {
-                            if let Err(errno) = rustix::fs::unlinkat(
-                                &parent_fd,
-                                &file_name,
-                                rustix::fs::AtFlags::empty(),
-                            ) {
-                                if errno != rustix::io::Errno::NOENT {
-                                    tracing::warn!(
-                                        "Failed to clean up partial extracted file {}: {}",
-                                        path.display(),
-                                        std::io::Error::from_raw_os_error(errno.raw_os_error())
-                                    );
-                                }
-                            }
-                        }
-                        Err(err) => {
-                            tracing::warn!(
-                                "Refusing unsafe partial cleanup for {}: {}",
-                                path.display(),
-                                err
-                            );
-                        }
-                    }
-                    continue;
-                }
-                if let Err(err) = std::fs::remove_file(&path) {
-                    if err.kind() != std::io::ErrorKind::NotFound {
-                        tracing::warn!(
-                            "Failed to clean up partial extracted file {}: {}",
-                            path.display(),
-                            err
-                        );
-                    }
-                }
-            }
-        })
-        .await
-        .map_err(|e| EraError::Other(format!("Failed to join extraction cleanup task: {}", e)))?;
-
-        Ok(())
-    }
-
     async fn fail_extraction_with_context(
         err: EraError,
         context: &mut ExtractionContext,
     ) -> Result<ExtractStats> {
-        context.close_open_handles();
-        let mut paths = context.take_created_output_paths();
-        paths.extend(context.take_identity_links());
-        if !paths.is_empty() {
-            if let Err(cleanup_err) =
-                Self::cleanup_partial_files(context.canonical_output_dir.as_deref(), &paths).await
-            {
-                tracing::warn!(
-                    "Partial extraction cleanup encountered an error: {}",
-                    cleanup_err
-                );
-            }
-        }
-        context.restore_overwritten_backups().await;
+        context.abort_and_restore().await;
         Err(err)
     }
 

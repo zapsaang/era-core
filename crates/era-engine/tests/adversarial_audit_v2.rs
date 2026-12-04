@@ -380,8 +380,9 @@ fn v2_rob_10_apply_repairs_concern_documented() {
 #[test]
 fn v2_rob_11_partial_file_cleanup_on_failure_exists() {
     let source = include_str!("../src/reader.rs");
-    assert!(source.contains("cleanup_partial_files"));
-    assert!(source.contains("remove_file"));
+    let cp_source = include_str!("../src/chunk_processor.rs");
+    assert!(source.contains("abort_and_restore"));
+    assert!(cp_source.contains("cleanup_created_paths_sync"));
 }
 
 // ============================================================================

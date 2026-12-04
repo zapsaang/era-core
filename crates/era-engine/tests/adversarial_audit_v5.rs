@@ -457,7 +457,7 @@ async fn test_v5_depth_01_chunk_idx_bounds() {
     let mut ctx = ExtractionContext::new();
     let temp = TempDir::new().unwrap();
     let canonical_root = fs::canonicalize(temp.path()).unwrap();
-    ctx.set_canonical_output_dir(canonical_root);
+    ctx.set_canonical_output_dir(canonical_root).unwrap();
     let file_path = temp.path().join("chunked.bin");
     ctx.set_overwrite(true);
     ctx.register_multi_chunk_file(1, file_path, 8, 1);
@@ -490,7 +490,7 @@ async fn test_v5_depth_02_secondary_chunk_write_containment() {
     let extraction_root = temp.path().join("out");
     fs::create_dir_all(&extraction_root).unwrap();
     let canonical_root = fs::canonicalize(&extraction_root).unwrap();
-    ctx.set_canonical_output_dir(canonical_root);
+    ctx.set_canonical_output_dir(canonical_root).unwrap();
     let outside = temp.path().join("outside.txt");
 
     let hash = ChunkHash::from_bytes([0xCD; 32]);

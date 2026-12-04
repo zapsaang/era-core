@@ -285,7 +285,8 @@ fn r1_10_r3_006_overwrite_drop_without_commit_restores_target_and_leaves_zero_do
 
     {
         let mut ctx = ExtractionContext::new();
-        ctx.set_canonical_output_dir(fs::canonicalize(&out_dir).unwrap());
+        ctx.set_canonical_output_dir(fs::canonicalize(&out_dir).unwrap())
+            .unwrap();
         ctx.set_overwrite(true);
         ctx.register_single_chunk_file(0, hash, existing.clone(), chunk.len() as u64);
 
