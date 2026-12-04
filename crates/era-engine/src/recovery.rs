@@ -112,13 +112,18 @@ pub struct RecoveryManager {
     checkpoint_manager: Option<CheckpointManager>,
 }
 
+async fn async_regular_file_exists(path: &Path) -> Result<bool> {
+    match tokio::fs::symlink_metadata(path).await {
+        Ok(meta) => Ok(meta.file_type().is_file()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(EraError::Io(err)),
+    }
+}
+
 impl RecoveryManager {
     /// Analyze the recovery situation for an archive
     pub async fn analyze(archive_path: &Path) -> Result<RecoveryStatus> {
-        let archive_exists = match tokio::fs::symlink_metadata(archive_path).await {
-            Ok(meta) => meta.file_type().is_file(),
-            Err(_) => false,
-        };
+        let archive_exists = async_regular_file_exists(archive_path).await?;
         let checkpoint_hit = if archive_exists {
             CheckpointManager::find_checkpoint_volume(archive_path).await?
         } else {
@@ -193,11 +198,8 @@ impl RecoveryManager {
     /// Does NOT decrypt the checkpoint (`can_recover()` remains `false` until
     /// `load_checkpoint()` / `open*()` succeeds).
     pub async fn new(archive_path: &Path) -> Result<Self> {
-        let is_regular = match tokio::fs::symlink_metadata(archive_path).await {
-            Ok(meta) => meta.file_type().is_file(),
-            Err(_) => false,
-        };
-        let has_ckpt = is_regular && volume_has_checkpoint(archive_path).await?;
+        let has_ckpt = async_regular_file_exists(archive_path).await?
+            && volume_has_checkpoint(archive_path).await?;
         let checkpoint_volume = if has_ckpt {
             CheckpointManager::find_checkpoint_volume(archive_path)
                 .await?
@@ -400,11 +402,27 @@ impl RecoveryManager {
         cancel_flag: Arc<AtomicBool>,
         manifest: Option<&era_common::ArchiveManifest>,
     ) -> Result<u64> {
-        if !tokio::fs::try_exists(&self.archive_path).await? {
-            return Err(EraError::Io(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                format!("Archive not found: {:?}", self.archive_path),
-            )));
+        match tokio::fs::symlink_metadata(&self.archive_path).await {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(EraError::Security(format!(
+                    "Refusing to truncate symlink archive path: {}",
+                    self.archive_path.display()
+                )));
+            }
+            Ok(meta) if !meta.file_type().is_file() => {
+                return Err(EraError::InvalidFormat(format!(
+                    "Refusing to truncate non-regular archive path: {}",
+                    self.archive_path.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(EraError::Io(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("Archive not found: {:?}", self.archive_path),
+                )));
+            }
+            Err(err) => return Err(EraError::Io(err)),
         }
 
         if cancel_flag.load(Ordering::Relaxed) {
@@ -414,7 +432,7 @@ impl RecoveryManager {
         }
 
         // Open single VolumeReader for all operations (TOCTOU fix)
-        let parent_dir = self.archive_path.parent().unwrap_or(Path::new("."));
+        let parent_dir = CheckpointManager::parent_dir_or_dot(&self.archive_path);
         let backend = LocalStorageBackend::new(parent_dir);
         let volume_name = self.archive_path.file_name().unwrap_or_default();
         let reader = VolumeReader::open(&backend, Path::new(volume_name)).await?;
@@ -498,7 +516,7 @@ impl RecoveryManager {
                     "Operation cancelled during truncate_to_checkpoint".into(),
                 ));
             }
-            let file = std::fs::File::options().write(true).open(&archive_path)?;
+            let file = CheckpointManager::open_regular_file_no_follow(&archive_path, true)?;
 
             if cancel_flag_clone.load(Ordering::Relaxed) {
                 return Err(EraError::Other(
@@ -613,13 +631,16 @@ impl RecoverableWriter {
             ));
         }
 
-        if let Ok(meta) = tokio::fs::symlink_metadata(archive_path).await {
-            if !meta.file_type().is_file() {
+        match tokio::fs::symlink_metadata(archive_path).await {
+            Ok(meta) if !meta.file_type().is_file() => {
                 return Err(EraError::InvalidFormat(format!(
                     "Refusing non-regular or symlink archive path: {}",
                     archive_path.display()
                 )));
             }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(EraError::Io(err)),
         }
 
         // Determine whether to use existing checkpoint or create new
@@ -1003,5 +1024,99 @@ mod tests {
             real_before,
             "R4-M35/M36: symlinked archive path must NEVER clear/modify target volume footer: {res:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn r2_f01_truncate_to_checkpoint_refuses_symlink_without_mutating_victim() {
+        use std::io::Write;
+        use std::os::unix::fs::symlink;
+
+        let temp = TempDir::new().unwrap();
+        let real = temp.path().join("real_trunc.era");
+        let link = temp.path().join("link_trunc.era");
+
+        let mut cfg = era_common::ArchiveConfig {
+            erasure: None,
+            ..Default::default()
+        };
+        cfg.encryption.kdf_memory_cost = 1024;
+        cfg.encryption.kdf_time_cost = 1;
+        cfg.compression.algorithm = era_common::CompressionAlgorithm::None;
+
+        {
+            let mut w = crate::ArchiveWriter::builder(&real)
+                .password("pw")
+                .config(cfg)
+                .enable_erasure(false)
+                .enable_checkpoint(true)
+                .build()
+                .await
+                .unwrap();
+            w.add_bytes("a.txt", b"victim data").await.unwrap();
+            w.commit_checkpoint().await.unwrap();
+        }
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&real)
+                .unwrap();
+            f.write_all(&[0x5Au8; 4096]).unwrap();
+        }
+        symlink(&real, &link).unwrap();
+
+        let real_before = std::fs::read(&real).unwrap();
+        let mgr = RecoveryManager::new(&link).await.unwrap();
+
+        let full_err = mgr
+            .truncate_to_checkpoint()
+            .await
+            .expect_err("truncate_to_checkpoint must refuse symlink archive_path");
+        assert!(
+            matches!(full_err, EraError::Security(_)),
+            "expected Security error for symlink archive_path, got: {full_err:?}"
+        );
+        assert_eq!(
+            std::fs::read(&real).unwrap(),
+            real_before,
+            "victim file must remain unmodified after symlink rejection"
+        );
+
+        let direct_err = mgr
+            .truncate_file_with_cancel_flag(0, Arc::new(AtomicBool::new(false)))
+            .await
+            .expect_err("direct truncate_file_with_cancel_flag must reject symlinks (O_NOFOLLOW)");
+        assert!(
+            matches!(direct_err, EraError::Io(_)),
+            "expected IO/ELOOP error on O_NOFOLLOW open, got: {direct_err:?}"
+        );
+        assert_eq!(
+            std::fs::read(&real).unwrap(),
+            real_before,
+            "TOCTOU symlink target must NEVER be truncated by truncate_file_with_cancel_flag"
+        );
+    }
+
+    #[tokio::test]
+    async fn r2_f02_analyze_and_new_propagate_non_not_found_io_errors() {
+        let temp = TempDir::new().unwrap();
+        let blocker_file = temp.path().join("not_a_dir");
+        std::fs::write(&blocker_file, b"regular file").unwrap();
+        let invalid_child = blocker_file.join("archive.era");
+
+        let analyze_err = RecoveryManager::analyze(&invalid_child)
+            .await
+            .expect_err("ENOTDIR from analyze() must propagate instead of returning Ok(false)");
+        assert!(
+            matches!(analyze_err, EraError::Io(_)),
+            "expected Io error from analyze(), got: {analyze_err:?}"
+        );
+
+        let new_res = RecoveryManager::new(&invalid_child).await;
+        match new_res {
+            Err(EraError::Io(_)) => {}
+            Err(other) => panic!("expected Io error from RecoveryManager::new(), got: {other:?}"),
+            Ok(_) => panic!("ENOTDIR from RecoveryManager::new() must propagate"),
+        }
     }
 }

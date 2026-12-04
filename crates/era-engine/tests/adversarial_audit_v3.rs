@@ -154,8 +154,8 @@ mod medium_perf_rob {
         );
     }
 
-    #[test]
-    fn test_v3_rob_02_recovery_volume_has_checkpoint_returns_result() {
+    #[tokio::test]
+    async fn test_v3_rob_02_recovery_volume_has_checkpoint_returns_result() {
         let source = include_str!("../src/recovery.rs");
         let normalized = source.split_whitespace().collect::<String>();
 
@@ -166,10 +166,19 @@ mod medium_perf_rob {
         assert!(
             source.contains("volume_has_checkpoint(archive_path).await?")
                 && normalized.contains(
-                    "tokio::fs::try_exists(archive_path).await?&&volume_has_checkpoint(archive_path).await?"
+                    "async_regular_file_exists(archive_path).await?&&volume_has_checkpoint(archive_path).await?"
                 ),
             "all recovery callers must propagate volume_has_checkpoint errors"
         );
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let file = temp.path().join("blocker");
+        std::fs::write(&file, b"not a directory").unwrap();
+        let child = file.join("archive.era");
+        let err = era_engine::RecoveryManager::analyze(&child)
+            .await
+            .expect_err("non-NotFound I/O error (ENOTDIR) must propagate");
+        assert!(matches!(err, era_common::EraError::Io(_)), "{err:?}");
     }
 
     #[test]
@@ -307,20 +316,31 @@ mod low_severity {
         assert!(!format!("{err}").is_empty());
     }
 
-    #[test]
-    fn test_v3_perf_04_recovery_uses_async_path_exists() {
+    #[tokio::test]
+    async fn test_v3_perf_04_recovery_uses_async_path_exists() {
         let source = include_str!("../src/recovery.rs");
 
-        let count = source.matches("tokio::fs::try_exists(").count();
+        let count = source.matches("tokio::fs::symlink_metadata(").count();
         assert!(
             count >= 3,
-            "recovery must use async try_exists for analyze/new/truncate checks"
+            "recovery must use async tokio::fs::symlink_metadata across analyze/new/truncate/writer"
+        );
+        assert!(
+            !source.contains("tokio::fs::try_exists("),
+            "recovery must use symlink-safe tokio::fs::symlink_metadata rather than symlink-following try_exists"
         );
         assert!(
             !source.contains("archive_path.exists()")
                 && !source.contains("self.archive_path.exists()"),
             "recovery must not use blocking Path::exists() in async functions"
         );
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let status = era_engine::RecoveryManager::analyze(&temp.path().join("missing.era"))
+            .await
+            .expect("missing archive path should cleanly return status");
+        assert!(!status.archive_exists);
+        assert!(!status.checkpoint_exists);
     }
 
     #[test]

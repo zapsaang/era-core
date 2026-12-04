@@ -249,11 +249,17 @@ impl CheckpointManager {
         Self::load_or_create(archive_path)
     }
 
+    pub(crate) fn parent_dir_or_dot(path: &Path) -> &Path {
+        path.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+    }
+
     fn is_regular_non_symlink(path: &Path) -> bool {
         std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file())
     }
 
-    fn open_regular_file_no_follow(
+    pub(crate) fn open_regular_file_no_follow(
         path: &Path,
         read_write: bool,
     ) -> std::io::Result<std::fs::File> {
@@ -341,8 +347,11 @@ impl CheckpointManager {
             }
         }
         let footer = Self::read_volume_footer_sync(path)?;
-        file.seek(SeekFrom::Start(footer.backup_header_offset()))
-            .ok()?;
+        let backup_offset = footer.backup_header_offset();
+        if backup_offset < era_volume::DATA_REGION_START {
+            return None;
+        }
+        file.seek(SeekFrom::Start(backup_offset)).ok()?;
         file.read_exact(&mut buf).ok()?;
         era_volume::SuperHeader::from_bytes(&buf).ok()
     }
@@ -391,20 +400,10 @@ impl CheckpointManager {
         tokio::task::spawn_blocking(
             move || -> Result<Option<(std::path::PathBuf, era_volume::Footer)>> {
                 let volumes = Self::discover_archive_volumes_sync(&archive_path);
-                for (idx, volume_path) in volumes.into_iter().enumerate().rev() {
-                    let probe_path = if idx == 0 {
-                        archive_path.clone()
-                    } else {
-                        era_volume::volume_path(&archive_path, idx as u16)
-                    };
-                    let target = if Self::is_regular_non_symlink(&volume_path) {
-                        volume_path
-                    } else {
-                        probe_path
-                    };
-                    if let Some(footer) = Self::read_volume_footer_sync(&target) {
+                for volume_path in volumes.into_iter().rev() {
+                    if let Some(footer) = Self::read_volume_footer_sync(&volume_path) {
                         if footer.last_checkpoint_offset() > 0 {
-                            return Ok(Some((target, footer)));
+                            return Ok(Some((volume_path, footer)));
                         }
                     }
                 }
@@ -446,11 +445,8 @@ impl CheckpointManager {
                 archive_path: archive_path.to_path_buf(),
             });
         };
-        let backend = era_storage::LocalStorageBackend::new(
-            checkpoint_path
-                .parent()
-                .ok_or_else(|| EraError::InvalidFormat("Invalid archive path".to_string()))?,
-        );
+        let backend =
+            era_storage::LocalStorageBackend::new(Self::parent_dir_or_dot(&checkpoint_path));
         let file_name = checkpoint_path
             .file_name()
             .ok_or_else(|| EraError::InvalidFormat("Invalid archive file name".to_string()))?;
@@ -2048,5 +2044,66 @@ mod tests {
         .await
         .expect("R4-H16: boundary payload inside [cap - 17 ..= cap] must roundtrip");
         assert_eq!(restored.written_chunks.len(), cp.written_chunks.len());
+    }
+
+    #[test]
+    fn r2_f06_read_header_with_backup_rejects_invalid_backup_offset() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let vol_path = temp_dir.path().join("bad_backup_off.era");
+        let cfg = era_common::ArchiveConfig {
+            erasure: None,
+            ..Default::default()
+        };
+        let header = era_volume::SuperHeader::new(
+            era_common::ArchiveId::new(),
+            vec![era_volume::RecipientSlot::new(
+                era_volume::RecipientType::Argon2idPassword,
+                Some([0x12; 8]),
+                vec![0xAB; 16],
+                vec![0xCD; 48],
+            )],
+            cfg,
+            [0x33u8; 16],
+            era_volume::EncryptedVolumeKey::new(
+                era_volume::KeyWrapAlgorithm::XChaCha20Poly1305,
+                [0x44u8; 24],
+                vec![0xEF; 48],
+            ),
+            era_volume::AccessPolicy::AnyOfN,
+        )
+        .unwrap();
+        let header_bytes = header.to_bytes().unwrap();
+
+        // Corrupt primary header [0..4096] and write a valid Footer with unset backup_header_offset (0).
+        // Guarding backup_offset < DATA_REGION_START prevents seeking back to offset 0.
+        let footer = era_volume::Footer::builder(era_volume::DATA_REGION_START, 0, 1)
+            .backup_header(0)
+            .build();
+        let footer_bytes = footer.to_bytes().unwrap();
+
+        let mut file_bytes = vec![
+            0xFFu8;
+            era_volume::HEADER_SIZE * 2
+                + era_volume::FOOTER_SIZE * 2
+                + era_volume::DATA_REGION_START as usize
+        ];
+        file_bytes[era_volume::HEADER_SIZE..era_volume::HEADER_SIZE * 2]
+            .copy_from_slice(&header_bytes);
+        let end = file_bytes.len();
+        file_bytes[end - era_volume::FOOTER_SIZE..].copy_from_slice(&footer_bytes);
+        std::fs::write(&vol_path, &file_bytes).unwrap();
+
+        assert!(
+            CheckpointManager::read_header_with_backup_sync(&vol_path).is_none(),
+            "R2-F06: backup_header_offset < DATA_REGION_START must be rejected"
+        );
+        assert_eq!(
+            CheckpointManager::parent_dir_or_dot(Path::new("bare.era")),
+            Path::new(".")
+        );
+        assert_eq!(
+            CheckpointManager::parent_dir_or_dot(Path::new("sub/bare.era")),
+            Path::new("sub")
+        );
     }
 }
