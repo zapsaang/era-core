@@ -1,0 +1,33 @@
+# ERA-CORE 2026-12-04 全仓独立差分复审 Round 2 发现与闭环记录
+
+- **审计对象**: 分支 `feat_fly` 在完成 Round 1 全量 13 步 TDD 修复后的提交节点 `d111aa2`（相对 Round 1 基线 `e2ef5cd` 共新增 14 个原子提交）
+- **审计方式**: Round 1 全量 5 项 CI 门禁实测暴露检查 + 对 Round 1 改动文件及关联边界代码的独立只读差分审查 + 严格 TDD（先写可失败红测，再做最小根因修复并重跑全量发布级门禁）
+- **Round 2 收敛代码冻结提交**: `a246395`（Round 2 共 3 个代码/测试修复提交：`5031ee2`、`bcfe815`、`a246395`）
+
+---
+
+## 一、Round 1 全量门禁复跑实测观察
+
+在完成 Round 1 第 13 步后对 `d111aa2` 运行完整 5 项 CI 门禁时，实测结果如下：
+
+1. `cargo fmt --all -- --check`：`EXIT=0`
+2. `cargo clippy --locked --all-targets --all-features -- -D warnings`：`EXIT=0`
+3. `RUSTFLAGS="-D unused-crate-dependencies" cargo check --locked --lib --bins --workspace`：`EXIT=0`
+4. `ulimit -n 1024 && cargo test --release --locked -p era-cli`：`21` 个测试套，**`530 passed, 0 failed, 3 ignored`**
+5. `ulimit -n 1024 && cargo test --release --locked --workspace`：前期 crate 与 `era-engine --lib`（`200 passed`）全部通过；使用 `--no-fail-fast` 复跑 `era-engine`（`84` 个测试套）实测 `982 passed, 2 failed, 6 ignored`，仅 `crates/era-engine/tests/adversarial_audit_v3.rs` 中的两项旧源码字符串断言因 Step 11 将 `recovery.rs` 的 `tokio::fs::try_exists` 替换为防符号链接跟随的 `tokio::fs::symlink_metadata` 而失败。
+
+---
+
+## 二、Round 2 独立差分复审实锤清单（`R2-F01..R2-F09`，全部闭环）
+
+| 编号 | 严重度 | 维度 | 问题锚点（发现时） | 根因与影响 | 修复提交与验证测试 |
+|---|---|---|---|---|---|
+| **R2-F01** | **High** | 安全 / 符号链接 TOCTOU | `crates/era-engine/src/recovery.rs:403, 501` | `truncate_to_checkpoint_with_cancel_flag_and_manifest` 仍调用跟随符号链接的 `tokio::fs::try_exists(&self.archive_path)`，且 `truncate_file_with_cancel_flag` 直接调用 `std::fs::File::options().write(true).open(&archive_path)` 而无 `O_NOFOLLOW` 与非常规文件校验，在预检与截断之间的 TOCTOU 窗口或直接调用下可截断符号链接指向的任意受害文件。 | `5031ee2`：改用 `tokio::fs::symlink_metadata` 显式拒绝符号链接（`EraError::Security`）与非常规文件（`EraError::InvalidFormat`），并将 `CheckpointManager::open_regular_file_no_follow` 开放为 `pub(crate)`（Unix 下施加 `O_RDWR | O_NOFOLLOW | O_CLOEXEC` 与 `file_type().is_file()` 校验）；回归测试 `recovery::tests::r2_f01_truncate_to_checkpoint_refuses_symlink_without_mutating_victim`。 |
+| **R2-F02** | Medium | 正确性 / 错误吞没与旧测试漂移 | `crates/era-engine/src/recovery.rs:118-121, 196-199`；`crates/era-engine/tests/adversarial_audit_v3.rs:158-173, 311-324` | `RecoveryManager::analyze()`、`new()` 与 `RecoverableWriter::new()` 对 `tokio::fs::symlink_metadata` 匹配 `Err(_) => false` / `if let Ok(meta)`，吞掉 `PermissionDenied`、`ENOTDIR` 等非 `NotFound` I/O 错误；同时 `adversarial_audit_v3.rs` 中 `test_v3_rob_02_*` 与 `test_v3_perf_04_*` 仍机械断言旧 `try_exists` 源码子串。 | `5031ee2`：新增 `async_regular_file_exists` 仅对 `ErrorKind::NotFound` 返回 `Ok(false)` 并原样向上传播其余 `EraError::Io`；更新 `adversarial_audit_v3.rs` 两项测试为 `symlink_metadata` 安全检查 + `ENOTDIR` 真实行为断言；回归测试 `recovery::tests::r2_f02_analyze_and_new_propagate_non_not_found_io_errors` 与 `adversarial_audit_v3`（22/22）。 |
+| **R2-F03** | Medium | 多卷一致性 | `crates/era-engine/src/writer.rs:3399` | `collect_archive_volume_paths` 仅扫描 `suffix.len() == 3`（`.001`–`.999`）的兄弟卷，当多卷归档存在序列号 `>= 1000`（`.1000`–`.65535`，`ArchiveManifest::MAX_VOLUMES` 最大支持 `1024` 卷）且发生稀疏/断号时无法被发现与清理/防护。 | `bcfe815`：将后缀长度判定扩展为 `(3..=5).contains(&suffix.len())` 并保留 `actual_path == era_volume::volume_path(&canonical_base, seq)` 规范性精确过滤（拒绝 `.000` 与零填充 `.0001`）；回归测试 `writer::tests::r2_f03_collect_archive_volume_paths_discovers_four_digit_sparse_volumes_and_rejects_malformed`。 |
+| **R2-F04** | **High** | 性能 / DoS（OOM） | `crates/era-engine/src/writer/checkpoint_append.rs:188-199` | 在固定容量预填充卷进行 create-resume 扫描时，检测到首个 4 KiB 探测页全零后，第 194 行直接调用 `reader.read_raw(offset, remaining as usize)`，一次性在堆上分配并读取高达 `max_volume_size`（数 GiB）的整块尾部数据。 | `5031ee2`：新增 `is_all_zero_range` 按固定 `ZERO_SCAN_CHUNK_BYTES = 64 KiB` 流式分块扫描并经由泛型 `R: StorageReader` 测试验证峰值单次读取不超过 64 KiB 且能捕获 +96 KiB 处损坏字节；回归测试 `checkpoint_append::tests::r2_f04_zero_padding_scan_streams_in_bounded_chunks_and_detects_late_corruption`。 |
+| **R2-F05** | Medium | 崩溃回滚一致性 / 错误处理 | `crates/era-engine/src/staged_output.rs:216-258, 296` | ① `dst.file_name()...?` 若在 `idx > 0` 时失败会直接返回，未清理已建立备份与暂存卷；② 回滚已替换卷时若某步 `rename(bak, dst)` 失败，随后清理 `backups` 循环看到 `!moved`（hardlink 模式）且 `bak` 仍存在便直接删除 `bak`，毁掉唯一回滚副本；③ 清理尾卷分支 `Ok(_) \| Err(_) => {}` 静默忽略非常规目录与非 `NotFound` I/O 错误。 | `bcfe815`：失败提前返回前先调用 `cleanup_backup_paths` 与 `cleanup_staged_archive_files`；新增 `cleanup_remaining_backups` 记录并跳过 `preserve_backups` 中的恢复失败备份；新增 `remove_stale_volume_path` 对非常规文件返回 `InvalidConfig`、对非 `NotFound` 返回 `Io`；回归测试 `staged_output::tests::r2_f05_*`。 |
+| **R2-F06** | Medium | 正确性 / 路径规范化 | `crates/era-engine/src/checkpoint.rs:333-348, 394-409, 449-453` | ① `read_header_with_backup_sync` 未拦截 `backup_header_offset < DATA_REGION_START`，当 `backup_header_offset == 0` 时会无意义重复 `seek(0)` 重读已损坏主头；② `find_checkpoint_volume` 使用枚举下标 `idx` 拼接 `probe_path`，在卷序号稀疏断号时指向错误卷号且冗余重复检查；③ `load_from_durable_checkpoint` 对裸相对路径未将空 `parent()` 归一化为 `.`。 | `5031ee2`：在 `read_header_with_backup_sync` 校验 `backup_offset >= era_volume::DATA_REGION_START`；简化 `find_checkpoint_volume` 直接倒序读取 `discover_archive_volumes_sync` 发现的规范路径；新增 `parent_dir_or_dot` 归一化空父目录；回归测试 `checkpoint::tests::r2_f06_read_header_with_backup_rejects_invalid_backup_offset`。 |
+| **R2-F07** | Low/Med | 测试可信度 / 门禁覆盖 | `crates/era-engine/tests/cold_recovery_bulletproof.rs:172-215` | `test_cold_recovery_basic` 在验证阶段以 `match ArchiveReader::open(...)` 分支仅执行 `println!` 吞掉结果，未对“未 finalize 归档保留块数据且无 checkpoint 时拒绝打开”做强制断言。 | `bcfe815`：替换为真实行为断言（校验 `archive_metadata.len() > era_volume::HEADER_SIZE` 与 `ArchiveReader::open(...).await.is_err()`），并将该函数登记入 `hygiene_guards_test::AUDITED_TESTS`；回归测试 `cold_recovery_bulletproof`（3/3）与 `hygiene_guards_test`（11/11）。 |
+| **R2-F08** | Medium | 文档与统计事实一致性 | `README.md:11, 359, 361, 363-375, 406-417, 491, 496, 538-541` | 第 361 行仍指向已过时的 `2026-11-23` 报告；第 11、375、406、540 行停留在旧基线 `2026-11-26` / `e42245c` / `3100 passed`；`adversarial_audit_v5` 表格旧记为 `26`（实测 `31`）；Roadmap 第 491 行 `42/42` 与表格 `44` 矛盾、第 496 行 `30/30` 与表格 `29` 矛盾。 | 文档同步提交（见 `git log`）：按 `a246395` 全量日志（`3215 passed, 0 failed, 15 ignored / 189 suites`）与仓库实际统计刷新 `README.md` 全部对应行，并通过 `hygiene_guards_test::meta_gates::readme_test_statistics_are_consistent` 校验。 |
+| **R2-F09** | Medium | 测试脆性 / 门禁回归 | `crates/era-engine/tests/adversarial_audit_v2.rs:350-357` | `v2_rob_07_truncate_to_checkpoint_uses_spawn_blocking` 从 `pub async fn truncate_to_checkpoint` 起硬编码切片 `5000` 字节搜索 `spawn_blocking`；Commit `5031ee2` 在其前序方法扩展 `symlink_metadata` 拒绝逻辑后将 `truncate_file_with_cancel_flag` 推过 `5000` 字节边界导致该测试在 Round 2 全量门禁中失败（全工作区唯一失败项）。 | `a246395`：改为按 `truncate_to_checkpoint` → `truncate_file_with_cancel_flag` → `/// Strategy for handling recovery` 函数结构化边界切片，同时验证 `spawn_blocking(move ||` 与 `CheckpointManager::open_regular_file_no_follow(&archive_path, true)?`；全量门禁 `3215/3215` 通过。 |

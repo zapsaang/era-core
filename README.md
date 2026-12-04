@@ -8,7 +8,7 @@ An encrypted archival storage engine written in Rust, featuring 3-layer envelope
 
 **Status**: Pre-alpha — API unstable, breaking changes expected. Not production-ready.
 
-**Last Verified**: 2026-11-26 (frozen code tree `feat_fly @ e42245c`) — `cargo test --release --locked --workspace` under `ulimit -n 1024`: 3100 passed, 0 failed, 15 ignored (182 suites/doc-tests; the workspace job already includes the CLI suite).
+**Last Verified**: 2026-12-04 (frozen code tree `feat_fly @ a246395`) — `cargo test --release --locked --workspace` under `ulimit -n 1024`: 3215 passed, 0 failed, 15 ignored (189 suites/doc-tests; the workspace job already includes the CLI suite).
 
 ## Features
 
@@ -356,9 +356,9 @@ Password recipient slots derive their wrapping key with Argon2id and AEAD-wrap t
 
 ### Security Audits
 
-ERA Core has undergone multiple rounds of adversarial security auditing (316 test cases across historical and V5 suites in `era-engine` / `era-index`, plus workspace-wide audit waves).
+ERA Core has undergone multiple rounds of adversarial security auditing (321 test cases across core historical and V5 suites in `era-engine` / `era-index`, 475 across all workspace audit waves, plus Round 1 & Round 2 remediation suites).
 
-**Authoritative Audit Report:** [final-audit-and-remediation-2026-11-23.md](docs/final-audit-and-remediation-2026-11-23.md) (issue list: [issue-list-2026-11-23.md](docs/issue-list-2026-11-23.md))
+**Authoritative Audit Report:** [final-audit-and-remediation-2026-12-04.md](docs/final-audit-and-remediation-2026-12-04.md) (issue list: [issue-list-2026-12-04.md](docs/issue-list-2026-12-04.md))
 
 | Audit | Tests | Focus Areas |
 |-------|-------|-------------|
@@ -366,13 +366,13 @@ ERA Core has undergone multiple rounds of adversarial security auditing (316 tes
 | `second_audit` | 44 | Key wrapping, secret sharing, multi-party access control |
 | `third_audit` | 43 | Memory zeroization, source-level security patterns, TryFrom bounds |
 | `fourth_audit` | 46 | Context-bound AAD, path traversal, allocation limits, VK wrapping resilience |
-| `adversarial_audit_v5` | 26 | State machine integrity, resume provenance, path containment checks |
+| `adversarial_audit_v5` | 31 | State machine integrity, resume provenance, path containment checks |
 | `adversarial_audit_v3` | 22 | V3 specific adversarial coverage (all fixed) |
 | `adversarial_audit_v9` | 9 | End-to-end adversarial scenarios: splicing, corruption |
 | `adversarial_audit_v2` | 53 | Skeptical baseline verification (all fixed) |
 | `index_persistence_audit` | 29 | V2.1 embedded index: Bloom correctness, L1/L2 pages, cold recovery |
 
-Workspace verification recorded 3100 passed, 0 failed, 15 ignored (2026-11-26, frozen code tree `feat_fly @ e42245c` under `ulimit -n 1024`; the workspace job already includes the CLI suite, so CLI numbers must not be added on top). The independent audit verdict, fixed findings, and residual accepted risks are recorded in `docs/final-audit-and-remediation-2026-11-26.md` (issue list: `docs/issue-list-2026-11-26.md`). Note: Both legacy X25519 certificate mode and hybrid KEM (X25519 + ML-KEM-768) certificate mode are supported via CLI.
+Workspace verification recorded 3215 passed, 0 failed, 15 ignored (2026-12-04, frozen code tree `feat_fly @ a246395` under `ulimit -n 1024`; the workspace job already includes the CLI suite, so CLI numbers must not be added on top). The independent audit verdict, fixed findings, and residual accepted risks are recorded in `docs/final-audit-and-remediation-2026-12-04.md` (issue list: `docs/issue-list-2026-12-04.md`). Note: Both legacy X25519 certificate mode and hybrid KEM (X25519 + ML-KEM-768) certificate mode are supported via CLI.
 
 ## Development
 
@@ -403,9 +403,9 @@ bash -c 'ulimit -n 1024 && cargo test --release --locked -p era-cli && cargo tes
 
 ### Testing
 
-2026-11-26 workspace verification recorded 3100 passed, 0 failed, 15 ignored across 10 crates, covering:
+2026-12-04 workspace verification recorded 3215 passed, 0 failed, 15 ignored across 10 crates, covering:
 
-- **316+ adversarial audit tests** across core security audit suites (historical and V5, plus workspace audit crates)
+- **321+ adversarial audit tests** across core security audit suites (`475` across all workspace audit waves, plus dedicated Round 1 & Round 2 remediation suites)
 - Unit tests for all cryptographic operations (AEAD, KEM, KDF, secret sharing)
 - Integration tests for archive create/extract roundtrips
 - V2.1 embedded index tests (Bloom filter, L1/L2 page construction, cold recovery)
@@ -414,7 +414,7 @@ bash -c 'ulimit -n 1024 && cargo test --release --locked -p era-cli && cargo tes
 - Memory hygiene, zeroization, and debug redaction tests
 - Context-bound AEAD verification (cross-archive splicing prevention)
 - Path traversal and bounded allocation tests
-- CLI integration tests (130+ tests covering auth modes, repack, repair, roundtrip, and edge cases)
+- CLI integration & unit tests (513 integration + 17 unit tests passing, 3 large-volume cases ignored across 21 `era-cli` suites covering auth modes, repack, repair, roundtrip, and edge cases)
 
 ```bash
 cargo test --release --locked --workspace    # Full workspace suite
@@ -488,12 +488,12 @@ Too many missing or corrupted volumes. With 4+2 erasure coding, you can lose up 
 - [x] Multi-volume support with matrix distribution
 - [x] Archive repair via Reed-Solomon recovery
 - [x] Security audit — round 1: core crypto, nonce safety (44/44 passing)
-- [x] Security audit — round 2: key wrapping, secret sharing (42/42 passing)
+- [x] Security audit — round 2: key wrapping, secret sharing (44/44 passing)
 - [x] Security audit — round 3: memory zeroization, TryFrom bounds (43/43 passing)
 - [x] Security audit — round 4: context-bound AAD, path traversal, allocation limits (46/46 passing)
 - [x] Security audit — adversarial edge cases (22/22 passing)
 - [x] V2.1 embedded deduplication index (Bloom + L1/L2 pages in-volume, cold recovery)
-- [x] Index persistence audit (30/30 passing)
+- [x] Index persistence audit (29/29 passing)
 - [ ] CLI UX improvements
 
 ### Near-term (Q3–Q4 2026)
@@ -535,10 +535,10 @@ Too many missing or corrupted volumes. With 4+2 erasure coding, you can lose up 
 | Metric | Value |
 |--------|-------|
 | Language | Rust 100% |
-| Lines of Code | 159,575 (62,338 `src` + 94,364 `tests` + 2,864 benches/examples + 9 build script) |
-| Source Files | 283 `.rs` files |
-| Tests | `cargo test --release --locked --workspace` under `ulimit -n 1024` (2026-11-26, `feat_fly @ e42245c`): 3100 passed, 0 failed, 15 ignored (182 suites/doc-tests; workspace includes the CLI suite) |
-| Security Audit Tests | 350+ across multiple suites |
+| Lines of Code | 169,745 (67,984 `src` + 98,891 `tests` + 2,864 benches/examples + 6 build script) |
+| Source Files | 290 `.rs` files |
+| Tests | `cargo test --release --locked --workspace` under `ulimit -n 1024` (2026-12-04, `feat_fly @ a246395`): 3215 passed, 0 failed, 15 ignored (189 suites/doc-tests; workspace includes the CLI suite) |
+| Security Audit Tests | 475 across workspace audit suites (plus Round 1 & Round 2 remediation suites) |
 | Fuzz Targets | Planned (fuzz workspace not yet in repo) |
 | Crates | 9 library + 1 binary |
 | CLI Commands | 8 (create, extract, list, info, verify, repair, repack, keygen) |
