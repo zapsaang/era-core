@@ -616,6 +616,53 @@ async fn append_explicit_max_volume_size_below_one_mib_rejected_and_legacy_cap_a
         .write_canonical_block(&cat_block, BlockType::Catalog)
         .await
         .unwrap();
+    let committed_end = DATA_REGION_START;
+    let header_digest = *era_crypto::hash(&header.to_bytes().unwrap()).as_bytes();
+    let manifest = era_common::ArchiveManifest::new(
+        header.epoch_id(),
+        1,
+        committed_end,
+        era_crypto::compute_catalog_commitment(&cat_bytes),
+        era_crypto::compute_index_commitment(&[]),
+        vec![committed_end],
+    );
+    let manifest_bytes = manifest
+        .to_bytes_with_header_digests(0, &[header_digest])
+        .unwrap();
+    let mkey = session
+        .derive_block_key(&vk, 1, salt.as_bytes())
+        .unwrap()
+        .to_derived_key()
+        .unwrap();
+    let m_nonce = era_crypto::Nonce::generate();
+    let m_aad = era_crypto::build_aad(
+        archive_id.0.as_bytes(),
+        header.epoch_id(),
+        BlockType::Manifest,
+        0,
+        era_common::BlockId::new(1),
+    );
+    let m_ct = era_crypto::XChaCha20Poly1305Context::from_derived_key(&mkey)
+        .unwrap()
+        .encrypt(m_nonce.as_bytes(), &m_aad, &manifest_bytes)
+        .unwrap();
+    let mut m_payload = m_nonce.as_bytes().to_vec();
+    m_payload.extend_from_slice(&m_ct);
+    let manifest_loc = vw
+        .write_canonical_block(
+            &era_common::EncryptedMacroBlock {
+                block_id: era_common::BlockId::new(1),
+                data: bytes::Bytes::from(m_payload),
+                original_size: manifest_bytes.len() as u32,
+                compressed_size: manifest_bytes.len() as u32,
+                chunk_count: 0,
+            },
+            BlockType::Manifest,
+        )
+        .await
+        .unwrap();
+    vw.set_manifest_info(manifest_loc.physical_offset, 1)
+        .unwrap();
     vw.finalize_with_catalog(cat_loc.physical_offset, cat_loc.encrypted_size, 0, 0, 0, 0)
         .await
         .unwrap();

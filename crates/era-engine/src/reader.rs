@@ -607,7 +607,6 @@ impl ArchiveReader {
         self.manifest
             .as_ref()
             .map(|manifest| manifest.index_commitment)
-            .filter(|commitment| *commitment != [0u8; 32])
     }
 
     async fn restore_embedded_index(&mut self) -> Result<bool> {
@@ -1346,13 +1345,17 @@ impl ArchiveReader {
         let mut best_header_digests = Vec::new();
         let mut best_local_header_digests: HashMap<u16, [u8; 32]> = HashMap::new();
         let mut damaged_manifest_sequences: Vec<u16> = Vec::new();
+        let mut volumes_without_manifest: Vec<usize> = Vec::new();
         let mut any_volume_has_manifest = false;
+        let mut any_volume_has_footer = false;
 
         for i in 0..self.volume_readers.len() {
             let Some(footer) = self.volume_readers[i].footer().cloned() else {
                 continue;
             };
+            any_volume_has_footer = true;
             if !footer.has_manifest() {
+                volumes_without_manifest.push(i);
                 continue;
             }
             any_volume_has_manifest = true;
@@ -1533,6 +1536,34 @@ impl ArchiveReader {
                 )
                 .await?;
             }
+            let erasure_config = self
+                .volume_readers
+                .first()
+                .and_then(|r| r.header().config().erasure);
+            for idx in volumes_without_manifest {
+                let reader = &self.volume_readers[idx];
+                let Some(footer) = reader.footer() else {
+                    continue;
+                };
+                let seq = reader.header().volume_sequence();
+                let is_retired_volume = !footer.has_catalog_location()
+                    && !footer.has_index()
+                    && usize::from(seq) + 1 < self.expected_volume_count
+                    && erasure_config.is_none_or(|ec| {
+                        let stripe_width =
+                            usize::from(ec.data_shards) + usize::from(ec.parity_shards);
+                        stripe_width <= 1
+                            || self.expected_volume_count < stripe_width
+                            || usize::from(seq) < self.expected_volume_count - stripe_width
+                    })
+                    && manifest
+                        .volume_committed_ends
+                        .get(usize::from(seq))
+                        .is_none_or(|&committed_end| footer.data_end_offset() == committed_end);
+                if !is_retired_volume {
+                    damaged_manifest_sequences.push(seq);
+                }
+            }
             let finalize_sequence = manifest.finalize_sequence;
             let volume_committed_ends = manifest.volume_committed_ends.clone();
             self.volume_committed_ends = Some(volume_committed_ends.clone());
@@ -1544,12 +1575,12 @@ impl ArchiveReader {
                 "Loaded manifest: finalize_sequence={}, volume_committed_ends={:?}",
                 finalize_sequence, volume_committed_ends
             );
-        } else if any_volume_has_manifest {
+        } else if any_volume_has_manifest || any_volume_has_footer {
             return Err(EraError::IntegrityError(
-                "Archive declares manifest but manifest cannot be loaded".into(),
+                "Finalized v8.2 archive is missing an authenticated manifest".into(),
             ));
         } else {
-            debug!("No manifest found in any volume (backward compat v8.1)");
+            debug!("No footer found in any volume (unfinalized archive)");
         }
 
         Ok(())
@@ -3339,7 +3370,10 @@ impl ArchiveReader {
                 ));
             }
         }
-        if !checked_any && (self.embedded_index_recovery_failed || expected_commitment.is_some()) {
+        let expects_embedded_index = expected_commitment.is_some_and(|commitment| {
+            commitment != [0u8; 32] && commitment != era_crypto::compute_index_commitment(&[])
+        });
+        if !checked_any && (self.embedded_index_recovery_failed || expects_embedded_index) {
             stats.warnings.push(
                 "Embedded index recovery failed or index footer missing; embedded index still requires repair"
                     .into(),

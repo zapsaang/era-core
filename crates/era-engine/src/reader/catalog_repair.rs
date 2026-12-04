@@ -2,7 +2,7 @@ use super::{ArchiveReader, CatalogBlockLocator};
 use era_common::{
     compute_shard_crc, BlockHeader, BlockId, BlockLocation, BlockType, EraError, Result,
 };
-use era_crypto::{AeadContext, Nonce, XChaCha20Poly1305Context, NONCE_SIZE};
+use era_crypto::{AeadContext, Nonce, XChaCha20Poly1305Context, NONCE_SIZE, TAG_SIZE};
 use era_volume::Footer;
 use std::collections::HashSet;
 
@@ -330,6 +330,11 @@ impl ArchiveReader {
     }
 
     pub(crate) async fn plan_index_repairs(&self) -> Result<Vec<IndexRepair>> {
+        let manifest = self.manifest.as_ref().ok_or_else(|| {
+            EraError::IntegrityError(
+                "Embedded index repair requires an authenticated archive manifest".into(),
+            )
+        })?;
         let expected_commitment = self.expected_index_commitment();
         let mut damaged = Vec::new();
         let mut source: Option<(usize, era_index::IndexReader)> = None;
@@ -389,6 +394,11 @@ impl ArchiveReader {
                     ))
                 })?;
 
+            if !source_footer.has_manifest() || !target_footer.has_manifest() {
+                return Err(EraError::IntegrityError(format!(
+                    "Embedded index repair on volume {target_seq} requires an authenticated manifest pointer"
+                )));
+            }
             if source_footer.manifest_block_id() != target_footer.manifest_block_id()
                 || source_footer.index_block_id() != target_footer.index_block_id()
                 || source_footer.index_size() != target_footer.index_size()
@@ -397,6 +407,75 @@ impl ArchiveReader {
                     "Embedded index footer layout mismatch between volume {} and volume {}",
                     source_reader.header().volume_sequence(),
                     target_seq
+                )));
+            }
+
+            let metadata_end = if target_footer.backup_header_offset()
+                >= era_volume::DATA_REGION_START
+            {
+                let expected_size = target_footer
+                    .backup_header_offset()
+                    .checked_add((era_volume::HEADER_SIZE + era_volume::FOOTER_SIZE) as u64);
+                if target_footer.backup_header_offset() != target_footer.data_end_offset()
+                    || expected_size != Some(target_reader.size())
+                {
+                    return Err(EraError::IntegrityError(format!(
+                            "Volume {target_seq} backup header offset mismatches physical volume bounds"
+                        )));
+                }
+                target_footer.backup_header_offset()
+            } else {
+                if target_footer
+                    .data_end_offset()
+                    .checked_add(era_volume::FOOTER_SIZE as u64)
+                    != Some(target_reader.size())
+                {
+                    return Err(EraError::IntegrityError(format!(
+                            "Volume {target_seq} footer data_end_offset mismatches physical volume size"
+                        )));
+                }
+                target_footer.data_end_offset()
+            };
+
+            let manifest_bytes = if !self.manifest_header_digests.is_empty() {
+                manifest.to_bytes_with_header_digests(target_seq, &self.manifest_header_digests)?
+            } else if let Some(&local) = self.manifest_local_header_digests.get(&target_seq) {
+                manifest.to_bytes_with_header_digest(local)
+            } else if !self.manifest_local_header_digests.is_empty() {
+                let local = *era_crypto::hash(&target_reader.header().to_bytes()?).as_bytes();
+                manifest.to_bytes_with_header_digest(local)
+            } else {
+                manifest.to_bytes()?
+            };
+            let manifest_total_bytes = u64::try_from(
+                BlockHeader::SIZE
+                    .checked_add(NONCE_SIZE)
+                    .and_then(|n| n.checked_add(manifest_bytes.len()))
+                    .and_then(|n| n.checked_add(TAG_SIZE))
+                    .ok_or_else(|| {
+                        EraError::IntegrityError("Manifest block size overflow".into())
+                    })?,
+            )
+            .map_err(|_| EraError::IntegrityError("Manifest block size exceeds u64".into()))?;
+
+            if target_footer
+                .manifest_offset()
+                .checked_add(manifest_total_bytes)
+                != Some(metadata_end)
+            {
+                return Err(EraError::IntegrityError(format!(
+                    "Volume {target_seq} manifest_offset {} does not align flush with trailer boundary {metadata_end}",
+                    target_footer.manifest_offset()
+                )));
+            }
+
+            let manifest_block_end = target_footer
+                .index_offset()
+                .checked_add(BlockHeader::SIZE as u64)
+                .and_then(|n| n.checked_add(u64::from(target_footer.index_size())));
+            if manifest_block_end != Some(target_footer.manifest_offset()) {
+                return Err(EraError::IntegrityError(format!(
+                    "Volume {target_seq} IndexManifest slot collides with trailing metadata boundary"
                 )));
             }
 
@@ -471,53 +550,94 @@ impl ArchiveReader {
                     ))
                 })?;
 
-            if let Some(manifest) = &self.manifest {
-                if let Some(&committed_end) =
-                    manifest.volume_committed_ends.get(usize::from(target_seq))
+            if !manifest.volume_committed_ends.is_empty() {
+                let committed_end = manifest
+                    .volume_committed_ends
+                    .get(usize::from(target_seq))
+                    .copied()
+                    .ok_or_else(|| {
+                        EraError::IntegrityError(format!(
+                            "Manifest missing committed_end for volume {target_seq}"
+                        ))
+                    })?;
+                if committed_end < era_volume::DATA_REGION_START
+                    || target_index_start < committed_end
                 {
-                    if committed_end < era_volume::DATA_REGION_START
-                        || target_index_start < committed_end
-                    {
-                        return Err(EraError::IntegrityError(format!(
-                            "Volume {target_seq} embedded index start {target_index_start} overlaps committed data end {committed_end}"
-                        )));
-                    }
+                    return Err(EraError::IntegrityError(format!(
+                        "Volume {target_seq} embedded index start {target_index_start} overlaps committed data end {committed_end}"
+                    )));
                 }
             }
-            if target_footer.has_catalog_location() {
-                let primary_catalog_end = target_footer
+            if source_footer.has_catalog_location() || target_footer.has_catalog_location() {
+                if !target_footer.has_catalog_location() {
+                    return Err(EraError::IntegrityError(format!(
+                        "Volume {target_seq} embedded index repair target footer is missing catalog location"
+                    )));
+                }
+                let copy_multiplier: u64 = if target_reader.header().config().erasure.is_some() {
+                    2
+                } else {
+                    1
+                };
+                let chain = self
+                    .catalog_header_chain(target_idx, target_footer.catalog_offset(), metadata_end)
+                    .await?;
+                let mut chain_end = target_footer
                     .catalog_offset()
                     .checked_add(BlockHeader::SIZE as u64)
                     .and_then(|n| n.checked_add(u64::from(target_footer.catalog_size())))
                     .ok_or_else(|| {
                         EraError::IntegrityError("Target catalog end overflow".into())
                     })?;
-                if target_index_start < primary_catalog_end {
+                if let Some(&last_off) = chain.last() {
+                    let last_hdr_bytes =
+                        target_reader.read_raw(last_off, BlockHeader::SIZE).await?;
+                    if let Some(last_hdr) = BlockHeader::from_bytes(&last_hdr_bytes) {
+                        if let Some(end) = last_off
+                            .checked_add(BlockHeader::SIZE as u64)
+                            .and_then(|n| n.checked_add(u64::from(last_hdr.length)))
+                        {
+                            chain_end = chain_end.max(end);
+                        }
+                    }
+                }
+                let mut auth_catalog_span = 0u64;
+                for (r_idx, r_reader) in self.volume_readers.iter().enumerate() {
+                    if let Some(rf) = r_reader.footer().filter(|f| f.has_catalog_location()) {
+                        let loc = CatalogBlockLocator {
+                            reader_idx: r_idx,
+                            offset: rf.catalog_offset(),
+                            expected_size: Some(rf.catalog_size()),
+                            block_id: rf.catalog_block_id(),
+                            require_manifest: false,
+                        };
+                        if let Ok((_, lengths)) = self.read_catalog_copy(loc).await {
+                            let single_span = lengths.iter().try_fold(0u64, |acc, &len| {
+                                acc.checked_add(BlockHeader::SIZE as u64)
+                                    .and_then(|n| n.checked_add(u64::from(len)))
+                            });
+                            auth_catalog_span = single_span
+                                .and_then(|s| s.checked_mul(copy_multiplier))
+                                .ok_or_else(|| {
+                                    EraError::IntegrityError("Catalog span overflow".into())
+                                })?;
+                            break;
+                        }
+                    }
+                }
+                let full_catalog_end = chain_end.max(
+                    target_footer
+                        .catalog_offset()
+                        .checked_add(auth_catalog_span)
+                        .ok_or_else(|| {
+                            EraError::IntegrityError("Target backup catalog end overflow".into())
+                        })?,
+                );
+                if target_index_start < full_catalog_end {
                     return Err(EraError::IntegrityError(format!(
-                        "Volume {target_seq} embedded index start {target_index_start} overlaps primary catalog end {primary_catalog_end}"
+                        "Volume {target_seq} embedded index start {target_index_start} overlaps full catalog end {full_catalog_end}"
                     )));
                 }
-            }
-
-            let metadata_end =
-                if target_footer.backup_header_offset() >= era_volume::DATA_REGION_START {
-                    target_footer.backup_header_offset()
-                } else {
-                    target_footer.data_end_offset()
-                };
-            let manifest_block_end = target_footer
-                .index_offset()
-                .checked_add(BlockHeader::SIZE as u64)
-                .and_then(|n| n.checked_add(u64::from(target_footer.index_size())));
-            let valid_manifest_end = if target_footer.has_manifest() {
-                manifest_block_end == Some(target_footer.manifest_offset())
-            } else {
-                manifest_block_end.is_some_and(|end| end <= metadata_end)
-            };
-            if !valid_manifest_end {
-                return Err(EraError::IntegrityError(format!(
-                    "Volume {target_seq} IndexManifest slot collides with trailing metadata boundary"
-                )));
             }
 
             let mut target_page_offsets = Vec::with_capacity(page_block_spans.len());
