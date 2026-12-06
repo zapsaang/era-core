@@ -5991,6 +5991,7 @@ mod keygen_tests {
                 "keygen",
                 "-t",
                 "x25519",
+                "--allow-legacy-x25519",
                 "-f",
                 priv_path.to_str().unwrap(),
                 "--no-passphrase",
@@ -6148,6 +6149,7 @@ mod keygen_tests {
                 "keygen",
                 "-t",
                 "x25519",
+                "--allow-legacy-x25519",
                 "-f",
                 priv_path.to_str().unwrap(),
                 "--no-passphrase",
@@ -6669,5 +6671,173 @@ mod mixed_threshold_and_policy_tests {
             .stderr(predicates::str::contains("HybridKem: 1"))
             .stderr(predicates::str::contains("Argon2idPassword: 2"))
             .stderr(predicates::str::contains("WARN"));
+    }
+}
+
+mod legacy_x25519_gate_tests {
+    use super::*;
+
+    #[test]
+    fn test_keygen_x25519_refused_without_legacy_flag() {
+        let temp = TempDir::new().unwrap();
+        let priv_path = temp.path().join("legacy_key");
+        let pub_path = temp.path().join("legacy_key.pub");
+
+        era_cmd()
+            .args([
+                "keygen",
+                "-t",
+                "x25519",
+                "-f",
+                priv_path.to_str().unwrap(),
+                "--no-passphrase",
+            ])
+            .assert()
+            .failure()
+            .stderr(predicates::str::contains("--allow-legacy-x25519"))
+            .stderr(predicates::str::contains("hybrid"));
+
+        assert!(!priv_path.exists());
+        assert!(!pub_path.exists());
+    }
+
+    #[test]
+    fn test_keygen_hybrid_rejects_allow_legacy_x25519_flag() {
+        let temp = TempDir::new().unwrap();
+        let priv_explicit = temp.path().join("hybrid_explicit");
+        era_cmd()
+            .args([
+                "keygen",
+                "-t",
+                "hybrid",
+                "--allow-legacy-x25519",
+                "-f",
+                priv_explicit.to_str().unwrap(),
+                "--no-passphrase",
+            ])
+            .assert()
+            .failure()
+            .stderr(predicates::str::contains(
+                "--allow-legacy-x25519 cannot be used with -t hybrid",
+            ));
+        assert!(!priv_explicit.exists());
+
+        let priv_default = temp.path().join("hybrid_default");
+        era_cmd()
+            .args([
+                "keygen",
+                "--allow-legacy-x25519",
+                "-f",
+                priv_default.to_str().unwrap(),
+                "--no-passphrase",
+            ])
+            .assert()
+            .failure()
+            .stderr(predicates::str::contains(
+                "--allow-legacy-x25519 cannot be used with -t hybrid",
+            ));
+        assert!(!priv_default.exists());
+    }
+
+    #[test]
+    fn test_keygen_x25519_with_allow_legacy_flag_emits_warning() {
+        let temp = TempDir::new().unwrap();
+        let priv_path = temp.path().join("legacy_allowed");
+        let pub_path = temp.path().join("legacy_allowed.pub");
+
+        era_cmd()
+            .args([
+                "keygen",
+                "-t",
+                "x25519",
+                "--allow-legacy-x25519",
+                "-f",
+                priv_path.to_str().unwrap(),
+                "--no-passphrase",
+            ])
+            .assert()
+            .success()
+            .stderr(predicates::str::contains("WARNING:"))
+            .stderr(predicates::str::contains("post-quantum"));
+
+        assert!(priv_path.exists());
+        assert!(pub_path.exists());
+    }
+
+    #[test]
+    fn test_create_and_repack_legacy_certificate_emit_pq_warning() {
+        let temp = TempDir::new().unwrap();
+        let priv_path = temp.path().join("x25519_key");
+        let pub_path = temp.path().join("x25519_key.pub");
+
+        era_cmd()
+            .args([
+                "keygen",
+                "-t",
+                "x25519",
+                "--allow-legacy-x25519",
+                "-f",
+                priv_path.to_str().unwrap(),
+                "--no-passphrase",
+            ])
+            .assert()
+            .success();
+
+        let input = create_test_file(temp.path(), "legacy_cert.txt", b"legacy x25519 payload");
+        let arc = temp.path().join("legacy.era");
+        era_cmd()
+            .args([
+                "create",
+                input.to_str().unwrap(),
+                "--output",
+                arc.to_str().unwrap(),
+                "--certificate",
+                pub_path.to_str().unwrap(),
+                "-e",
+                "none",
+            ])
+            .assert()
+            .success()
+            .stderr(predicates::str::contains("WARN"))
+            .stderr(predicates::str::contains("--certificate"))
+            .stderr(predicates::str::contains("--hybrid-certificate"));
+
+        let repacked = temp.path().join("legacy_repacked.era");
+        era_cmd()
+            .args([
+                "repack",
+                "--input",
+                arc.to_str().unwrap(),
+                "--key",
+                priv_path.to_str().unwrap(),
+                "--output",
+                repacked.to_str().unwrap(),
+                "--certificate",
+                pub_path.to_str().unwrap(),
+                "--force",
+            ])
+            .assert()
+            .success()
+            .stderr(predicates::str::contains("WARN"))
+            .stderr(predicates::str::contains("--certificate"))
+            .stderr(predicates::str::contains("--hybrid-certificate"));
+
+        let out_dir = temp.path().join("out");
+        era_cmd()
+            .args([
+                "extract",
+                "--input",
+                repacked.to_str().unwrap(),
+                "--output",
+                out_dir.to_str().unwrap(),
+                "--key",
+                priv_path.to_str().unwrap(),
+            ])
+            .assert()
+            .success();
+        assert_eq!(
+            fs::read(out_dir.join("legacy_cert.txt")).unwrap(),
+            b"legacy x25519 payload"
+        );
     }
 }

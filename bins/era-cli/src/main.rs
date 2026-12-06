@@ -90,7 +90,7 @@ enum Commands {
         #[arg(short = 'C', long)]
         config: Option<PathBuf>,
 
-        /// Public key certificate (PEM format, optional for password mode)
+        /// Legacy classical X25519 certificate (PEM format; not post-quantum; prefer --hybrid-certificate)
         #[arg(short, long)]
         certificate: Option<PathBuf>,
 
@@ -505,15 +505,15 @@ enum Commands {
         max_output_bytes: Option<u64>,
     },
 
-    /// Generate an X25519 or hybrid X25519+Kyber-768 keypair
+    /// Generate a post-quantum hybrid (X25519+ML-KEM-768) or opt-in legacy X25519 keypair
     #[command(
-        long_about = "Generate an X25519 or hybrid X25519+Kyber-768 keypair. The private key is passphrase-protected by default: prompted interactively (TTY) or read from ERA_KEY_PASSPHRASE. Use --no-passphrase to explicitly allow a plaintext key."
+        long_about = "Generate a post-quantum hybrid X25519+ML-KEM-768 keypair by default, or an opt-in legacy X25519 keypair with -t x25519 --allow-legacy-x25519. The private key is passphrase-protected by default: prompted interactively (TTY) or read from ERA_KEY_PASSPHRASE. Use --no-passphrase to explicitly allow a plaintext key."
     )]
     #[command(
-        after_help = "\x1b[1mExamples:\x1b[0m\n  era keygen\n  era keygen -t x25519\n  era keygen -f ./my_key\n  ERA_KEY_PASSPHRASE=... era keygen -f ./my_key\n  era keygen --no-passphrase -f ./my_key"
+        after_help = "\x1b[1mExamples:\x1b[0m\n  era keygen\n  era keygen -f ./my_key\n  era keygen -t x25519 --allow-legacy-x25519 -f ./legacy_key\n  ERA_KEY_PASSPHRASE=... era keygen -f ./my_key\n  era keygen --no-passphrase -f ./my_key"
     )]
     Keygen {
-        /// Key type: x25519 or hybrid (post-quantum)
+        /// Key type: hybrid (post-quantum X25519+ML-KEM-768, default) or x25519 (legacy classical)
         #[arg(short = 't', long, default_value = "hybrid")]
         key_type: String,
 
@@ -528,6 +528,10 @@ enum Commands {
         /// Write the private key unencrypted (plaintext PEM). Prints a security warning.
         #[arg(long)]
         no_passphrase: bool,
+
+        /// Explicitly opt in to legacy classical X25519 key generation (required with -t x25519; forbidden with -t hybrid)
+        #[arg(long)]
+        allow_legacy_x25519: bool,
     },
 }
 
@@ -781,8 +785,16 @@ async fn run() -> anyhow::Result<std::process::ExitCode> {
             output,
             force,
             no_passphrase,
+            allow_legacy_x25519,
         } => {
-            commands::keygen(key_type.as_str(), output.as_deref(), force, no_passphrase).await?;
+            commands::keygen(
+                key_type.as_str(),
+                output.as_deref(),
+                force,
+                no_passphrase,
+                allow_legacy_x25519,
+            )
+            .await?;
             Ok(std::process::ExitCode::SUCCESS)
         }
     }

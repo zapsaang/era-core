@@ -13,7 +13,7 @@ CLI binary (`era` command) for encrypted archival storage. L5 — top of stack, 
 | `verify` | Verify archive integrity |
 | `repair` | Repair damaged archive using Reed-Solomon recovery |
 | `repack` | Repack archive with new parameters |
-| `keygen` | Generate keypair — hybrid (X25519+ML-KEM-768) by default, legacy X25519 via `-t x25519` |
+| `keygen` | Generate keypair — hybrid (X25519+ML-KEM-768) by default; legacy X25519 requires `-t x25519 --allow-legacy-x25519` |
 
 ## ARCHITECTURE
 
@@ -25,7 +25,8 @@ CLI binary (`era` command) for encrypted archival storage. L5 — top of stack, 
 
 - Password-based (Argon2id + XChaCha20-Poly1305)
 - Certificate-based (X25519 or hybrid X25519+ML-KEM-768)
-- Threshold (T-of-N Shamir secret sharing)
+- Threshold (T-of-N Shamir secret sharing across hybrid certs and/or passwords; mixed quorum PQ rule `P < T`)
+- Legacy X25519 gates: `keygen -t x25519` refuses without `--allow-legacy-x25519` (forbidden with `-t hybrid`); `create`/`repack --certificate` emit PQ warning
 
 ## SURFACES
 

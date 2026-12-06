@@ -1151,6 +1151,9 @@ pub async fn create(args: CreateArgs<'_>) -> Result<()> {
 
     // Load certificates
     let certificate = if let Some(path) = certificate_path {
+        warn!(
+            "Legacy X25519 --certificate provides classical security only (vulnerable to Harvest-Now-Decrypt-Later; prefer --hybrid-certificate for post-quantum ML-KEM-768 protection)."
+        );
         info!("Loading certificate: {}", path.display());
         let cert = era_crypto::load_public_key_from_pem(path)
             .map_err(|e| anyhow::anyhow!("Failed to load certificate: {}", e))?;
@@ -2154,6 +2157,9 @@ pub async fn repack(args: RepackArgs<'_>) -> Result<()> {
     let source_providers = resolved_creds.build_providers();
 
     let dest_certificate = if let Some(path) = certificate_path {
+        warn!(
+            "Legacy X25519 --certificate provides classical security only (vulnerable to Harvest-Now-Decrypt-Later; prefer --hybrid-certificate for post-quantum ML-KEM-768 protection)."
+        );
         let cert = era_crypto::load_public_key_from_pem(path)
             .map_err(|e| anyhow::anyhow!("Failed to load certificate: {}", e))?;
         Some(cert)
@@ -2408,11 +2414,22 @@ pub async fn keygen(
     output: Option<&Path>,
     force: bool,
     no_passphrase: bool,
+    allow_legacy_x25519: bool,
 ) -> Result<()> {
     use std::io::IsTerminal;
 
     if key_type != "x25519" && key_type != "hybrid" {
         bail!("Invalid key type: {}. Supported: x25519, hybrid", key_type);
+    }
+    if key_type == "hybrid" && allow_legacy_x25519 {
+        bail!("--allow-legacy-x25519 cannot be used with -t hybrid");
+    }
+    if key_type == "x25519" && !allow_legacy_x25519 {
+        bail!(
+            "Refusing to generate legacy X25519-only keypair without --allow-legacy-x25519. \
+             Classical X25519 lacks post-quantum protection and is vulnerable to Harvest-Now-Decrypt-Later; \
+             use default `-t hybrid` (X25519+ML-KEM-768) or pass --allow-legacy-x25519 explicitly."
+        );
     }
 
     let default_name = if key_type == "hybrid" {
@@ -2477,6 +2494,13 @@ pub async fn keygen(
         );
     }
 
+    if key_type == "x25519" {
+        eprintln!(
+            "WARNING: generating a legacy X25519-only keypair without post-quantum ML-KEM-768 protection \
+             (vulnerable to Harvest-Now-Decrypt-Later attacks)."
+        );
+    }
+
     let (priv_pem, pub_pem): (Zeroizing<String>, String) = if key_type == "hybrid" {
         let keypair = era_crypto::HybridKeyPair::generate();
         let pub_pem = era_crypto::export_hybrid_public_key_as_pem(&keypair.certificate())?;
@@ -2506,7 +2530,7 @@ pub async fn keygen(
     println!(
         "Generated {} keypair:",
         if key_type == "hybrid" {
-            "hybrid (X25519+Kyber-768)"
+            "hybrid (X25519+ML-KEM-768)"
         } else {
             "X25519"
         }

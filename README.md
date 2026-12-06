@@ -87,11 +87,11 @@ era repack --input archive.era --output repacked.era --password "your-secret" --
 # for scripted use.
 era keygen
 
-# Generate a legacy X25519 keypair
-era keygen -t x25519 -f ./my_x25519_key
-
-# Generate a post-quantum hybrid keypair (default)
+# Generate a post-quantum hybrid keypair (default: X25519 + ML-KEM-768)
 era keygen -t hybrid -f ./my_hybrid_key
+
+# Legacy X25519 keypair (requires explicit opt-in; classical security only)
+era keygen -t x25519 --allow-legacy-x25519 -f ./my_x25519_key
 
 # Opt out of passphrase protection explicitly (prints a security warning;
 # without this flag, non-interactive runs without ERA_KEY_PASSPHRASE fail)
@@ -137,7 +137,7 @@ era create --output archive.era --password "secret" --level 12 /path/to/files
 # Disable compression
 era create --output archive.era --password "secret" --no-compression /path/to/files
 
-# Certificate-based encryption (legacy X25519)
+# Legacy classical X25519 certificate encryption (prefers --hybrid-certificate for PQ security)
 era create --output archive.era --certificate public.pem /path/to/files
 
 # Extract with the matching private key
@@ -363,6 +363,12 @@ Password recipient slots derive their wrapping key with Argon2id and AEAD-wrap t
 **Any-of-N (OR)**: Each recipient slot holds the full Master Key encrypted by that slot's credential. Any single valid credential unlocks the archive and recovers the complete Master Key (weakest-link: if a weak password or legacy X25519 slot is included, compromising that slot alone recovers the Master Key). Supported OR combinations are a legacy X25519 certificate together with one password, or a hybrid (X25519 + ML-KEM-768) certificate together with one password. Legacy certificates cannot be combined with hybrid certificates, and multiple legacy certificates are not supported in OR mode.
 
 **T-of-N Threshold**: The Master Key is split into N shares via Shamir's Secret Sharing. The scheme supports multiple distinct passwords, multiple distinct hybrid certificates, or a mixed combination of distinct hybrid certificates and distinct passwords (`HybridKem + Password`). Each share is encrypted and stored in a separate recipient slot. Any T valid decrypted shares can reconstruct the Master Key. At the Shamir layer, fewer than T valid decrypted shares are information-theoretically insufficient to determine the Master Key. Threshold mode requires both `--threshold T` and `--shares N` with `2 <= T <= N <= 255` (and `SuperHeader`'s fixed 4 KiB header bounds `HybridKem` slots to at most 3 in typical configurations). For mixed threshold archives, keep the password slot count `P < T` so every valid T-share quorum requires at least one `HybridKem` slot and preserves post-quantum protection. Legacy X25519 certificate threshold remains unsupported. Threshold archives cannot be appended to existing archives.
+
+### Post-Quantum Operational Baseline
+
+- **Default hybrid KEM (`X25519 + ML-KEM-768`)**: `era keygen` defaults to `-t hybrid`, implemented via pure-Rust `fips203` (ML-KEM-768) combined with X25519 through domain-separated HKDF-SHA256 (`ERA-HYBRID-KEM-v1`) and XChaCha20-Poly1305. Classical X25519 key generation (`-t x25519`) requires an explicit `--allow-legacy-x25519` opt-in (`--allow-legacy-x25519` is rejected with `-t hybrid`), and using legacy `--certificate` in `create` or `repack` emits a runtime post-quantum warning.
+- **Passphrases & KDF strength**: Post-quantum confidentiality relies on `HybridKem` recipients plus strong Argon2id configuration when passwords participate. Keep password passphrases high-entropy (12+ characters minimum; longer passphrases recommended for long-lived archives) and keep `kdf_memory_cost >= 65536` KiB (64 MiB); avoid combining a `HybridKem` recipient with a weak password in `AnyOfN` mode or reaching `P >= T` passwords in mixed `Threshold(T)` mode.
+- **Inspecting existing archives**: Run `era info <archive>` (with any valid credential) to inspect the active `Access Policy` (`AnyOfN`, `Threshold (T-of-N)`, or `Single`), recipient slot breakdown (`HybridKem`, `X25519`, `Argon2idPassword`), and policy downgrade/weakest-link warnings, then migrate legacy archives with `era repack --hybrid-certificate ...` as needed.
 
 ### Security Audits
 

@@ -169,6 +169,7 @@ fn r1_12_keygen_rejects_symlinks_and_enforces_0600_mode() {
             "--no-passphrase",
             "-t",
             "x25519",
+            "--allow-legacy-x25519",
             "-f",
             valid_key.to_str().unwrap(),
         ])
