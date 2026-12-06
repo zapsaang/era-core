@@ -297,24 +297,41 @@ impl KeyPassphraseChoice {
     }
 }
 
+/// Read `ERA_KEY_PASSPHRASE` via `var_os`, failing explicitly if set to non-UTF-8 bytes.
+fn read_key_passphrase_env() -> Result<Option<Zeroizing<String>>> {
+    match std::env::var_os(KEY_PASSPHRASE_ENV) {
+        None => Ok(None),
+        Some(val) => {
+            let s = val
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("{KEY_PASSPHRASE_ENV} is not valid UTF-8"))?;
+            Ok(Some(Zeroizing::new(s)))
+        }
+    }
+}
+
 /// Resolve the effective key passphrase: explicit `--key-passphrase` first,
 /// then non-empty `ERA_KEY_PASSPHRASE`, then the first `--password` (legacy fallback).
 fn resolve_key_passphrase(
     explicit: Option<&str>,
     first_password: Option<&str>,
-) -> KeyPassphraseChoice {
+) -> Result<KeyPassphraseChoice> {
     if let Some(s) = explicit {
-        return KeyPassphraseChoice::Explicit(zeroize::Zeroizing::new(s.to_string()));
+        return Ok(KeyPassphraseChoice::Explicit(zeroize::Zeroizing::new(
+            s.to_string(),
+        )));
     }
-    if let Ok(s) = std::env::var(KEY_PASSPHRASE_ENV) {
+    if let Some(s) = read_key_passphrase_env()? {
         if !s.is_empty() {
-            return KeyPassphraseChoice::Explicit(zeroize::Zeroizing::new(s));
+            return Ok(KeyPassphraseChoice::Explicit(s));
         }
     }
     if let Some(s) = first_password {
-        return KeyPassphraseChoice::FallbackFirstPassword(zeroize::Zeroizing::new(s.to_string()));
+        return Ok(KeyPassphraseChoice::FallbackFirstPassword(
+            zeroize::Zeroizing::new(s.to_string()),
+        ));
     }
-    KeyPassphraseChoice::None
+    Ok(KeyPassphraseChoice::None)
 }
 
 /// Load private keys from PEM files, auto-detecting legacy vs hybrid.
@@ -418,7 +435,7 @@ impl ResolvedAuthCredentials {
             let resolved_passphrase = resolve_key_passphrase(
                 key_passphrase.map(|z| z.as_str()),
                 effective_passwords.first().map(|s| s.as_str()),
-            );
+            )?;
             load_private_keys(key_paths, &resolved_passphrase)?
         } else {
             Vec::new()
@@ -483,6 +500,20 @@ fn check_threshold_duplicates(
             anyhow::bail!("Duplicate hybrid certificate detected in threshold credentials");
         }
     }
+    Ok(())
+}
+
+/// Validate mutual exclusion of legacy/hybrid cert flags and threshold numeric structure.
+fn validate_cert_and_threshold_flags(
+    certificate_path: Option<&Path>,
+    hybrid_certificate_paths: &[PathBuf],
+    threshold: Option<usize>,
+    shares: Option<usize>,
+) -> Result<()> {
+    if certificate_path.is_some() && !hybrid_certificate_paths.is_empty() {
+        anyhow::bail!("--certificate and --hybrid-certificate cannot be mixed");
+    }
+    validate_threshold_structure(threshold, shares, certificate_path.is_some())?;
     Ok(())
 }
 
@@ -1165,6 +1196,13 @@ pub async fn create(args: CreateArgs<'_>) -> Result<()> {
     config.validate().context("Invalid archive configuration")?;
     era_engine::validate_max_volume_size(max_volume_size.unwrap_or(config.volume.max_size))?;
 
+    validate_cert_and_threshold_flags(
+        certificate_path,
+        hybrid_certificate_paths,
+        threshold,
+        shares,
+    )?;
+
     // Load certificates
     let certificate = if let Some(path) = certificate_path {
         warn!(
@@ -1180,12 +1218,6 @@ pub async fn create(args: CreateArgs<'_>) -> Result<()> {
     };
 
     let hybrid_certificates = load_hybrid_certificates(hybrid_certificate_paths)?;
-
-    if certificate.is_some() && !hybrid_certificates.is_empty() {
-        anyhow::bail!("--certificate and --hybrid-certificate cannot be mixed");
-    }
-
-    validate_threshold_structure(threshold, shares, certificate.is_some())?;
 
     let passwords: Vec<Zeroizing<String>> =
         if passwords.is_empty() && certificate.is_none() && hybrid_certificates.is_empty() {
@@ -2154,6 +2186,13 @@ pub async fn repack(args: RepackArgs<'_>) -> Result<()> {
     config.validate().context("Invalid repack configuration")?;
     era_engine::validate_max_volume_size(max_volume_size.unwrap_or(config.volume.max_size))?;
 
+    validate_cert_and_threshold_flags(
+        certificate_path,
+        hybrid_certificate_paths,
+        threshold,
+        shares,
+    )?;
+
     info!(
         "Repacking archive: {} -> {}",
         input.display(),
@@ -2187,10 +2226,6 @@ pub async fn repack(args: RepackArgs<'_>) -> Result<()> {
 
     let dest_hybrid_certs = load_hybrid_certificates(hybrid_certificate_paths)?;
 
-    if dest_certificate.is_some() && !dest_hybrid_certs.is_empty() {
-        anyhow::bail!("--certificate and --hybrid-certificate cannot be mixed");
-    }
-
     let has_explicit_dest_auth = dest_certificate.is_some()
         || !dest_hybrid_certs.is_empty()
         || threshold.is_some()
@@ -2202,22 +2237,27 @@ pub async fn repack(args: RepackArgs<'_>) -> Result<()> {
 
     if !has_explicit_dest_auth {
         let keypairs = &resolved_creds.keypairs;
+        let password_slots: Vec<_> = source_recipients
+            .iter()
+            .filter(|r| matches!(r.r_type(), era_engine::RecipientType::Argon2idPassword))
+            .collect();
+        let legacy_slots: Vec<_> = source_recipients
+            .iter()
+            .filter(|r| matches!(r.r_type(), era_engine::RecipientType::X25519PubKey))
+            .collect();
+        let hybrid_slots: Vec<_> = source_recipients
+            .iter()
+            .filter(|r| matches!(r.r_type(), era_engine::RecipientType::HybridKem))
+            .collect();
+        if password_slots.len() + legacy_slots.len() + hybrid_slots.len() != source_recipients.len()
+        {
+            anyhow::bail!(
+                "Source archive contains unsupported recipient slot type(s) that cannot be automatically preserved during repack. Use explicit destination auth options."
+            );
+        }
 
         match source_access_policy {
             era_engine::AccessPolicy::AnyOfN => {
-                let password_slots: Vec<_> = source_recipients
-                    .iter()
-                    .filter(|r| matches!(r.r_type(), era_engine::RecipientType::Argon2idPassword))
-                    .collect();
-                let legacy_slots: Vec<_> = source_recipients
-                    .iter()
-                    .filter(|r| matches!(r.r_type(), era_engine::RecipientType::X25519PubKey))
-                    .collect();
-                let hybrid_slots: Vec<_> = source_recipients
-                    .iter()
-                    .filter(|r| matches!(r.r_type(), era_engine::RecipientType::HybridKem))
-                    .collect();
-
                 if password_slots.len() == 1 && legacy_slots.len() == 1 && hybrid_slots.is_empty() {
                     anyhow::bail!(
                         "Source archive uses combined legacy certificate + password authentication, which cannot be automatically preserved during repack. Use explicit destination auth options (--certificate, --dest-password)."
@@ -2290,19 +2330,6 @@ pub async fn repack(args: RepackArgs<'_>) -> Result<()> {
                 }
             }
             era_engine::AccessPolicy::Threshold(t) => {
-                let password_slots: Vec<_> = source_recipients
-                    .iter()
-                    .filter(|r| matches!(r.r_type(), era_engine::RecipientType::Argon2idPassword))
-                    .collect();
-                let hybrid_slots: Vec<_> = source_recipients
-                    .iter()
-                    .filter(|r| matches!(r.r_type(), era_engine::RecipientType::HybridKem))
-                    .collect();
-                let legacy_slots: Vec<_> = source_recipients
-                    .iter()
-                    .filter(|r| matches!(r.r_type(), era_engine::RecipientType::X25519PubKey))
-                    .collect();
-
                 if !legacy_slots.is_empty() {
                     anyhow::bail!(
                         "Source archive uses legacy certificate threshold mode which cannot be automatically preserved during repack. Use explicit destination auth options."
@@ -2491,8 +2518,8 @@ pub async fn keygen(
 
     let passphrase: Option<zeroize::Zeroizing<String>> = if no_passphrase {
         None
-    } else if let Ok(p) = std::env::var(KEY_PASSPHRASE_ENV) {
-        Some(zeroize::Zeroizing::new(p))
+    } else if let Some(p) = read_key_passphrase_env()? {
+        Some(p)
     } else if std::io::stdin().is_terminal() {
         let p = Password::with_theme(&ColorfulTheme::default())
             .with_prompt("Enter passphrase for the private key")

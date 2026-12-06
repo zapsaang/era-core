@@ -7265,3 +7265,371 @@ mod audit_round1_cli_regression_tests {
             .stderr(predicates::str::contains("ERA_KEY_PASSPHRASE"));
     }
 }
+
+mod audit_round2_cli_regression_tests {
+    use super::*;
+
+    #[test]
+    fn test_repack_and_create_validate_threshold_before_prompt_unlock_or_cert_warn() {
+        let temp = TempDir::new().unwrap();
+        let input = create_test_file(temp.path(), "early.txt", b"early validation");
+        let src_arc = temp.path().join("src.era");
+        era_cmd()
+            .args([
+                "create",
+                input.to_str().unwrap(),
+                "--output",
+                src_arc.to_str().unwrap(),
+                "--password",
+                "src-secret-pw",
+                "-e",
+                "none",
+            ])
+            .assert()
+            .success();
+
+        let leg_priv = temp.path().join("leg");
+        let leg_pub = temp.path().join("leg.pub");
+        era_cmd()
+            .args([
+                "keygen",
+                "-t",
+                "x25519",
+                "--allow-legacy-x25519",
+                "-f",
+                leg_priv.to_str().unwrap(),
+                "--no-passphrase",
+            ])
+            .assert()
+            .success();
+
+        // 1. repack --threshold 3 --shares 2 without -p must fail BEFORE password prompt.
+        era_cmd()
+            .write_stdin("")
+            .args([
+                "repack",
+                "--input",
+                src_arc.to_str().unwrap(),
+                "--output",
+                temp.path().join("bad1.era").to_str().unwrap(),
+                "--threshold",
+                "3",
+                "--shares",
+                "2",
+            ])
+            .assert()
+            .failure()
+            .stderr(predicates::str::contains(
+                "--shares (2) must be >= --threshold (3)",
+            ));
+
+        // 2. repack --certificate + --threshold 2 --shares 2 with wrong -p must fail BEFORE opening source.
+        era_cmd()
+            .args([
+                "repack",
+                "--input",
+                src_arc.to_str().unwrap(),
+                "--password",
+                "wrong-source-pw",
+                "--output",
+                temp.path().join("bad2.era").to_str().unwrap(),
+                "--certificate",
+                leg_pub.to_str().unwrap(),
+                "--threshold",
+                "2",
+                "--shares",
+                "2",
+            ])
+            .assert()
+            .failure()
+            .stderr(predicates::str::contains(
+                "Threshold with legacy certificate is not supported",
+            ));
+
+        // 3. create --certificate + --threshold 2 --shares 2 must fail BEFORE emitting legacy-cert warning.
+        era_cmd()
+            .args([
+                "create",
+                input.to_str().unwrap(),
+                "--output",
+                temp.path().join("bad_create.era").to_str().unwrap(),
+                "--certificate",
+                leg_pub.to_str().unwrap(),
+                "--threshold",
+                "2",
+                "--shares",
+                "2",
+                "-e",
+                "none",
+            ])
+            .assert()
+            .failure()
+            .stderr(predicates::str::contains(
+                "Threshold with legacy certificate is not supported",
+            ))
+            .stderr(predicates::str::contains("Legacy X25519 --certificate").not());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_non_utf8_era_key_passphrase_rejected_in_keygen_and_extract() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let bad_val = OsStr::from_bytes(b"\xff\xfe");
+        let temp = TempDir::new().unwrap();
+
+        era_cmd()
+            .env("ERA_KEY_PASSPHRASE", bad_val)
+            .args([
+                "keygen",
+                "-f",
+                temp.path().join("bad_utf8_k").to_str().unwrap(),
+            ])
+            .assert()
+            .failure()
+            .stderr(predicates::str::contains(
+                "ERA_KEY_PASSPHRASE is not valid UTF-8",
+            ));
+
+        // Create a valid archive + hybrid key, then verify extract rejects non-UTF-8 ERA_KEY_PASSPHRASE.
+        let priv_path = temp.path().join("good_k");
+        let pub_path = temp.path().join("good_k.pub");
+        era_cmd()
+            .env("ERA_KEY_PASSPHRASE", "key-secret")
+            .args(["keygen", "-f", priv_path.to_str().unwrap()])
+            .assert()
+            .success();
+
+        let input = create_test_file(temp.path(), "u.txt", b"utf8 env gate");
+        let arc = temp.path().join("u.era");
+        era_cmd()
+            .args([
+                "create",
+                input.to_str().unwrap(),
+                "--output",
+                arc.to_str().unwrap(),
+                "--hybrid-certificate",
+                pub_path.to_str().unwrap(),
+                "-e",
+                "none",
+            ])
+            .assert()
+            .success();
+
+        era_cmd()
+            .env("ERA_KEY_PASSPHRASE", bad_val)
+            .args([
+                "extract",
+                "--input",
+                arc.to_str().unwrap(),
+                "--output",
+                temp.path().join("out_bad").to_str().unwrap(),
+                "--key",
+                priv_path.to_str().unwrap(),
+                "--password",
+                "key-secret",
+            ])
+            .assert()
+            .failure()
+            .stderr(predicates::str::contains(
+                "ERA_KEY_PASSPHRASE is not valid UTF-8",
+            ));
+    }
+
+    #[test]
+    fn test_explicit_empty_key_passphrase_overrides_password_fallback() {
+        let temp = TempDir::new().unwrap();
+        let priv_path = temp.path().join("enc_k");
+        let pub_path = temp.path().join("enc_k.pub");
+        era_cmd()
+            .env("ERA_KEY_PASSPHRASE", "shared-secret")
+            .args(["keygen", "-f", priv_path.to_str().unwrap()])
+            .assert()
+            .success();
+
+        let input = create_test_file(temp.path(), "kp.txt", b"explicit empty key passphrase");
+        let arc = temp.path().join("kp.era");
+        era_cmd()
+            .args([
+                "create",
+                input.to_str().unwrap(),
+                "--output",
+                arc.to_str().unwrap(),
+                "--hybrid-certificate",
+                pub_path.to_str().unwrap(),
+                "--password",
+                "shared-secret",
+                "--threshold",
+                "2",
+                "--shares",
+                "2",
+                "-e",
+                "none",
+            ])
+            .assert()
+            .success();
+
+        // Explicit --key-passphrase "" must NOT fall back to --password "shared-secret".
+        era_cmd()
+            .args([
+                "extract",
+                "--input",
+                arc.to_str().unwrap(),
+                "--output",
+                temp.path().join("out_fail").to_str().unwrap(),
+                "--key",
+                priv_path.to_str().unwrap(),
+                "--key-passphrase",
+                "",
+                "--password",
+                "shared-secret",
+            ])
+            .assert()
+            .failure()
+            .stderr(predicates::str::contains("Decryption error"));
+    }
+
+    #[test]
+    fn test_cli_2of3_mixed_p_lt_t_and_4cert_overflow_e2e() {
+        let temp = TempDir::new().unwrap();
+        let mut privs = Vec::new();
+        let mut pubs = Vec::new();
+        for i in 0..4 {
+            let p = temp.path().join(format!("holder_{i}"));
+            era_cmd()
+                .args(["keygen", "-f", p.to_str().unwrap(), "--no-passphrase"])
+                .assert()
+                .success();
+            pubs.push(temp.path().join(format!("holder_{i}.pub")));
+            privs.push(p);
+        }
+
+        let input = create_test_file(temp.path(), "quorum.txt", b"2-of-3 mixed pq quorum");
+        let arc_2of3 = temp.path().join("mixed_2of3.era");
+        era_cmd()
+            .args([
+                "create",
+                input.to_str().unwrap(),
+                "--output",
+                arc_2of3.to_str().unwrap(),
+                "--hybrid-certificate",
+                pubs[0].to_str().unwrap(),
+                "--hybrid-certificate",
+                pubs[1].to_str().unwrap(),
+                "--password",
+                "quorum-strong-password-123",
+                "--threshold",
+                "2",
+                "--shares",
+                "3",
+                "-e",
+                "none",
+            ])
+            .assert()
+            .success();
+
+        era_cmd()
+            .args([
+                "info",
+                arc_2of3.to_str().unwrap(),
+                "--key",
+                privs[0].to_str().unwrap(),
+                "--key",
+                privs[1].to_str().unwrap(),
+            ])
+            .assert()
+            .success()
+            .stderr(predicates::str::contains(
+                "Access Policy: Threshold (2-of-3)",
+            ))
+            .stderr(predicates::str::contains("HybridKem: 2"))
+            .stderr(predicates::str::contains("Argon2idPassword: 1"))
+            .stderr(predicates::str::contains("bypass the HybridKem slot").not());
+
+        // Single credential fails
+        era_cmd()
+            .args([
+                "extract",
+                "--input",
+                arc_2of3.to_str().unwrap(),
+                "--output",
+                temp.path().join("single_fail").to_str().unwrap(),
+                "--password",
+                "quorum-strong-password-123",
+            ])
+            .assert()
+            .failure();
+
+        // Both {key0+key1} and {key1+password} succeed
+        let out_keys = temp.path().join("out_keys");
+        era_cmd()
+            .args([
+                "extract",
+                "--input",
+                arc_2of3.to_str().unwrap(),
+                "--output",
+                out_keys.to_str().unwrap(),
+                "--key",
+                privs[0].to_str().unwrap(),
+                "--key",
+                privs[1].to_str().unwrap(),
+            ])
+            .assert()
+            .success();
+        assert_eq!(
+            fs::read(out_keys.join("quorum.txt")).unwrap(),
+            b"2-of-3 mixed pq quorum"
+        );
+
+        let out_mixed = temp.path().join("out_mixed");
+        era_cmd()
+            .args([
+                "extract",
+                "--input",
+                arc_2of3.to_str().unwrap(),
+                "--output",
+                out_mixed.to_str().unwrap(),
+                "--key",
+                privs[1].to_str().unwrap(),
+                "--password",
+                "quorum-strong-password-123",
+            ])
+            .assert()
+            .success();
+        assert_eq!(
+            fs::read(out_mixed.join("quorum.txt")).unwrap(),
+            b"2-of-3 mixed pq quorum"
+        );
+
+        // 4 hybrid certs exceed fixed 4096B SuperHeader -> clean CLI failure, no orphan `.era`.
+        let orphan_path = temp.path().join("four_certs_overflow.era");
+        era_cmd()
+            .args([
+                "create",
+                input.to_str().unwrap(),
+                "--output",
+                orphan_path.to_str().unwrap(),
+                "--hybrid-certificate",
+                pubs[0].to_str().unwrap(),
+                "--hybrid-certificate",
+                pubs[1].to_str().unwrap(),
+                "--hybrid-certificate",
+                pubs[2].to_str().unwrap(),
+                "--hybrid-certificate",
+                pubs[3].to_str().unwrap(),
+                "--threshold",
+                "2",
+                "--shares",
+                "4",
+                "-e",
+                "none",
+            ])
+            .assert()
+            .failure();
+        assert!(
+            !orphan_path.exists(),
+            "oversized 4-hybrid-cert CLI create must not leave orphan volume file"
+        );
+    }
+}
