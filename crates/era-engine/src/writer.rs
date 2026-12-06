@@ -928,48 +928,8 @@ impl ArchiveWriterBuilder {
                 }
                 RecoveryStrategy::StartFresh => {
                     if output_preexisted {
-                        if let Some(base_filename) = self.output_path.file_name() {
-                            if let Ok(vol0_reader) =
-                                VolumeReader::<era_storage::LocalStorageReader>::open(
-                                    &backend,
-                                    Path::new(base_filename),
-                                )
-                                .await
-                            {
-                                let old_hdr = vol0_reader.header().clone();
-                                let old_id = old_hdr.archive_id();
-                                let old_total = usize::from(old_hdr.total_volumes());
-                                drop(vol0_reader);
-                                let scan_cap = old_total.max(1).saturating_add(2);
-                                for seq_idx in 1..scan_cap {
-                                    let Ok(seq) = u16::try_from(seq_idx) else {
-                                        break;
-                                    };
-                                    let sib_path = era_volume::volume_path(&self.output_path, seq);
-                                    let Some(sib_name) = sib_path.file_name() else {
-                                        continue;
-                                    };
-                                    let matches_old = match VolumeReader::<
-                                        era_storage::LocalStorageReader,
-                                    >::open(
-                                        &backend, Path::new(sib_name)
-                                    )
-                                    .await
-                                    {
-                                        Ok(sib_reader) => {
-                                            sib_reader.header().archive_id() == old_id
-                                                && sib_reader.header().volume_sequence() == seq
-                                        }
-                                        Err(_) => false,
-                                    };
-                                    if matches_old {
-                                        start_fresh_siblings_to_remove.push(sib_path);
-                                    } else if seq_idx >= old_total {
-                                        break;
-                                    }
-                                }
-                            }
-                        }
+                        start_fresh_siblings_to_remove =
+                            discover_start_fresh_siblings(&self.output_path).await?;
                     }
                     OsRng.fill_bytes(master_key.as_mut());
                 }
@@ -1097,6 +1057,13 @@ impl ArchiveWriterBuilder {
                 }
             }
         } else {
+            if output_preexisted
+                && self.recovery_options_explicit
+                && self.recovery_options.strategy == RecoveryStrategy::StartFresh
+            {
+                start_fresh_siblings_to_remove =
+                    discover_start_fresh_siblings(&self.output_path).await?;
+            }
             // Generate Master Key (DEK) for new archive
             OsRng.fill_bytes(master_key.as_mut());
         }
@@ -1372,6 +1339,14 @@ impl ArchiveWriterBuilder {
             volume_count.unwrap_or(1)
         };
 
+        if !(1..=era_common::ArchiveManifest::MAX_VOLUMES).contains(&resolved_volume_count) {
+            return Err(era_common::EraError::InvalidConfig(format!(
+                "volume count {} is outside the manifest limit (1..={})",
+                resolved_volume_count,
+                era_common::ArchiveManifest::MAX_VOLUMES
+            )));
+        }
+
         if enable_erasure {
             config.distribution.min_volumes = 1;
             config.distribution.target_volumes = resolved_volume_count;
@@ -1589,10 +1564,23 @@ impl ArchiveWriterBuilder {
             }
             pool
         } else {
-            for sib_path in start_fresh_siblings_to_remove {
-                let _ = tokio::fs::remove_file(&sib_path).await;
+            let pool =
+                VolumePool::create(backend.clone(), pool_config, active_header.clone()).await?;
+            // Delete stale siblings only after VolumePool::create succeeds, keeping any initial
+            // volumes (1..resolved_volume_count) freshly created/overwritten by this archive.
+            if !start_fresh_siblings_to_remove.is_empty() {
+                let newly_created_siblings: std::collections::HashSet<PathBuf> = (1
+                    ..resolved_volume_count)
+                    .filter_map(|idx| u16::try_from(idx).ok())
+                    .map(|seq| era_volume::volume_path(&self.output_path, seq))
+                    .collect();
+                for sib_path in start_fresh_siblings_to_remove {
+                    if !newly_created_siblings.contains(&sib_path) {
+                        let _ = tokio::fs::remove_file(&sib_path).await;
+                    }
+                }
             }
-            VolumePool::create(backend.clone(), pool_config, active_header.clone()).await?
+            pool
         };
 
         info!(
@@ -1716,7 +1704,9 @@ impl ArchiveWriterBuilder {
 /// ## Authentication Modes
 ///
 /// - **Password mode**: Traditional Argon2id key derivation (~50-300ms overhead)
-/// - **Certificate mode**: X25519 key exchange (~0.05ms overhead, ~1000x faster)
+/// - **Hybrid certificate mode (post-quantum default)**: X25519 + ML-KEM-768 key encapsulation
+/// - **Legacy certificate mode**: Classical X25519 key exchange (~0.05ms overhead)
+/// - **Threshold mode (`AccessPolicy::Threshold(T)`)**: Shamir secret sharing across distinct passwords, hybrid certificates, or mixed `HybridKem + Password` combinations
 pub struct ArchiveWriter {
     archive_id: ArchiveId,
     /// Output path for the archive
@@ -3216,6 +3206,22 @@ fn build_append_auth_providers(
         append_keypair,
         append_hybrid_keypair,
     )
+}
+
+async fn discover_start_fresh_siblings(output_path: &Path) -> Result<Vec<PathBuf>> {
+    let scan_path = output_path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        CheckpointManager::discover_archive_volumes_sync(&scan_path)
+            .into_iter()
+            .skip(1)
+            .collect()
+    })
+    .await
+    .map_err(|e| {
+        era_common::EraError::Io(std::io::Error::other(format!(
+            "Sibling volume discovery task failed: {e}"
+        )))
+    })
 }
 
 async fn recover_append_index_entries(

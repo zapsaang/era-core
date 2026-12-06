@@ -1281,3 +1281,244 @@ async fn test_append_hybrid_keypair_does_not_unlock_empty_password_slot() {
     ok_append.add_file(&file_b).await.unwrap();
     ok_append.finalize().await.unwrap();
 }
+
+#[tokio::test]
+async fn test_start_fresh_volume_count_exceeding_max_preserves_existing_sibling_volumes() {
+    use era_engine::auth::PasswordProvider;
+    use era_engine::RecoveryOptions;
+
+    let temp_dir = TempDir::new().unwrap();
+    let archive_path = temp_dir.path().join("max_vol_startfresh.era");
+    let big_file = temp_dir.path().join("big.bin");
+    let mut payload = vec![0u8; 1_572_864];
+    let mut rng_state: u64 = 0x517C_C1B7_2722_0A95;
+    for chunk in payload.chunks_mut(8) {
+        rng_state ^= rng_state << 13;
+        rng_state ^= rng_state >> 7;
+        rng_state ^= rng_state << 17;
+        let bytes = rng_state.to_le_bytes();
+        chunk.copy_from_slice(&bytes[..chunk.len()]);
+    }
+    fs::write(&big_file, &payload).unwrap();
+
+    let mut cfg = fast_test_config_no_ec();
+    cfg.compression.algorithm = era_common::CompressionAlgorithm::None;
+    cfg.erasure = None;
+
+    let mut writer = ArchiveWriterBuilder::new(&archive_path)
+        .password("preserve-1025")
+        .config(cfg.clone())
+        .enable_erasure(false)
+        .enable_cdc(false)
+        .enable_small_file_packing(false)
+        .max_volume_size(1_048_576)
+        .build()
+        .await
+        .unwrap();
+    writer.add_file(&big_file).await.unwrap();
+    writer.finalize().await.unwrap();
+
+    let sib_path = era_volume::volume_path(&archive_path, 1);
+    assert!(sib_path.exists(), "setup must produce sibling .001");
+
+    let res = ArchiveWriterBuilder::new(&archive_path)
+        .password("overwrite-1025")
+        .recovery_options(RecoveryOptions::start_fresh())
+        .enable_erasure(false)
+        .volume_count(1025)
+        .config(cfg)
+        .build()
+        .await;
+    assert!(
+        matches!(res, Err(EraError::InvalidConfig(_))),
+        "volume_count(1025) must fail with InvalidConfig"
+    );
+    assert!(
+        sib_path.exists(),
+        "StartFresh failing at volume_count > MAX_VOLUMES must NOT delete sibling .001"
+    );
+
+    let mut reader = ArchiveReader::open_with_providers(
+        &archive_path,
+        vec![Box::new(PasswordProvider::new("preserve-1025".to_string()))],
+    )
+    .await
+    .unwrap();
+    reader.load_catalog().await.unwrap();
+    let out_dir = temp_dir.path().join("extracted");
+    reader
+        .extract_all(&era_engine::ExtractOptions::new(&out_dir))
+        .await
+        .unwrap();
+    assert_eq!(fs::read(out_dir.join("big.bin")).unwrap(), payload);
+}
+
+#[tokio::test]
+async fn test_start_fresh_discovers_and_cleans_rotated_siblings_beyond_stale_vol0_total() {
+    use era_engine::RecoveryOptions;
+    use era_storage::LocalStorageBackend;
+    use era_volume::{VolumeReader, VolumeWriter};
+
+    let temp_dir = TempDir::new().unwrap();
+    let archive_path = temp_dir.path().join("stale_vol0_rot.era");
+    let cfg = fast_test_config_no_ec();
+
+    let mut initial = ArchiveWriterBuilder::new(&archive_path)
+        .password("rot-pw")
+        .config(cfg.clone())
+        .enable_erasure(false)
+        .enable_checkpoint(true)
+        .build()
+        .await
+        .unwrap();
+    initial.add_bytes("a.txt", b"initial").await.unwrap();
+    initial.finalize().await.unwrap();
+
+    // Plant 3 matching-archive_id siblings (.001, .002, .003) while vol0 still has total_volumes=1.
+    let backend = LocalStorageBackend::new(temp_dir.path());
+    let vol0 = VolumeReader::open(&backend, "stale_vol0_rot.era".as_ref())
+        .await
+        .unwrap();
+    let base_hdr = vol0.header().clone();
+    assert_eq!(base_hdr.total_volumes(), 1);
+    drop(vol0);
+
+    let mut siblings = Vec::new();
+    for seq in 1u16..=3 {
+        let mut hdr = base_hdr.clone();
+        hdr.set_volume_sequence(seq);
+        hdr.set_total_volumes(seq + 1);
+        let sib = era_volume::volume_path(&archive_path, seq);
+        let sib_name = sib.file_name().unwrap().to_str().unwrap().to_string();
+        let w = VolumeWriter::create(&backend, sib_name.as_ref(), hdr)
+            .await
+            .unwrap();
+        w.finalize().await.unwrap();
+        assert!(sib.exists());
+        siblings.push(sib);
+    }
+
+    let mut fresh = ArchiveWriterBuilder::new(&archive_path)
+        .password("rot-pw-new")
+        .config(cfg)
+        .enable_erasure(false)
+        .recovery_options(RecoveryOptions::start_fresh())
+        .build()
+        .await
+        .unwrap();
+    fresh.add_bytes("b.txt", b"fresh").await.unwrap();
+    fresh.finalize().await.unwrap();
+
+    for (idx, sib) in siblings.iter().enumerate() {
+        assert!(
+            !sib.exists(),
+            "StartFresh must remove rotated sibling .00{} even when vol0 total_volumes is stale",
+            idx + 1
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_start_fresh_with_explicit_checkpoint_disabled_still_cleans_stale_siblings() {
+    use era_engine::RecoveryOptions;
+    use era_storage::LocalStorageBackend;
+    use era_volume::{VolumeReader, VolumeWriter};
+
+    let temp_dir = TempDir::new().unwrap();
+    let archive_path = temp_dir.path().join("no_ckpt_startfresh.era");
+    let cfg = fast_test_config_no_ec();
+
+    let mut initial = ArchiveWriterBuilder::new(&archive_path)
+        .password("init-pw")
+        .config(cfg.clone())
+        .enable_erasure(false)
+        .build()
+        .await
+        .unwrap();
+    initial.add_bytes("a.txt", b"initial").await.unwrap();
+    initial.finalize().await.unwrap();
+
+    let backend = LocalStorageBackend::new(temp_dir.path());
+    let vol0 = VolumeReader::open(&backend, "no_ckpt_startfresh.era".as_ref())
+        .await
+        .unwrap();
+    let mut sib_hdr = vol0.header().clone();
+    drop(vol0);
+    sib_hdr.set_volume_sequence(1);
+    sib_hdr.set_total_volumes(2);
+    let sib = era_volume::volume_path(&archive_path, 1);
+    let sib_name = sib.file_name().unwrap().to_str().unwrap().to_string();
+    VolumeWriter::create(&backend, sib_name.as_ref(), sib_hdr)
+        .await
+        .unwrap()
+        .finalize()
+        .await
+        .unwrap();
+    assert!(sib.exists());
+
+    let mut fresh = ArchiveWriterBuilder::new(&archive_path)
+        .password("new-pw")
+        .config(cfg)
+        .enable_erasure(false)
+        .recovery_options(RecoveryOptions::start_fresh())
+        .enable_checkpoint(false)
+        .build()
+        .await
+        .unwrap();
+    fresh.add_bytes("b.txt", b"new").await.unwrap();
+    fresh.finalize().await.unwrap();
+
+    assert!(
+        !sib.exists(),
+        "explicit RecoveryOptions::start_fresh() with enable_checkpoint(false) must still remove stale sibling .001"
+    );
+}
+
+#[tokio::test]
+async fn test_resume_rejects_stray_additional_credentials() {
+    use era_engine::RecoveryOptions;
+
+    let temp_dir = TempDir::new().unwrap();
+    let archive_path = temp_dir.path().join("resume_stray.era");
+    let kp = era_engine::HybridKeyPair::generate();
+    let cfg = fast_test_config_no_ec();
+
+    let mut initial = ArchiveWriterBuilder::new(&archive_path)
+        .password("resume-pw")
+        .config(cfg.clone())
+        .enable_erasure(false)
+        .enable_checkpoint(true)
+        .build()
+        .await
+        .unwrap();
+    initial
+        .add_bytes("chunk.bin", b"checkpointed payload")
+        .await
+        .unwrap();
+    initial.commit_checkpoint().await.unwrap();
+    drop(initial);
+
+    let res_cert = ArchiveWriterBuilder::new(&archive_path)
+        .password("resume-pw")
+        .add_hybrid_certificate(kp.certificate())
+        .recovery_options(RecoveryOptions::resume())
+        .config(cfg.clone())
+        .build()
+        .await;
+    assert!(
+        matches!(res_cert, Err(EraError::InvalidConfig(_))),
+        "Resume with stray add_hybrid_certificate must fail with InvalidConfig"
+    );
+
+    let res_pw = ArchiveWriterBuilder::new(&archive_path)
+        .password("resume-pw")
+        .add_password("stray-pw")
+        .recovery_options(RecoveryOptions::resume())
+        .config(cfg)
+        .build()
+        .await;
+    assert!(
+        matches!(res_pw, Err(EraError::InvalidConfig(_))),
+        "AnyOfN Resume with stray add_password must fail with InvalidConfig"
+    );
+}
