@@ -19,8 +19,7 @@ bytes = { workspace = true }
 time = { workspace = true }
 zeroize = { version = "1.8", features = ["derive"] }
 x25519-dalek = { version = "2.0", features = ["static_secrets"] }
-pqcrypto-mlkem = { workspace = true }
-pqcrypto-traits = { workspace = true }
+fips203 = { workspace = true }
 serde = { workspace = true }
 hex = { workspace = true }
 pem = { workspace = true }

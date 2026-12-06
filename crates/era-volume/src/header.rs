@@ -34,7 +34,7 @@ pub const MAX_RECIPIENTS: usize = 256;
 pub const DATA_REGION_START: u64 = (HEADER_SIZE + crate::footer::BACKUP_FOOTER_GAP) as u64; // 4224
 
 /// Maximum allowed size for any single recipient field (params, encrypted_master_key).
-/// Kyber-768 ciphertext is ~1088 bytes; Argon2id params ~32 bytes.
+/// ML-KEM-768 ciphertext is 1088 bytes (hybrid params 1120 bytes); Argon2id params ~32 bytes.
 /// 4 KiB is generous headroom for any current or near-future KEM.
 const MAX_RECIPIENT_FIELD_SIZE: usize = 4096;
 
@@ -126,7 +126,7 @@ pub enum RecipientType {
     X25519PubKey,
     /// Hardware token: FIDO2 HMAC-secret extension derives the Master Key.
     Fido2Hmac,
-    /// Post-quantum public-key: X25519 + Kyber-768 hybrid KEM encapsulates the Master Key.
+    /// Post-quantum public-key: X25519 + ML-KEM-768 hybrid KEM encapsulates the Master Key.
     HybridKem,
 }
 

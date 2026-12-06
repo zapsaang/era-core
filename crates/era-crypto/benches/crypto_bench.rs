@@ -257,7 +257,7 @@ fn bench_key_exchange_vs_argon2(c: &mut Criterion) {
     group.finish();
 }
 
-/// Benchmark Hybrid KEM (X25519 + Kyber-768) operations
+/// Benchmark Hybrid KEM (X25519 + ML-KEM-768) operations
 ///
 /// This measures the performance overhead of post-quantum cryptography:
 /// - Keypair generation: ~2-5ms expected
@@ -268,7 +268,7 @@ fn bench_hybrid_kem(c: &mut Criterion) {
 
     let mut group = c.benchmark_group("hybrid_kem");
 
-    // Keypair generation (includes both X25519 and Kyber-768)
+    // Keypair generation (includes both X25519 and ML-KEM-768)
     group.bench_function("keypair_generation", |b| b.iter(generate_keypair));
 
     // Prepare test data for encapsulation/decapsulation

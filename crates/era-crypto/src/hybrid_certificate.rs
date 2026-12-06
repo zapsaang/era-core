@@ -89,8 +89,6 @@ impl HybridKeyPair {
 
     /// Create a keypair from separate secret and public key byte slices.
     pub fn from_secret_and_public_bytes(secret_bytes: &[u8], public_bytes: &[u8]) -> Result<Self> {
-        use pqcrypto_mlkem::mlkem768;
-        use pqcrypto_traits::kem::{PublicKey as _, SecretKey as _, SharedSecret as _};
         use subtle::ConstantTimeEq;
         use x25519_dalek::PublicKey as X25519PublicKey;
 
@@ -109,19 +107,17 @@ impl HybridKeyPair {
             ));
         }
 
-        // Verify ML-KEM-768 embedded public key and run an encap/decap check
-        // so corrupted H(ek) or mismatched dk_PKE cannot sneak through.
-        if !bool::from(secret_key.kyber_bytes[1152..2336].ct_eq(public_key.kyber.as_bytes())) {
+        // Verify ML-KEM-768 embedded public key matches `public_bytes[32..]` and run
+        // a hybrid_kem encapsulate/decapsulate consistency check (reusing ZeroizeOnDrop
+        // AeadKey buffers without bypassing hybrid_kem encapsulation boundaries).
+        if !bool::from(secret_bytes[1184..2368].ct_eq(&public_bytes[32..])) {
             return Err(era_common::EraError::InvalidKey(
                 "Hybrid ML-KEM public key does not match secret key".into(),
             ));
         }
-        let kyber_sk = mlkem768::SecretKey::from_bytes(&*secret_key.kyber_bytes).map_err(|e| {
-            era_common::EraError::InvalidKey(format!("Invalid ML-KEM secret key: {e}"))
-        })?;
-        let (ss_enc, ct) = mlkem768::encapsulate(&public_key.kyber);
-        let ss_dec = mlkem768::decapsulate(&ct, &kyber_sk);
-        if !bool::from(ss_enc.as_bytes().ct_eq(ss_dec.as_bytes())) {
+        let (ct, enc_key) = hybrid_kem::encapsulate(&public_key)?;
+        let dec_key = hybrid_kem::decapsulate(&secret_key, &public_key, &ct)?;
+        if !bool::from(enc_key.as_bytes().ct_eq(dec_key.as_bytes())) {
             return Err(era_common::EraError::InvalidKey(
                 "Hybrid ML-KEM keypair failed consistency verification".into(),
             ));

@@ -6,7 +6,7 @@
 
 ### Foundation (L0)
 - **era-common**: EraError, Result, protobuf codegen, config types. Bottom of stack — everything depends on this.
-- **era-crypto**: XChaCha20-Poly1305, ML-KEM-768 (Kyber-768), HKDF, Argon2id, SecureBuffer, Shamir. All key material lives here.
+- **era-crypto**: XChaCha20-Poly1305, ML-KEM-768 (`fips203 0.5`), HKDF, Argon2id, SecureBuffer, Shamir. All key material lives here.
 
 ### Abstraction (L1)
 - **era-storage**: `StorageBackend` trait + `LocalStorageBackend`, `MemoryStorageBackend`. All I/O is async.
