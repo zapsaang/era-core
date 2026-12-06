@@ -1127,3 +1127,157 @@ async fn test_threshold_rejects_implicit_default_empty_password() {
     );
     assert!(!archive_path.exists());
 }
+
+#[tokio::test]
+async fn test_start_fresh_invalid_threshold_preserves_existing_sibling_volumes() {
+    use era_engine::auth::PasswordProvider;
+    use era_engine::{AuthMode, RecoveryOptions};
+
+    let temp_dir = TempDir::new().unwrap();
+    let archive_path = temp_dir.path().join("multi_vol_startfresh.era");
+    let big_file = temp_dir.path().join("big.bin");
+    // 1.5 MiB xorshift64 payload forces volume rotation once max_volume_size is 1 MiB.
+    let mut payload = vec![0u8; 1_572_864];
+    let mut rng_state: u64 = 0x9E37_79B9_7F4A_7C15;
+    for chunk in payload.chunks_mut(8) {
+        rng_state ^= rng_state << 13;
+        rng_state ^= rng_state >> 7;
+        rng_state ^= rng_state << 17;
+        let bytes = rng_state.to_le_bytes();
+        chunk.copy_from_slice(&bytes[..chunk.len()]);
+    }
+    fs::write(&big_file, &payload).unwrap();
+
+    let mut cfg = fast_test_config_no_ec();
+    cfg.compression.algorithm = era_common::CompressionAlgorithm::None;
+    cfg.erasure = None;
+
+    let mut writer = ArchiveWriterBuilder::new(&archive_path)
+        .password("preserve-secret")
+        .config(cfg.clone())
+        .enable_erasure(false)
+        .enable_cdc(false)
+        .enable_small_file_packing(false)
+        .max_volume_size(1_048_576)
+        .build()
+        .await
+        .unwrap();
+    writer.add_file(&big_file).await.unwrap();
+    writer.finalize().await.unwrap();
+
+    let sib_path = era_volume::volume_path(&archive_path, 1);
+    assert!(
+        sib_path.exists(),
+        "test setup must produce sibling volume .001"
+    );
+
+    // 1. StartFresh with invalid Threshold (missing primary auth) must fail AND preserve `.001`.
+    let res_invalid = ArchiveWriterBuilder::new(&archive_path)
+        .enable_checkpoint(true)
+        .recovery_options(RecoveryOptions::start_fresh())
+        .access_policy(era_volume::AccessPolicy::Threshold(2))
+        .config(cfg.clone())
+        .build()
+        .await;
+    assert!(
+        matches!(res_invalid, Err(EraError::InvalidConfig(_))),
+        "StartFresh with invalid threshold config must return InvalidConfig"
+    );
+    assert!(
+        sib_path.exists(),
+        "StartFresh validation failure must NOT delete existing sibling volume .001"
+    );
+
+    // 2. StartFresh with oversized 4-hybrid-cert header must fail preflight AND preserve `.001`.
+    let kps: Vec<_> = (0..4)
+        .map(|_| era_engine::HybridKeyPair::generate())
+        .collect();
+    let res_oversized = ArchiveWriterBuilder::new(&archive_path)
+        .enable_checkpoint(true)
+        .recovery_options(RecoveryOptions::start_fresh())
+        .auth_mode(AuthMode::HybridKemCertificate(kps[0].certificate()))
+        .add_hybrid_certificate(kps[1].certificate())
+        .add_hybrid_certificate(kps[2].certificate())
+        .add_hybrid_certificate(kps[3].certificate())
+        .access_policy(era_volume::AccessPolicy::Threshold(2))
+        .config(cfg)
+        .build()
+        .await;
+    assert!(
+        matches!(res_oversized, Err(EraError::Serialization(_))),
+        "StartFresh with oversized 4-hybrid-cert header must return Serialization"
+    );
+    assert!(
+        sib_path.exists(),
+        "StartFresh oversized header failure must NOT delete existing sibling volume .001"
+    );
+
+    // Original archive must still be completely readable.
+    let mut reader = ArchiveReader::open_with_providers(
+        &archive_path,
+        vec![Box::new(PasswordProvider::new(
+            "preserve-secret".to_string(),
+        ))],
+    )
+    .await
+    .expect("existing multi-volume archive must remain intact after failed StartFresh");
+    reader.load_catalog().await.unwrap();
+    let extract_dir = temp_dir.path().join("extracted");
+    reader
+        .extract_all(&era_engine::ExtractOptions::new(&extract_dir))
+        .await
+        .unwrap();
+    assert_eq!(fs::read(extract_dir.join("big.bin")).unwrap(), payload);
+}
+
+#[tokio::test]
+async fn test_append_hybrid_keypair_does_not_unlock_empty_password_slot() {
+    use era_engine::AuthMode;
+
+    let temp_dir = TempDir::new().unwrap();
+    let archive_path = temp_dir.path().join("empty_pw_slot_append.era");
+    let file_a = temp_dir.path().join("a.txt");
+    fs::write(&file_a, b"initial data").unwrap();
+
+    let real_kp = era_engine::HybridKeyPair::generate();
+    let wrong_kp = era_engine::HybridKeyPair::generate();
+
+    // Archive has AnyOfN: HybridKem(real_kp) OR Argon2idPassword("").
+    let mut writer = ArchiveWriterBuilder::new(&archive_path)
+        .auth_mode(AuthMode::HybridKemWithPassword {
+            password: zeroize::Zeroizing::new(String::new()),
+            certificate: real_kp.certificate(),
+        })
+        .config(fast_test_config_no_ec())
+        .build()
+        .await
+        .unwrap();
+    writer.add_file(&file_a).await.unwrap();
+    writer.finalize().await.unwrap();
+
+    // Appending with wrong hybrid keypair and NO explicit password setter must fail,
+    // NOT implicitly authenticate via AuthMode::default() empty password.
+    let res = ArchiveWriterBuilder::new(&archive_path)
+        .append_existing(true)
+        .append_hybrid_keypair(wrong_kp)
+        .config(fast_test_config_no_ec())
+        .build()
+        .await;
+    assert!(
+        res.is_err(),
+        "append_hybrid_keypair with wrong key must NOT unlock an empty-password slot implicitly"
+    );
+
+    // Explicitly passing .password("") still succeeds if caller actually provided it.
+    let mut ok_append = ArchiveWriterBuilder::new(&archive_path)
+        .append_existing(true)
+        .password("")
+        .config(fast_test_config_no_ec())
+        .build()
+        .await
+        .expect("explicit .password(\"\") must still unlock the empty-password slot");
+    let file_b = temp_dir.path().join("b.txt");
+    fs::write(&file_b, b"appended").unwrap();
+    ok_append.add_file(&file_b).await.unwrap();
+    ok_append.finalize().await.unwrap();
+}

@@ -12,7 +12,9 @@
 //! ## Authentication Modes
 //!
 //! - **Password mode**: Traditional Argon2id key derivation (~50-300ms overhead)
-//! - **Certificate mode**: X25519 key exchange (~0.05ms overhead, ~1000x faster)
+//! - **Hybrid certificate mode (post-quantum default)**: X25519 + ML-KEM-768 key encapsulation
+//! - **Legacy certificate mode**: Classical X25519 key exchange (~0.05ms overhead)
+//! - **Threshold mode (`AccessPolicy::Threshold(T)`)**: Shamir secret sharing across distinct passwords, hybrid certificates, or mixed `HybridKem + Password` combinations (legacy X25519 barred)
 
 mod checkpoint_append;
 
@@ -533,8 +535,10 @@ impl ArchiveWriterBuilder {
 
     /// Set the access policy for multi-party decryption.
     ///
-    /// Use `AccessPolicy::Threshold(t)` to require `t` passwords to unlock.
-    /// Each password encrypts a Shamir share of the MK, not the full MK.
+    /// Use `AccessPolicy::Threshold(t)` to require `t` credentials (passwords, hybrid
+    /// certificates, or a mixed combination of both) to unlock. Each credential encrypts
+    /// a distinct Shamir share of the Master Key rather than the full Master Key; for
+    /// mixed archives, keep password count `< t` so every valid quorum requires a `HybridKem` slot.
     pub fn access_policy(mut self, policy: era_volume::AccessPolicy) -> Self {
         self.access_policy = policy;
         self
@@ -579,14 +583,16 @@ impl ArchiveWriterBuilder {
         let output_dir = self.output_path.parent().unwrap_or(Path::new("."));
         let backend = LocalStorageBackend::new(output_dir);
 
-        let password_to_validate = match &self.auth_mode {
-            AuthMode::Password(password) => Some(password.as_str()),
-            AuthMode::Hybrid { password, .. } => Some(password.as_str()),
-            AuthMode::HybridKemWithPassword { password, .. } => Some(password.as_str()),
-            AuthMode::Certificate(_) | AuthMode::HybridKemCertificate(_) => None,
-        };
-        if let Some(password) = password_to_validate {
-            validate_builder_password(password, "primary")?;
+        if self.auth_mode_explicit {
+            let password_to_validate = match &self.auth_mode {
+                AuthMode::Password(password) => Some(password.as_str()),
+                AuthMode::Hybrid { password, .. } => Some(password.as_str()),
+                AuthMode::HybridKemWithPassword { password, .. } => Some(password.as_str()),
+                AuthMode::Certificate(_) | AuthMode::HybridKemCertificate(_) => None,
+            };
+            if let Some(password) = password_to_validate {
+                validate_builder_password(password, "primary")?;
+            }
         }
         for (idx, extra_pw) in self.additional_passwords.iter().enumerate() {
             validate_builder_password(extra_pw.as_str(), &format!("additional #{idx}"))?;
@@ -601,6 +607,7 @@ impl ArchiveWriterBuilder {
         let mut append_catalog: Option<Catalog> = None;
         let mut existing_manifest: Option<ArchiveManifest> = None;
         let mut key_encapsulation: Option<KeyEncapsulation> = None;
+        let mut start_fresh_siblings_to_remove: Vec<PathBuf> = Vec::new();
 
         // Extract Copy fields before moving config to avoid clone
         let config_erasure = self.config.erasure;
@@ -718,6 +725,7 @@ impl ArchiveWriterBuilder {
             // 3. Unlock and recover authoritative metadata via ArchiveReader
             let providers = build_append_auth_providers(
                 &self.auth_mode,
+                self.auth_mode_explicit,
                 self.append_keypair.as_ref(),
                 self.append_hybrid_keypair.as_ref(),
             )?;
@@ -955,7 +963,7 @@ impl ArchiveWriterBuilder {
                                         Err(_) => false,
                                     };
                                     if matches_old {
-                                        let _ = tokio::fs::remove_file(&sib_path).await;
+                                        start_fresh_siblings_to_remove.push(sib_path);
                                     } else if seq_idx >= old_total {
                                         break;
                                     }
@@ -1029,6 +1037,7 @@ impl ArchiveWriterBuilder {
 
                         let providers = build_unlock_auth_providers(
                             &self.auth_mode,
+                            self.auth_mode_explicit,
                             &self.additional_passwords,
                             self.append_keypair.as_ref(),
                             self.append_hybrid_keypair.as_ref(),
@@ -1116,6 +1125,12 @@ impl ArchiveWriterBuilder {
                             "Additional passwords or hybrid certificates require AccessPolicy::Threshold(t)"
                                 .into(),
                         ));
+                    }
+
+                    if !self.auth_mode_explicit {
+                        if let AuthMode::Password(pwd) = &self.auth_mode {
+                            validate_builder_password(pwd.as_str(), "primary")?;
+                        }
                     }
 
                     let maybe_pwd = match &self.auth_mode {
@@ -1574,6 +1589,9 @@ impl ArchiveWriterBuilder {
             }
             pool
         } else {
+            for sib_path in start_fresh_siblings_to_remove {
+                let _ = tokio::fs::remove_file(&sib_path).await;
+            }
             VolumePool::create(backend.clone(), pool_config, active_header.clone()).await?
         };
 
@@ -3150,18 +3168,22 @@ async fn wrap_password_recipient_slot(
 
 fn build_unlock_auth_providers(
     auth_mode: &AuthMode,
+    auth_mode_explicit: bool,
     additional_passwords: &[Zeroizing<String>],
     append_keypair: Option<&EraKeyPair>,
     append_hybrid_keypair: Option<&HybridKeyPair>,
 ) -> Result<Vec<Box<dyn AuthProvider>>> {
     let mut providers: Vec<Box<dyn AuthProvider>> = Vec::new();
-    match auth_mode {
-        AuthMode::Password(pwd)
-        | AuthMode::Hybrid { password: pwd, .. }
-        | AuthMode::HybridKemWithPassword { password: pwd, .. } => {
-            providers.push(Box::new(PasswordProvider::new(pwd.as_str().to_string())));
+    // Do not inject AuthMode::default() ("") when the caller only supplied append keypair(s).
+    if auth_mode_explicit || !matches!(auth_mode, AuthMode::Password(_)) {
+        match auth_mode {
+            AuthMode::Password(pwd)
+            | AuthMode::Hybrid { password: pwd, .. }
+            | AuthMode::HybridKemWithPassword { password: pwd, .. } => {
+                providers.push(Box::new(PasswordProvider::new(pwd.as_str().to_string())));
+            }
+            AuthMode::Certificate(_) | AuthMode::HybridKemCertificate(_) => {}
         }
-        AuthMode::Certificate(_) | AuthMode::HybridKemCertificate(_) => {}
     }
     for extra in additional_passwords {
         providers.push(Box::new(PasswordProvider::new(extra.as_str().to_string())));
@@ -3183,10 +3205,17 @@ fn build_unlock_auth_providers(
 
 fn build_append_auth_providers(
     auth_mode: &AuthMode,
+    auth_mode_explicit: bool,
     append_keypair: Option<&EraKeyPair>,
     append_hybrid_keypair: Option<&HybridKeyPair>,
 ) -> Result<Vec<Box<dyn AuthProvider>>> {
-    build_unlock_auth_providers(auth_mode, &[], append_keypair, append_hybrid_keypair)
+    build_unlock_auth_providers(
+        auth_mode,
+        auth_mode_explicit,
+        &[],
+        append_keypair,
+        append_hybrid_keypair,
+    )
 }
 
 async fn recover_append_index_entries(
