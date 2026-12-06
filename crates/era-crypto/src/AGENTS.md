@@ -11,7 +11,7 @@ Security primitives — all cryptographic operations and secure memory for the 3
 | `aead.rs` | 668 | `AeadCipher` XChaCha20-Poly1305. Nonces are derived deterministically (BLAKE3 `ERA-NONCE-V2` over nonce_context/block_id/volume_index); `nonce_context` MUST be unique per archive — hard rule. |
 | `aead_context.rs` | 478 | Context-bound AEAD: AAD = archive_id ‖ epoch_id ‖ block_type ‖ volume_index ‖ block_id. |
 | `certificate.rs` | 720 | Legacy X25519 certificate key exchange. PEM I/O, key encapsulation/decapsulation, timestamp validation. |
-| `hybrid_kem.rs` | 549 | Hybrid KEM encapsulation/decapsulation combining X25519 and pure-Rust FIPS 203 `ML-KEM-768` (`fips203 0.5`). |
+| `hybrid_kem.rs` | 588 | Hybrid KEM encapsulation/decapsulation combining X25519 and pure-Rust FIPS 203 `ML-KEM-768` (`fips203 0.5`). |
 | `hybrid_certificate.rs` | 246 | Post-quantum hybrid certificate (X25519 + ML-KEM-768) with PEM I/O, reusing `hybrid_kem`. |
 | `pem_support.rs` | 1026 | PEM loading/export for X25519 and hybrid keypairs. |
 | `secure_memory.rs` | 786 | `SecureBuffer<N>`: mlock + Zeroize on Drop. Page-level refcounted mlock, core dump prevention (prctl/ptrace). ONLY unsafe site in workspace src. |

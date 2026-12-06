@@ -259,7 +259,7 @@ fn bench_key_exchange_vs_argon2(c: &mut Criterion) {
 
 /// Benchmark Hybrid KEM (X25519 + ML-KEM-768) operations
 ///
-/// Measured host x86_64 medians with pure-Rust `fips203 0.5.0`
+/// Measured host x86_64 Criterion slope estimates with pure-Rust `fips203 0.5.0`
 /// (vs pre-migration AVX2 `pqcrypto-mlkem 0.1.1`: 26.8 / 70.6 / 57.3 / 128.4 µs):
 /// - Keypair generation: ~71.6 µs
 /// - Encapsulation: ~117.2 µs
