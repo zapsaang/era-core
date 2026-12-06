@@ -6339,3 +6339,335 @@ mod keygen_tests {
             .stderr(predicates::str::contains("passphrase required"));
     }
 }
+
+// ===========================================================================
+// 11: MIXED THRESHOLD, ANYOFN WARNINGS, AND INFO POLICY OBSERVABILITY
+// ===========================================================================
+
+mod mixed_threshold_and_policy_tests {
+    use super::*;
+
+    #[test]
+    fn test_cli_mixed_threshold_hybrid_cert_and_password_e2e() {
+        let temp = TempDir::new().unwrap();
+        let input = create_test_file(temp.path(), "mixed.txt", b"cli mixed threshold 2-of-2");
+        let priv_path = temp.path().join("holder_key");
+        let pub_path = temp.path().join("holder_key.pub");
+        let archive = temp.path().join("mixed_2of2.era");
+
+        era_cmd()
+            .args(["keygen", "-f", priv_path.to_str().unwrap()])
+            .env("ERA_KEY_PASSPHRASE", "key-secret")
+            .assert()
+            .success();
+
+        era_cmd()
+            .args([
+                "create",
+                input.to_str().unwrap(),
+                "--output",
+                archive.to_str().unwrap(),
+                "--hybrid-certificate",
+                pub_path.to_str().unwrap(),
+                "--password",
+                "archive-secret",
+                "--threshold",
+                "2",
+                "--shares",
+                "2",
+                "-e",
+                "none",
+            ])
+            .assert()
+            .success();
+
+        // Key alone must fail
+        era_cmd()
+            .args([
+                "extract",
+                "--input",
+                archive.to_str().unwrap(),
+                "--output",
+                temp.path().join("out_key_only").to_str().unwrap(),
+                "--key",
+                priv_path.to_str().unwrap(),
+                "--key-passphrase",
+                "key-secret",
+            ])
+            .assert()
+            .failure();
+
+        // Password alone must fail
+        era_cmd()
+            .args([
+                "extract",
+                "--input",
+                archive.to_str().unwrap(),
+                "--output",
+                temp.path().join("out_pw_only").to_str().unwrap(),
+                "--password",
+                "archive-secret",
+            ])
+            .assert()
+            .failure();
+
+        // --key + --password without --key-passphrase falls back to archive password and must
+        // explain --key-passphrase / ERA_KEY_PASSPHRASE clearly on non-TTY failure.
+        era_cmd()
+            .args([
+                "extract",
+                "--input",
+                archive.to_str().unwrap(),
+                "--output",
+                temp.path().join("out_fallback_fail").to_str().unwrap(),
+                "--key",
+                priv_path.to_str().unwrap(),
+                "--password",
+                "archive-secret",
+            ])
+            .env_remove("ERA_KEY_PASSPHRASE")
+            .assert()
+            .failure()
+            .stderr(predicates::str::contains("--key-passphrase"))
+            .stderr(predicates::str::contains("ERA_KEY_PASSPHRASE"));
+
+        // Full unlock with --key + --key-passphrase + --password succeeds
+        let out_ok = temp.path().join("out_ok");
+        era_cmd()
+            .args([
+                "extract",
+                "--input",
+                archive.to_str().unwrap(),
+                "--output",
+                out_ok.to_str().unwrap(),
+                "--key",
+                priv_path.to_str().unwrap(),
+                "--key-passphrase",
+                "key-secret",
+                "--password",
+                "archive-secret",
+            ])
+            .assert()
+            .success();
+        assert_eq!(
+            fs::read(out_ok.join("mixed.txt")).unwrap(),
+            b"cli mixed threshold 2-of-2"
+        );
+
+        // Repack AnyOfN (hybrid cert + password) -> upgrade to mixed Threshold(2)
+        let anyofn_src = temp.path().join("anyofn_src.era");
+        let repacked_mixed = temp.path().join("repacked_mixed.era");
+        era_cmd()
+            .args([
+                "create",
+                input.to_str().unwrap(),
+                "--output",
+                anyofn_src.to_str().unwrap(),
+                "--hybrid-certificate",
+                pub_path.to_str().unwrap(),
+                "--password",
+                "archive-secret",
+                "-e",
+                "none",
+            ])
+            .assert()
+            .success();
+
+        era_cmd()
+            .args([
+                "repack",
+                "--input",
+                anyofn_src.to_str().unwrap(),
+                "--output",
+                repacked_mixed.to_str().unwrap(),
+                "--password",
+                "archive-secret",
+                "--hybrid-certificate",
+                pub_path.to_str().unwrap(),
+                "--dest-password",
+                "archive-secret",
+                "--threshold",
+                "2",
+                "--shares",
+                "2",
+                "-e",
+                "none",
+            ])
+            .assert()
+            .success();
+
+        // Upgraded repacked archive must reject single-password extraction
+        era_cmd()
+            .args([
+                "extract",
+                "--input",
+                repacked_mixed.to_str().unwrap(),
+                "--output",
+                temp.path().join("out_repack_pw_only").to_str().unwrap(),
+                "--password",
+                "archive-secret",
+            ])
+            .assert()
+            .failure();
+
+        // And succeed with both credentials
+        let out_repack_ok = temp.path().join("out_repack_ok");
+        era_cmd()
+            .args([
+                "extract",
+                "--input",
+                repacked_mixed.to_str().unwrap(),
+                "--output",
+                out_repack_ok.to_str().unwrap(),
+                "--key",
+                priv_path.to_str().unwrap(),
+                "--key-passphrase",
+                "key-secret",
+                "--password",
+                "archive-secret",
+            ])
+            .assert()
+            .success();
+        assert_eq!(
+            fs::read(out_repack_ok.join("mixed.txt")).unwrap(),
+            b"cli mixed threshold 2-of-2"
+        );
+    }
+
+    #[test]
+    fn test_cli_anyofn_mixed_emits_weakest_link_warning_and_info_reports_policy() {
+        let temp = TempDir::new().unwrap();
+        let input = create_test_file(temp.path(), "policy.txt", b"policy observability");
+        let priv_path = temp.path().join("holder_key");
+        let pub_path = temp.path().join("holder_key.pub");
+
+        era_cmd()
+            .args([
+                "keygen",
+                "-f",
+                priv_path.to_str().unwrap(),
+                "--no-passphrase",
+            ])
+            .assert()
+            .success();
+
+        // 1. AnyOfN (hybrid cert + short password) must succeed with weakest-link & short-pw warnings
+        let anyofn_archive = temp.path().join("anyofn_mixed.era");
+        era_cmd()
+            .args([
+                "create",
+                input.to_str().unwrap(),
+                "--output",
+                anyofn_archive.to_str().unwrap(),
+                "--hybrid-certificate",
+                pub_path.to_str().unwrap(),
+                "--password",
+                "secret",
+                "-e",
+                "none",
+            ])
+            .assert()
+            .success()
+            .stderr(predicates::str::contains("WARN"))
+            .stderr(predicates::str::contains("AnyOfN"))
+            .stderr(predicates::str::contains("--threshold 2 --shares 2"));
+
+        era_cmd()
+            .args([
+                "info",
+                anyofn_archive.to_str().unwrap(),
+                "--password",
+                "secret",
+            ])
+            .assert()
+            .success()
+            .stderr(predicates::str::contains("Access Policy: AnyOfN"))
+            .stderr(predicates::str::contains("HybridKem: 1"))
+            .stderr(predicates::str::contains("Argon2idPassword: 1"))
+            .stderr(predicates::str::contains("WARN"));
+
+        // 2. Mixed 2-of-2 threshold (P=1 < T=2) reports Threshold (2-of-2) without weakest-link warning
+        let threshold_2of2 = temp.path().join("mixed_2of2.era");
+        era_cmd()
+            .args([
+                "create",
+                input.to_str().unwrap(),
+                "--output",
+                threshold_2of2.to_str().unwrap(),
+                "--hybrid-certificate",
+                pub_path.to_str().unwrap(),
+                "--password",
+                "long-strong-threshold-passphrase",
+                "--threshold",
+                "2",
+                "--shares",
+                "2",
+                "-e",
+                "none",
+            ])
+            .assert()
+            .success();
+
+        era_cmd()
+            .args([
+                "info",
+                threshold_2of2.to_str().unwrap(),
+                "--key",
+                priv_path.to_str().unwrap(),
+                "--password",
+                "long-strong-threshold-passphrase",
+            ])
+            .assert()
+            .success()
+            .stderr(predicates::str::contains(
+                "Access Policy: Threshold (2-of-2)",
+            ))
+            .stderr(predicates::str::contains("HybridKem: 1"))
+            .stderr(predicates::str::contains("Argon2idPassword: 1"))
+            .stderr(predicates::str::contains("WARN").not());
+
+        // 3. Mixed 2-of-3 with P=2 >= T=2 triggers P >= T bypass warning in both create and info
+        let threshold_2of3_weak = temp.path().join("mixed_2of3_weak.era");
+        era_cmd()
+            .args([
+                "create",
+                input.to_str().unwrap(),
+                "--output",
+                threshold_2of3_weak.to_str().unwrap(),
+                "--hybrid-certificate",
+                pub_path.to_str().unwrap(),
+                "--password",
+                "password-one-1234",
+                "--password",
+                "password-two-5678",
+                "--threshold",
+                "2",
+                "--shares",
+                "3",
+                "-e",
+                "none",
+            ])
+            .assert()
+            .success()
+            .stderr(predicates::str::contains("WARN"))
+            .stderr(predicates::str::contains("threshold"));
+
+        era_cmd()
+            .args([
+                "info",
+                threshold_2of3_weak.to_str().unwrap(),
+                "--password",
+                "password-one-1234",
+                "--password",
+                "password-two-5678",
+            ])
+            .assert()
+            .success()
+            .stderr(predicates::str::contains(
+                "Access Policy: Threshold (2-of-3)",
+            ))
+            .stderr(predicates::str::contains("HybridKem: 1"))
+            .stderr(predicates::str::contains("Argon2idPassword: 2"))
+            .stderr(predicates::str::contains("WARN"));
+    }
+}

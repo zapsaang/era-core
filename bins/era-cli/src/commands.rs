@@ -278,38 +278,71 @@ fn prompt_for_confirm(prompt: &str) -> Result<bool> {
 /// Environment variable consulted for private-key passphrases (keygen and `--key` loading).
 pub const KEY_PASSPHRASE_ENV: &str = "ERA_KEY_PASSPHRASE";
 
+/// How the key decryption passphrase was resolved before opening private-key PEMs.
+enum KeyPassphraseChoice {
+    /// Explicitly supplied via `--key-passphrase` or `ERA_KEY_PASSPHRASE`.
+    Explicit(Zeroizing<String>),
+    /// Implicit fallback to the first `--password` (legacy convenience when key and archive share a password).
+    FallbackFirstPassword(Zeroizing<String>),
+    /// No passphrase supplied upfront.
+    None,
+}
+
+impl KeyPassphraseChoice {
+    fn as_deref(&self) -> Option<&str> {
+        match self {
+            Self::Explicit(s) | Self::FallbackFirstPassword(s) => Some(s.as_str()),
+            Self::None => None,
+        }
+    }
+}
+
 /// Resolve the effective key passphrase: explicit `--key-passphrase` first,
-/// then `ERA_KEY_PASSPHRASE`, then the first `--password` (legacy behavior).
+/// then `ERA_KEY_PASSPHRASE`, then the first `--password` (legacy fallback).
 fn resolve_key_passphrase(
     explicit: Option<&str>,
     first_password: Option<&str>,
-) -> Option<zeroize::Zeroizing<String>> {
-    explicit
-        .map(|s| s.to_string())
-        .or_else(|| std::env::var(KEY_PASSPHRASE_ENV).ok())
-        .or_else(|| first_password.map(|s| s.to_string()))
-        .map(zeroize::Zeroizing::new)
+) -> KeyPassphraseChoice {
+    if let Some(s) = explicit {
+        return KeyPassphraseChoice::Explicit(zeroize::Zeroizing::new(s.to_string()));
+    }
+    if let Ok(s) = std::env::var(KEY_PASSPHRASE_ENV) {
+        return KeyPassphraseChoice::Explicit(zeroize::Zeroizing::new(s));
+    }
+    if let Some(s) = first_password {
+        return KeyPassphraseChoice::FallbackFirstPassword(zeroize::Zeroizing::new(s.to_string()));
+    }
+    KeyPassphraseChoice::None
 }
 
 /// Load private keys from PEM files, auto-detecting legacy vs hybrid.
 ///
 /// `key_passphrase` is the already-resolved passphrase (see
 /// `resolve_key_passphrase`). When a key turns out to be passphrase-protected
-/// and no passphrase was resolved, a TTY gets one interactive (no-echo)
-/// prompt and a retry; non-TTY fails with the loader's explicit error.
+/// and no explicit passphrase was supplied (either `None`, or `FallbackFirstPassword`
+/// failed decryption because the key uses a distinct passphrase), a TTY gets one
+/// interactive (no-echo) prompt and retry; non-TTY fails with an actionable error.
 fn load_private_keys(
     key_paths: &[PathBuf],
-    key_passphrase: Option<&str>,
+    key_passphrase: &KeyPassphraseChoice,
 ) -> Result<Vec<era_crypto::EitherKeyPair>> {
     let mut keys = Vec::new();
+    let passphrase_str = key_passphrase.as_deref();
     for path in key_paths {
-        match era_crypto::load_any_private_key_from_pem(path, key_passphrase) {
+        match era_crypto::load_any_private_key_from_pem(path, passphrase_str) {
             Ok(kp) => keys.push(kp),
             Err(e) => {
                 use std::io::IsTerminal;
-                let needs_passphrase = matches!(e, era_common::EraError::PassphraseRequired(_));
                 let is_tty = std::io::stdin().is_terminal();
-                if needs_passphrase && key_passphrase.is_none() && is_tty {
+                let fallback_decryption_failed =
+                    matches!(
+                        key_passphrase,
+                        KeyPassphraseChoice::FallbackFirstPassword(_)
+                    ) && matches!(e, era_common::EraError::Decryption(_));
+                let missing_passphrase = matches!(key_passphrase, KeyPassphraseChoice::None)
+                    && matches!(e, era_common::EraError::PassphraseRequired(_));
+
+                if (missing_passphrase || fallback_decryption_failed) && is_tty {
                     let prompted = Password::with_theme(&ColorfulTheme::default())
                         .with_prompt(format!("Enter passphrase for key {}", path.display()))
                         .interact()
@@ -325,6 +358,14 @@ fn load_private_keys(
                                 )
                             })?;
                     keys.push(kp);
+                } else if fallback_decryption_failed {
+                    return Err(anyhow::anyhow!(
+                        "Failed to load private key {} using the first --password as fallback passphrase ({}). \
+                         If the private key passphrase differs from the archive password, pass --key-passphrase or set {}.",
+                        path.display(),
+                        e,
+                        KEY_PASSPHRASE_ENV
+                    ));
                 } else {
                     return Err(anyhow::anyhow!(
                         "Failed to load private key {}: {}",
@@ -376,7 +417,7 @@ impl ResolvedAuthCredentials {
                 key_passphrase.map(|z| z.as_str()),
                 effective_passwords.first().map(|s| s.as_str()),
             );
-            load_private_keys(key_paths, resolved_passphrase.as_ref().map(|z| z.as_str()))?
+            load_private_keys(key_paths, &resolved_passphrase)?
         } else {
             Vec::new()
         };
@@ -460,22 +501,21 @@ fn validate_threshold_args(
     if t < 2 {
         anyhow::bail!("--threshold must be >= 2");
     }
+    if t > usize::from(u8::MAX) {
+        anyhow::bail!("--threshold {} exceeds maximum 255", t);
+    }
+    if n > usize::from(u8::MAX) {
+        anyhow::bail!("--shares {} exceeds maximum 255", n);
+    }
     if n < t {
         anyhow::bail!("--shares ({}) must be >= --threshold ({})", n, t);
     }
 
-    if password_count > 0 && hybrid_cert_count > 0 {
-        anyhow::bail!("Mixed threshold (password + hybrid certificate) is not supported");
-    }
-    if legacy_cert_present && (password_count > 0 || hybrid_cert_count > 0) {
+    if legacy_cert_present {
         anyhow::bail!("Threshold with legacy certificate is not supported");
     }
 
-    let provided_count = if password_count > 0 {
-        password_count
-    } else {
-        hybrid_cert_count
-    };
+    let provided_count = password_count + hybrid_cert_count;
     if provided_count != n {
         anyhow::bail!(
             "--shares {} requires exactly {} credentials, got {}",
@@ -486,6 +526,122 @@ fn validate_threshold_args(
     }
 
     Ok(())
+}
+
+fn emit_anyofn_weakest_link_warnings(password: &str, kdf_memory_cost: u32, is_legacy_cert: bool) {
+    if is_legacy_cert {
+        warn!(
+            "AnyOfN (OR) mode with legacy X25519 certificate and password lets the weakest slot \
+             (classical X25519 or password) unlock the full Master Key. Prefer --hybrid-certificate \
+             with --threshold 2 --shares 2 for post-quantum two-factor protection."
+        );
+    } else {
+        warn!(
+            "AnyOfN (OR) mode stores the full Master Key in each slot independently; breaking the \
+             password slot alone defeats hybrid certificate protection (weakest-link effect). \
+             Prefer mixed threshold (e.g. --hybrid-certificate <pub> --password <pw> --threshold 2 --shares 2)."
+        );
+    }
+    let char_count = password.chars().count();
+    if char_count < 12 {
+        warn!(
+            "Password used in AnyOfN multi-recipient archive has fewer than 12 characters ({} chars); \
+             anyone cracking this password recovers the full Master Key.",
+            char_count
+        );
+    }
+    if kdf_memory_cost < 65536 {
+        warn!(
+            "Argon2id kdf_memory_cost ({} KiB) is below the 65536 KiB (64 MiB) standard baseline \
+             for an AnyOfN multi-recipient password slot.",
+            kdf_memory_cost
+        );
+    }
+}
+
+fn configure_builder_auth(
+    mut builder: era_engine::ArchiveWriterBuilder,
+    certificate: Option<era_crypto::EraCertificate>,
+    hybrid_certificates: &[era_crypto::HybridCertificate],
+    passwords: &[Zeroizing<String>],
+    threshold: Option<usize>,
+    kdf_memory_cost: u32,
+    invalid_combo_msg: &str,
+) -> Result<era_engine::ArchiveWriterBuilder> {
+    if let Some(t) = threshold {
+        let t_u32 = u32::try_from(t)
+            .map_err(|_| anyhow::anyhow!("--threshold {} exceeds supported u32 range", t))?;
+        builder = builder.access_policy(era_engine::AccessPolicy::Threshold(t_u32));
+    }
+
+    match (
+        certificate,
+        hybrid_certificates.len(),
+        passwords.len(),
+        threshold,
+    ) {
+        (Some(cert), 0, 1, None) => {
+            info!("Multi-recipient mode: certificate + password");
+            emit_anyofn_weakest_link_warnings(passwords[0].as_str(), kdf_memory_cost, true);
+            builder = builder.auth_mode(AuthMode::Hybrid {
+                password: passwords[0].clone(),
+                certificate: cert,
+            });
+        }
+        (Some(cert), 0, 0, None) => {
+            info!("Certificate-only mode: archive will be decryptable only with the private key");
+            builder = builder.certificate(cert);
+        }
+        (None, 1, 1, None) => {
+            emit_anyofn_weakest_link_warnings(passwords[0].as_str(), kdf_memory_cost, false);
+            builder = builder.auth_mode(AuthMode::HybridKemWithPassword {
+                password: passwords[0].clone(),
+                certificate: hybrid_certificates[0].clone(),
+            });
+        }
+        (None, 1, 0, None) => {
+            builder = builder.hybrid_certificate(hybrid_certificates[0].clone());
+        }
+        (None, 0, 1, None) => {
+            builder = builder.password(passwords[0].as_str());
+        }
+        (None, 0, n, Some(_)) if n >= 1 => {
+            builder = builder.password(passwords[0].as_str());
+            for pw in &passwords[1..] {
+                builder = builder.add_password(pw.as_str());
+            }
+        }
+        (None, n, 0, Some(_)) if n >= 1 => {
+            builder = builder.hybrid_certificate(hybrid_certificates[0].clone());
+            for cert in &hybrid_certificates[1..] {
+                builder = builder.add_hybrid_certificate(cert.clone());
+            }
+        }
+        (None, h, p, Some(t)) if h >= 1 && p >= 1 => {
+            if p >= t {
+                warn!(
+                    "Mixed threshold has {} password share(s) for threshold {}; passwords alone can \
+                     satisfy the threshold and bypass the hybrid certificate. Keep password count < threshold \
+                     (recommended: 1 hybrid certificate + 1 password with --threshold 2 --shares 2) to enforce \
+                     post-quantum asymmetric + password two-factor protection.",
+                    p, t
+                );
+            }
+            builder = builder.auth_mode(AuthMode::HybridKemWithPassword {
+                password: passwords[0].clone(),
+                certificate: hybrid_certificates[0].clone(),
+            });
+            for pw in &passwords[1..] {
+                builder = builder.add_password(pw.as_str());
+            }
+            for cert in &hybrid_certificates[1..] {
+                builder = builder.add_hybrid_certificate(cert.clone());
+            }
+        }
+        _ => anyhow::bail!("{invalid_combo_msg}"),
+    }
+
+    Ok(builder)
 }
 
 /// Parse erasure config from string format "data:parity" (e.g., "4:2")
@@ -1120,65 +1276,28 @@ pub async fn create(args: CreateArgs<'_>) -> Result<()> {
     let write_target = staging_base.as_deref().unwrap_or(output);
 
     let builder = ArchiveWriter::builder(write_target).config(config.clone());
-    let mut builder = apply_writer_overrides(builder, max_volume_size, block_target_size);
+    let builder = apply_writer_overrides(builder, max_volume_size, block_target_size);
 
-    if let Some(t) = threshold {
-        builder = builder.access_policy(era_engine::AccessPolicy::Threshold(t as u32));
-    }
-
-    match (
+    let mut builder = match configure_builder_auth(
+        builder,
         certificate,
-        hybrid_certificates.len(),
-        passwords.len(),
+        &hybrid_certificates,
+        &passwords,
         threshold,
+        config.encryption.kdf_memory_cost,
+        "Invalid auth combination. Supported: password-only, cert-only, hybrid-cert-only, cert+password, hybrid-cert+password, threshold passwords, threshold hybrid certs, or mixed threshold (hybrid certs + passwords).",
     ) {
-        (Some(cert), 0, 1, None) => {
-            info!("Multi-recipient mode: certificate + password");
-            builder = builder.auth_mode(AuthMode::Hybrid {
-                password: passwords[0].clone(),
-                certificate: cert,
-            });
-        }
-        (Some(cert), 0, 0, None) => {
-            info!("Certificate-only mode: archive will be decryptable only with the private key");
-            builder = builder.certificate(cert);
-        }
-        (None, 1, 1, None) => {
-            builder = builder.auth_mode(AuthMode::HybridKemWithPassword {
-                password: passwords[0].clone(),
-                certificate: hybrid_certificates[0].clone(),
-            });
-        }
-        (None, 1, 0, None) => {
-            builder = builder.hybrid_certificate(hybrid_certificates[0].clone());
-        }
-        (None, 0, 1, None) => {
-            builder = builder.password(passwords[0].as_str());
-        }
-        (None, 0, n, Some(_)) if n >= 1 => {
-            builder = builder.password(passwords[0].as_str());
-            for pw in &passwords[1..] {
-                builder = builder.add_password(pw.as_str());
-            }
-        }
-        (None, n, 0, Some(_)) if n >= 1 => {
-            builder = builder.hybrid_certificate(hybrid_certificates[0].clone());
-            for cert in &hybrid_certificates[1..] {
-                builder = builder.add_hybrid_certificate(cert.clone());
-            }
-        }
-        _ => {
+        Ok(b) => b,
+        Err(err) => {
             if let Some(staged) = staging_base {
                 let _ = tokio::task::spawn_blocking(move || {
                     era_engine::cleanup_staged_archive_files(&staged)
                 })
                 .await;
             }
-            anyhow::bail!(
-                "Invalid auth combination. Supported: password-only, cert-only, hybrid-cert-only, cert+password, hybrid-cert+password, threshold passwords, or threshold hybrid certs."
-            );
+            return Err(err);
         }
-    }
+    };
 
     if let Some(v) = resolved_volume_count {
         builder = builder.volume_count(v);
@@ -1418,10 +1537,78 @@ pub async fn info(
         "  KDF Time Cost:      {}",
         header.config().encryption.kdf_time_cost
     );
+    let mut hybrid_count = 0usize;
+    let mut password_count = 0usize;
+    let mut legacy_x25519_count = 0usize;
+    let mut fido2_count = 0usize;
+    let mut other_count = 0usize;
+    for slot in header.recipients() {
+        match slot.r_type() {
+            era_engine::RecipientType::HybridKem => hybrid_count += 1,
+            era_engine::RecipientType::Argon2idPassword => password_count += 1,
+            era_engine::RecipientType::X25519PubKey => legacy_x25519_count += 1,
+            era_engine::RecipientType::Fido2Hmac => fido2_count += 1,
+            _ => other_count += 1,
+        }
+    }
+    let total_recipients = header.recipients().len();
+    let policy_summary = match header.access_policy() {
+        era_engine::AccessPolicy::AnyOfN => {
+            "AnyOfN (OR — any single credential unlocks Master Key)".to_string()
+        }
+        era_engine::AccessPolicy::Threshold(t) => {
+            format!("Threshold ({}-of-{})", t, total_recipients)
+        }
+        _ => "Unknown (unsupported policy)".to_string(),
+    };
+    let mut recipient_parts = vec![
+        format!("HybridKem: {}", hybrid_count),
+        format!("Argon2idPassword: {}", password_count),
+        format!("X25519PubKey: {}", legacy_x25519_count),
+    ];
+    if fido2_count > 0 {
+        recipient_parts.push(format!("Fido2Hmac: {}", fido2_count));
+    }
+    if other_count > 0 {
+        recipient_parts.push(format!("Other: {}", other_count));
+    }
+
+    info!("");
+    info!("Access Control:");
+    info!("  Access Policy: {}", policy_summary);
+    info!(
+        "  Recipients:    {} total ({})",
+        total_recipients,
+        recipient_parts.join(", ")
+    );
     info!("");
     info!("Contents:");
     info!("  Total Files:  {}", catalog.file_count);
     info!("  Total Size:   {}", HumanBytes(catalog.total_size));
+
+    if legacy_x25519_count > 0 {
+        warn!(
+            "Archive contains {} legacy X25519PubKey recipient slot(s) without post-quantum protection; \
+             consider migrating via `era repack --hybrid-certificate ...`.",
+            legacy_x25519_count
+        );
+    }
+    if matches!(header.access_policy(), era_engine::AccessPolicy::AnyOfN) && total_recipients > 1 {
+        warn!(
+            "Archive uses AnyOfN with {} recipients (weakest-link: any single slot unlocks Master Key). \
+             Consider migrating with `era repack` to Threshold (keeping password slots < threshold).",
+            total_recipients
+        );
+    }
+    if let era_engine::AccessPolicy::Threshold(t) = header.access_policy() {
+        if hybrid_count > 0 && (password_count as u32) >= t {
+            warn!(
+                "Mixed threshold archive has {} Argon2idPassword slot(s) >= threshold {}; passwords alone \
+                 can unlock the archive and bypass the HybridKem slot.",
+                password_count, t
+            );
+        }
+    }
 
     Ok(())
 }
@@ -2169,57 +2356,15 @@ pub async fn repack(args: RepackArgs<'_>) -> Result<()> {
         )?;
         check_threshold_duplicates(&dest_pw_source, &dest_hybrid_certs)?;
 
-        if let Some(t) = threshold {
-            writer_builder =
-                writer_builder.access_policy(era_engine::AccessPolicy::Threshold(t as u32));
-        }
-
-        match (
+        writer_builder = configure_builder_auth(
+            writer_builder,
             dest_certificate,
-            dest_hybrid_certs.len(),
-            dest_pw_source.len(),
+            &dest_hybrid_certs,
+            &dest_pw_source,
             threshold,
-        ) {
-            (Some(cert), 0, 1, None) => {
-                writer_builder = writer_builder.auth_mode(era_engine::AuthMode::Hybrid {
-                    password: dest_pw_source[0].clone(),
-                    certificate: cert,
-                });
-            }
-            (Some(cert), 0, 0, None) => {
-                writer_builder = writer_builder.certificate(cert);
-            }
-            (None, 1, 1, None) => {
-                writer_builder =
-                    writer_builder.auth_mode(era_engine::AuthMode::HybridKemWithPassword {
-                        password: dest_pw_source[0].clone(),
-                        certificate: dest_hybrid_certs[0].clone(),
-                    });
-            }
-            (None, 1, 0, None) => {
-                writer_builder = writer_builder.hybrid_certificate(dest_hybrid_certs[0].clone());
-            }
-            (None, 0, 1, None) => {
-                writer_builder = writer_builder.password(dest_pw_source[0].as_str());
-            }
-            (None, 0, n, Some(_)) if n >= 1 => {
-                writer_builder = writer_builder.password(dest_pw_source[0].as_str());
-                for pw in &dest_pw_source[1..] {
-                    writer_builder = writer_builder.add_password(pw.as_str());
-                }
-            }
-            (None, n, 0, Some(_)) if n >= 1 => {
-                writer_builder = writer_builder.hybrid_certificate(dest_hybrid_certs[0].clone());
-                for cert in &dest_hybrid_certs[1..] {
-                    writer_builder = writer_builder.add_hybrid_certificate(cert.clone());
-                }
-            }
-            _ => {
-                anyhow::bail!(
-                    "Invalid destination auth combination. Supported explicit destination modes: cert-only, hybrid-cert-only, password-only, cert+password, hybrid-cert+password, threshold passwords, or threshold hybrid certs. Use --dest-password for the destination password when combining with a destination certificate."
-                );
-            }
-        }
+            config.encryption.kdf_memory_cost,
+            "Invalid destination auth combination. Supported explicit destination modes: cert-only, hybrid-cert-only, password-only, cert+password, hybrid-cert+password, threshold passwords, threshold hybrid certs, or mixed threshold (hybrid certs + passwords). Use --dest-password for the destination password when combining with a destination certificate.",
+        )?;
     }
 
     let repack_options = era_engine::RepackOptions::new()

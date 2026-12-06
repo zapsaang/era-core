@@ -156,19 +156,25 @@ era extract --input archive.era --output /restored --key private.pem --key-passp
 era create --output archive.era --hybrid-certificate pub.pem /path/to/files
 era extract --input archive.era --output /restored --key private.pem
 
-# Any-of-N (OR): any single credential unlocks the archive.
-# Supported OR combinations are legacy certificate + password, or hybrid certificate + password.
-# Both credential types are stored as separate recipient slots; each slot protects the full Master Key.
+# Any-of-N (OR): any single credential unlocks the archive (weakest-link applies:
+# cracking a single password slot or legacy X25519 slot recovers the full Master Key).
+# Prefer T-of-N mixed threshold below whenever combining a hybrid certificate and a password.
 era create --output archive.era --certificate public.pem --password "secret" /path/to/files
 era create --output archive.era --hybrid-certificate pub.pem --password "secret" /path/to/files
 
 # T-of-N threshold (Shamir's Secret Sharing): the Master Key is split into N shares,
-# and any T shares can reconstruct it. The scheme supports multiple distinct passwords
-# or multiple distinct hybrid certificates (the --password or --hybrid-certificate
-# flags are repeated to provide them). Both --threshold and --shares are required.
-# Legacy certificate threshold and mixed credential threshold (password + hybrid certificate
-# in the same scheme) are not supported.
+# and any T shares can reconstruct it. Supports multiple passwords, multiple hybrid
+# certificates, or a mixed combination of hybrid certificates and passwords
+# (--password and/or --hybrid-certificate repeated as needed). Both --threshold and --shares
+# are required. Keep password count < T so at least one HybridKem share is mandatory
+# (preserving post-quantum protection against password-only cracking). Legacy X25519
+# certificates remain disallowed in threshold mode, and SuperHeader's 4 KiB limit
+# typically accommodates at most 3 HybridKem slots.
 # Note: threshold archives cannot be appended to existing archives.
+era create --output archive.era \
+    --hybrid-certificate holder.pub --password "strong-passphrase" \
+    --threshold 2 --shares 2 /path/to/files
+
 era create --output archive.era \
     --password "share-1" --password "share-2" --password "share-3" \
     --threshold 2 --shares 3 /path/to/files
@@ -178,6 +184,10 @@ era create --output archive.era \
     --threshold 2 --shares 3 /path/to/files
 
 # Threshold extraction: provide any T of the N credentials/keys
+# (use --key-passphrase / ERA_KEY_PASSPHRASE when the private key passphrase differs from --password)
+era extract --input archive.era --output /restored \
+    --key holder --key-passphrase "key-pass" --password "strong-passphrase"
+
 era extract --input archive.era --output /restored \
     --password "share-1" --password "share-2"
 
@@ -350,9 +360,9 @@ Password recipient slots derive their wrapping key with Argon2id and AEAD-wrap t
 
 ### Multi-Party Access Control
 
-**Any-of-N (OR)**: Each recipient slot holds the full Master Key encrypted by that slot's credential. Any single valid credential unlocks the archive and recovers the complete Master Key. Supported OR combinations are a legacy X25519 certificate together with one password, or a hybrid (X25519 + ML-KEM-768) certificate together with one password. Legacy certificates cannot be combined with hybrid certificates, and multiple legacy certificates are not supported in OR mode.
+**Any-of-N (OR)**: Each recipient slot holds the full Master Key encrypted by that slot's credential. Any single valid credential unlocks the archive and recovers the complete Master Key (weakest-link: if a weak password or legacy X25519 slot is included, compromising that slot alone recovers the Master Key). Supported OR combinations are a legacy X25519 certificate together with one password, or a hybrid (X25519 + ML-KEM-768) certificate together with one password. Legacy certificates cannot be combined with hybrid certificates, and multiple legacy certificates are not supported in OR mode.
 
-**T-of-N Threshold**: The Master Key is split into N shares via Shamir's Secret Sharing. The scheme can use multiple distinct passwords or multiple distinct hybrid certificates as share credentials. Each share is encrypted and stored in a separate recipient slot. Any T valid decrypted shares can reconstruct the Master Key. At the Shamir layer, fewer than T valid decrypted shares are information-theoretically insufficient to determine the Master Key. Threshold mode requires both `--threshold T` and `--shares N` with `2 <= T <= N <= 255`. A threshold scheme must be homogeneous: either all slots use distinct password credentials or all slots use distinct hybrid certificates. Legacy certificate threshold and mixed credential threshold are not supported. Threshold archives cannot be appended to existing archives.
+**T-of-N Threshold**: The Master Key is split into N shares via Shamir's Secret Sharing. The scheme supports multiple distinct passwords, multiple distinct hybrid certificates, or a mixed combination of distinct hybrid certificates and distinct passwords (`HybridKem + Password`). Each share is encrypted and stored in a separate recipient slot. Any T valid decrypted shares can reconstruct the Master Key. At the Shamir layer, fewer than T valid decrypted shares are information-theoretically insufficient to determine the Master Key. Threshold mode requires both `--threshold T` and `--shares N` with `2 <= T <= N <= 255` (and `SuperHeader`'s fixed 4 KiB header bounds `HybridKem` slots to at most 3 in typical configurations). For mixed threshold archives, keep the password slot count `P < T` so every valid T-share quorum requires at least one `HybridKem` slot and preserves post-quantum protection. Legacy X25519 certificate threshold remains unsupported. Threshold archives cannot be appended to existing archives.
 
 ### Security Audits
 

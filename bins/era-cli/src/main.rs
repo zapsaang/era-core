@@ -60,19 +60,17 @@ enum Commands {
         By default, archives use Zstd level 3 compression and 4:2 Reed-Solomon\n\
         erasure coding for redundancy.\n\n\
         Provide --password on the command line or omit it to be prompted interactively.\n\
-        Use --certificate for key-based access without sharing a password.\n\
-        Use --hybrid-certificate for post-quantum key-based access.\n\
-        To combine certificate with password protection, provide both --certificate and --password.\n\
-        To combine a hybrid certificate with password protection, provide both --hybrid-certificate and --password.\n\
-        Use --threshold and --shares for T-of-N Shamir secret sharing."
+        Use --hybrid-certificate for post-quantum key-based access (--certificate is legacy X25519).\n\
+        Prefer --hybrid-certificate with --password and --threshold 2 --shares 2 for two-factor\n\
+        Shamir secret sharing (keep password count < threshold to preserve PQ protection).\n\
+        Without --threshold, combining certificate + password uses AnyOfN (OR: weakest slot unlocks)."
     )]
     #[command(after_help = "\x1b[1mExamples:\x1b[0m\n  \
         era create -o backup.era ./my-files\n  \
         era create -o backup.era -p secret ./docs ./photos\n  \
         era create -o backup.era --compact ./data\n  \
-        era create -o backup.era --certificate public.pem ./data\n  \
         era create -o backup.era --hybrid-certificate pub.pem ./data\n  \
-        era create -o backup.era --certificate pub.pem -p secret ./data\n  \
+        era create -o backup.era --hybrid-certificate pub.pem -p secret --threshold 2 --shares 2 ./data\n  \
         era create -o backup.era -p pw1 -p pw2 --threshold 2 --shares 2 ./data\n  \
         era create -o backup.era --erasure 6:3 --volumes 9 ./data\n  \
         era create -o backup.era --skip-symlinks ./data\n  \
@@ -392,15 +390,16 @@ enum Commands {
     /// Repack an archive with new parameters
     #[command(
         long_about = "Extract an archive and re-create it with new parameters.\n\n\
-        Useful for changing compression level, erasure coding settings, or applying\n\
-        the --compact preset to an existing archive. The original archive is not modified."
+        Useful for changing compression level, erasure coding settings, applying\n\
+        the --compact preset, or migrating credentials (e.g., upgrading AnyOfN or legacy\n\
+        X25519 archives to mixed hybrid-certificate + password Threshold). The original archive is not modified."
     )]
     #[command(after_help = "\x1b[1mExamples:\x1b[0m\n  \
         era repack -i old.era -o new.era -p secret --compact\n  \
         era repack -i old.era -o new.era -p secret --level 19 --erasure 6:3\n  \
         era repack -i old.era -o new.era --key private.pem --no-compression\n  \
         era repack -i old.era -o new.era --key priv.pem --hybrid-certificate pub.pem\n  \
-        era repack -i old.era -o new.era -p srcpwd --certificate dest.pem --dest-password destpwd
+        era repack -i old.era -o new.era -p srcpwd --hybrid-certificate dest.pub --dest-password destpwd --threshold 2 --shares 2\n  \
         era repack -i old.era -o new.era -p srcpwd --dest-password dp1 --dest-password dp2 --threshold 2 --shares 2")]
     Repack {
         /// Input archive path
