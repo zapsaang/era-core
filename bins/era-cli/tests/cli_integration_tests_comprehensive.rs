@@ -6570,8 +6570,8 @@ mod mixed_threshold_and_policy_tests {
             ])
             .assert()
             .success()
-            .stderr(predicates::str::contains("WARN"))
-            .stderr(predicates::str::contains("AnyOfN"))
+            .stderr(predicates::str::contains("AnyOfN (OR) mode"))
+            .stderr(predicates::str::contains("fewer than 12 characters"))
             .stderr(predicates::str::contains("--threshold 2 --shares 2"));
 
         era_cmd()
@@ -6586,7 +6586,7 @@ mod mixed_threshold_and_policy_tests {
             .stderr(predicates::str::contains("Access Policy: AnyOfN"))
             .stderr(predicates::str::contains("HybridKem: 1"))
             .stderr(predicates::str::contains("Argon2idPassword: 1"))
-            .stderr(predicates::str::contains("WARN"));
+            .stderr(predicates::str::contains("weakest-link"));
 
         // 2. Mixed 2-of-2 threshold (P=1 < T=2) reports Threshold (2-of-2) without weakest-link warning
         let threshold_2of2 = temp.path().join("mixed_2of2.era");
@@ -6626,7 +6626,9 @@ mod mixed_threshold_and_policy_tests {
             ))
             .stderr(predicates::str::contains("HybridKem: 1"))
             .stderr(predicates::str::contains("Argon2idPassword: 1"))
-            .stderr(predicates::str::contains("WARN").not());
+            .stderr(predicates::str::contains("weakest-link").not())
+            .stderr(predicates::str::contains("bypass the HybridKem slot").not())
+            .stderr(predicates::str::contains("legacy X25519PubKey").not());
 
         // 3. Mixed 2-of-3 with P=2 >= T=2 triggers P >= T bypass warning in both create and info
         let threshold_2of3_weak = temp.path().join("mixed_2of3_weak.era");
@@ -6651,8 +6653,8 @@ mod mixed_threshold_and_policy_tests {
             ])
             .assert()
             .success()
-            .stderr(predicates::str::contains("WARN"))
-            .stderr(predicates::str::contains("threshold"));
+            .stderr(predicates::str::contains("bypass the hybrid certificate"))
+            .stderr(predicates::str::contains("password count < threshold"));
 
         era_cmd()
             .args([
@@ -6670,7 +6672,7 @@ mod mixed_threshold_and_policy_tests {
             ))
             .stderr(predicates::str::contains("HybridKem: 1"))
             .stderr(predicates::str::contains("Argon2idPassword: 2"))
-            .stderr(predicates::str::contains("WARN"));
+            .stderr(predicates::str::contains("bypass the HybridKem slot"));
     }
 }
 
@@ -6839,5 +6841,427 @@ mod legacy_x25519_gate_tests {
             fs::read(out_dir.join("legacy_cert.txt")).unwrap(),
             b"legacy x25519 payload"
         );
+    }
+}
+
+mod audit_round1_cli_regression_tests {
+    use super::*;
+
+    #[test]
+    fn test_repack_auto_inherit_legacy_x25519_emits_pq_warning() {
+        let temp = TempDir::new().unwrap();
+        let priv_path = temp.path().join("legacy_x25519");
+        let pub_path = temp.path().join("legacy_x25519.pub");
+
+        era_cmd()
+            .args([
+                "keygen",
+                "-t",
+                "x25519",
+                "--allow-legacy-x25519",
+                "-f",
+                priv_path.to_str().unwrap(),
+                "--no-passphrase",
+            ])
+            .assert()
+            .success();
+
+        let input = create_test_file(temp.path(), "item.txt", b"legacy repack warn payload");
+        let arc = temp.path().join("legacy.era");
+        era_cmd()
+            .args([
+                "create",
+                input.to_str().unwrap(),
+                "--output",
+                arc.to_str().unwrap(),
+                "--certificate",
+                pub_path.to_str().unwrap(),
+                "-e",
+                "none",
+            ])
+            .assert()
+            .success();
+
+        let repacked = temp.path().join("legacy_repacked_auto.era");
+        era_cmd()
+            .args([
+                "repack",
+                "--input",
+                arc.to_str().unwrap(),
+                "--key",
+                priv_path.to_str().unwrap(),
+                "--output",
+                repacked.to_str().unwrap(),
+            ])
+            .assert()
+            .success()
+            .stderr(predicates::str::contains("WARN"))
+            .stderr(predicates::str::contains("legacy X25519"))
+            .stderr(predicates::str::contains("--hybrid-certificate"));
+
+        // `era info` on legacy X25519 archive reports X25519PubKey count and legacy slot warning.
+        era_cmd()
+            .args([
+                "info",
+                repacked.to_str().unwrap(),
+                "--key",
+                priv_path.to_str().unwrap(),
+            ])
+            .assert()
+            .success()
+            .stderr(predicates::str::contains("X25519PubKey: 1"))
+            .stderr(predicates::str::contains(
+                "legacy X25519PubKey recipient slot",
+            ));
+    }
+
+    #[test]
+    fn test_repack_multiple_dest_passwords_without_threshold_gives_clear_error() {
+        let temp = TempDir::new().unwrap();
+        let input = create_test_file(temp.path(), "src.txt", b"repack error clarity");
+        let arc = temp.path().join("src.era");
+        era_cmd()
+            .args([
+                "create",
+                input.to_str().unwrap(),
+                "--output",
+                arc.to_str().unwrap(),
+                "--password",
+                "src-secret",
+                "-e",
+                "none",
+            ])
+            .assert()
+            .success();
+
+        era_cmd()
+            .args([
+                "repack",
+                "--input",
+                arc.to_str().unwrap(),
+                "--password",
+                "src-secret",
+                "--output",
+                temp.path().join("bad_repack.era").to_str().unwrap(),
+                "--dest-password",
+                "pw-one-long",
+                "--dest-password",
+                "pw-two-long",
+            ])
+            .assert()
+            .failure()
+            .stderr(predicates::str::contains(
+                "Multiple --dest-password / --hybrid-certificate values require --threshold and --shares",
+            ));
+    }
+
+    #[test]
+    fn test_create_threshold_static_validation_before_prompt_and_keygen_order() {
+        let temp = TempDir::new().unwrap();
+        let priv_path = temp.path().join("legacy_k");
+        let pub_path = temp.path().join("legacy_k.pub");
+        era_cmd()
+            .args([
+                "keygen",
+                "-t",
+                "x25519",
+                "--allow-legacy-x25519",
+                "-f",
+                priv_path.to_str().unwrap(),
+                "--no-passphrase",
+            ])
+            .assert()
+            .success();
+
+        let input = create_test_file(temp.path(), "x.txt", b"static check");
+        era_cmd()
+            .args([
+                "create",
+                input.to_str().unwrap(),
+                "--output",
+                temp.path().join("legacy_t.era").to_str().unwrap(),
+                "--certificate",
+                pub_path.to_str().unwrap(),
+                "--threshold",
+                "2",
+                "--shares",
+                "2",
+                "-e",
+                "none",
+            ])
+            .assert()
+            .failure()
+            .stderr(predicates::str::contains(
+                "Threshold with legacy certificate is not supported",
+            ));
+
+        // Invalid threshold > shares with no -p supplied must fail BEFORE interactive password prompt.
+        era_cmd()
+            .write_stdin("")
+            .args([
+                "create",
+                input.to_str().unwrap(),
+                "--output",
+                temp.path().join("bad_t.era").to_str().unwrap(),
+                "--threshold",
+                "3",
+                "--shares",
+                "2",
+                "-e",
+                "none",
+            ])
+            .assert()
+            .failure()
+            .stderr(predicates::str::contains(
+                "--shares (2) must be >= --threshold (3)",
+            ));
+
+        // keygen -t x25519 without -f must refuse BEFORE interactive file path prompt.
+        era_cmd()
+            .write_stdin("")
+            .args(["keygen", "-t", "x25519", "--no-passphrase"])
+            .assert()
+            .failure()
+            .stderr(predicates::str::contains("--allow-legacy-x25519"));
+    }
+
+    #[test]
+    fn test_create_anyofn_legacy_cert_and_low_kdf_warnings() {
+        let temp = TempDir::new().unwrap();
+        let input = create_test_file(temp.path(), "warn.txt", b"anyofn legacy and kdf");
+        let low_kdf_cfg = temp.path().join("low_kdf.toml");
+        fs::write(
+            &low_kdf_cfg,
+            "[encryption]\nkdf_memory_cost = 1024\nkdf_time_cost = 1\n",
+        )
+        .unwrap();
+
+        let h_priv = temp.path().join("h_key");
+        let h_pub = temp.path().join("h_key.pub");
+        era_cmd()
+            .args(["keygen", "-f", h_priv.to_str().unwrap(), "--no-passphrase"])
+            .assert()
+            .success();
+
+        // AnyOfN with low kdf_memory_cost emits low-KDF warning
+        era_cmd()
+            .args([
+                "create",
+                input.to_str().unwrap(),
+                "--output",
+                temp.path().join("low_kdf.era").to_str().unwrap(),
+                "-C",
+                low_kdf_cfg.to_str().unwrap(),
+                "--hybrid-certificate",
+                h_pub.to_str().unwrap(),
+                "--password",
+                "long-enough-pw-12",
+                "-e",
+                "none",
+            ])
+            .assert()
+            .success()
+            .stderr(predicates::str::contains("below the 65536 KiB"));
+
+        // AnyOfN with legacy cert + password emits legacy-cert weakest-link warning
+        let l_priv = temp.path().join("l_key");
+        let l_pub = temp.path().join("l_key.pub");
+        era_cmd()
+            .args([
+                "keygen",
+                "-t",
+                "x25519",
+                "--allow-legacy-x25519",
+                "-f",
+                l_priv.to_str().unwrap(),
+                "--no-passphrase",
+            ])
+            .assert()
+            .success();
+
+        era_cmd()
+            .args([
+                "create",
+                input.to_str().unwrap(),
+                "--output",
+                temp.path().join("legacy_or_pw.era").to_str().unwrap(),
+                "--certificate",
+                l_pub.to_str().unwrap(),
+                "--password",
+                "short",
+                "-e",
+                "none",
+            ])
+            .assert()
+            .success()
+            .stderr(predicates::str::contains("legacy X25519 certificate"))
+            .stderr(predicates::str::contains("fewer than 12 characters"));
+    }
+
+    #[test]
+    fn test_repack_rejects_mixed_threshold_auto_preservation() {
+        let temp = TempDir::new().unwrap();
+        let priv_path = temp.path().join("m_key");
+        let pub_path = temp.path().join("m_key.pub");
+        era_cmd()
+            .args([
+                "keygen",
+                "-f",
+                priv_path.to_str().unwrap(),
+                "--no-passphrase",
+            ])
+            .assert()
+            .success();
+
+        let input = create_test_file(temp.path(), "m.txt", b"mixed repack reject");
+        let arc = temp.path().join("mixed.era");
+        era_cmd()
+            .args([
+                "create",
+                input.to_str().unwrap(),
+                "--output",
+                arc.to_str().unwrap(),
+                "--hybrid-certificate",
+                pub_path.to_str().unwrap(),
+                "--password",
+                "mixed-repack-pw-123",
+                "--threshold",
+                "2",
+                "--shares",
+                "2",
+                "-e",
+                "none",
+            ])
+            .assert()
+            .success();
+
+        era_cmd()
+            .args([
+                "repack",
+                "--input",
+                arc.to_str().unwrap(),
+                "--key",
+                priv_path.to_str().unwrap(),
+                "--password",
+                "mixed-repack-pw-123",
+                "--output",
+                temp.path().join("repack_auto.era").to_str().unwrap(),
+            ])
+            .assert()
+            .failure()
+            .stderr(predicates::str::contains("mixed threshold"));
+    }
+
+    #[test]
+    fn test_empty_era_key_passphrase_env_handling() {
+        let temp = TempDir::new().unwrap();
+        let blocked_key = temp.path().join("empty_env_blocked");
+        era_cmd()
+            .env("ERA_KEY_PASSPHRASE", "")
+            .args(["keygen", "-f", blocked_key.to_str().unwrap()])
+            .assert()
+            .failure()
+            .stderr(predicates::str::contains("Empty passphrase is not allowed"));
+        assert!(!blocked_key.exists());
+
+        // On read paths, an empty ERA_KEY_PASSPHRASE="" is treated as unset so
+        // FallbackFirstPassword still unlocks matching keys or gives the fallback error.
+        let shared_priv = temp.path().join("shared_key");
+        let shared_pub = temp.path().join("shared_key.pub");
+        era_cmd()
+            .env("ERA_KEY_PASSPHRASE", "shared-secret")
+            .args(["keygen", "-f", shared_priv.to_str().unwrap()])
+            .assert()
+            .success();
+
+        let distinct_priv = temp.path().join("distinct_key");
+        let distinct_pub = temp.path().join("distinct_key.pub");
+        era_cmd()
+            .env("ERA_KEY_PASSPHRASE", "key-only-secret")
+            .args(["keygen", "-f", distinct_priv.to_str().unwrap()])
+            .assert()
+            .success();
+
+        let input = create_test_file(temp.path(), "env.txt", b"empty env fallback");
+        let arc_same = temp.path().join("env_same.era");
+        era_cmd()
+            .args([
+                "create",
+                input.to_str().unwrap(),
+                "--output",
+                arc_same.to_str().unwrap(),
+                "--hybrid-certificate",
+                shared_pub.to_str().unwrap(),
+                "--password",
+                "shared-secret",
+                "--threshold",
+                "2",
+                "--shares",
+                "2",
+                "-e",
+                "none",
+            ])
+            .assert()
+            .success();
+
+        let out_ok = temp.path().join("out_same");
+        era_cmd()
+            .env("ERA_KEY_PASSPHRASE", "")
+            .args([
+                "extract",
+                "--input",
+                arc_same.to_str().unwrap(),
+                "--output",
+                out_ok.to_str().unwrap(),
+                "--key",
+                shared_priv.to_str().unwrap(),
+                "--password",
+                "shared-secret",
+            ])
+            .assert()
+            .success();
+        assert_eq!(
+            fs::read(out_ok.join("env.txt")).unwrap(),
+            b"empty env fallback"
+        );
+
+        let arc_distinct = temp.path().join("env_distinct.era");
+        era_cmd()
+            .args([
+                "create",
+                input.to_str().unwrap(),
+                "--output",
+                arc_distinct.to_str().unwrap(),
+                "--hybrid-certificate",
+                distinct_pub.to_str().unwrap(),
+                "--password",
+                "arch-only-secret",
+                "--threshold",
+                "2",
+                "--shares",
+                "2",
+                "-e",
+                "none",
+            ])
+            .assert()
+            .success();
+
+        era_cmd()
+            .env("ERA_KEY_PASSPHRASE", "")
+            .args([
+                "extract",
+                "--input",
+                arc_distinct.to_str().unwrap(),
+                "--output",
+                temp.path().join("out_distinct").to_str().unwrap(),
+                "--key",
+                distinct_priv.to_str().unwrap(),
+                "--password",
+                "arch-only-secret",
+            ])
+            .assert()
+            .failure()
+            .stderr(predicates::str::contains("--key-passphrase"))
+            .stderr(predicates::str::contains("ERA_KEY_PASSPHRASE"));
     }
 }

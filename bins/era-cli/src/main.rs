@@ -432,7 +432,7 @@ enum Commands {
         #[arg(long)]
         dest_password: Vec<String>,
 
-        /// Public key certificate for destination archive (legacy X25519, PEM format)
+        /// Legacy classical X25519 certificate for destination archive (PEM format; not post-quantum; prefer --hybrid-certificate)
         #[arg(long)]
         certificate: Option<PathBuf>,
 
@@ -450,7 +450,7 @@ enum Commands {
         shares: Option<usize>,
 
         /// Use compact preset: Zstd-19, 16 MB blocks, k=32 (high compression, slower writes)
-        #[arg(long, conflicts_with = "config")]
+        #[arg(long)]
         compact: bool,
 
         /// Compression level (1-22, default: 3)
@@ -797,5 +797,14 @@ async fn run() -> anyhow::Result<std::process::ExitCode> {
             .await?;
             Ok(std::process::ExitCode::SUCCESS)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn cli_clap_debug_assert_holds_for_all_subcommands() {
+        use clap::CommandFactory;
+        super::Cli::command().debug_assert();
     }
 }

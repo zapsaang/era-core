@@ -298,7 +298,7 @@ impl KeyPassphraseChoice {
 }
 
 /// Resolve the effective key passphrase: explicit `--key-passphrase` first,
-/// then `ERA_KEY_PASSPHRASE`, then the first `--password` (legacy fallback).
+/// then non-empty `ERA_KEY_PASSPHRASE`, then the first `--password` (legacy fallback).
 fn resolve_key_passphrase(
     explicit: Option<&str>,
     first_password: Option<&str>,
@@ -307,7 +307,9 @@ fn resolve_key_passphrase(
         return KeyPassphraseChoice::Explicit(zeroize::Zeroizing::new(s.to_string()));
     }
     if let Ok(s) = std::env::var(KEY_PASSPHRASE_ENV) {
-        return KeyPassphraseChoice::Explicit(zeroize::Zeroizing::new(s));
+        if !s.is_empty() {
+            return KeyPassphraseChoice::Explicit(zeroize::Zeroizing::new(s));
+        }
     }
     if let Some(s) = first_password {
         return KeyPassphraseChoice::FallbackFirstPassword(zeroize::Zeroizing::new(s.to_string()));
@@ -484,17 +486,15 @@ fn check_threshold_duplicates(
     Ok(())
 }
 
-/// Validate threshold/shares arguments and credential counts.
-fn validate_threshold_args(
+/// Validate threshold/shares numeric invariants before prompting for credentials.
+fn validate_threshold_structure(
     threshold: Option<usize>,
     shares: Option<usize>,
-    password_count: usize,
-    hybrid_cert_count: usize,
     legacy_cert_present: bool,
-) -> Result<()> {
+) -> Result<Option<(usize, usize)>> {
     let (t, n) = match (threshold, shares) {
         (Some(t), Some(n)) => (t, n),
-        (None, None) => return Ok(()),
+        (None, None) => return Ok(None),
         _ => anyhow::bail!("--threshold and --shares must be specified together"),
     };
 
@@ -514,6 +514,22 @@ fn validate_threshold_args(
     if legacy_cert_present {
         anyhow::bail!("Threshold with legacy certificate is not supported");
     }
+
+    Ok(Some((t, n)))
+}
+
+/// Validate threshold/shares arguments and credential counts.
+fn validate_threshold_args(
+    threshold: Option<usize>,
+    shares: Option<usize>,
+    password_count: usize,
+    hybrid_cert_count: usize,
+    legacy_cert_present: bool,
+) -> Result<()> {
+    let Some((_t, n)) = validate_threshold_structure(threshold, shares, legacy_cert_present)?
+    else {
+        return Ok(());
+    };
 
     let provided_count = password_count + hybrid_cert_count;
     if provided_count != n {
@@ -1168,6 +1184,8 @@ pub async fn create(args: CreateArgs<'_>) -> Result<()> {
     if certificate.is_some() && !hybrid_certificates.is_empty() {
         anyhow::bail!("--certificate and --hybrid-certificate cannot be mixed");
     }
+
+    validate_threshold_structure(threshold, shares, certificate.is_some())?;
 
     let passwords: Vec<Zeroizing<String>> =
         if passwords.is_empty() && certificate.is_none() && hybrid_certificates.is_empty() {
@@ -2238,6 +2256,9 @@ pub async fn repack(args: RepackArgs<'_>) -> Result<()> {
                         }
                     });
                     if let Some(era_crypto::EitherKeyPair::Legacy(k)) = matched {
+                        warn!(
+                            "Repack is preserving legacy X25519 certificate protection (classical security only; prefer --hybrid-certificate to upgrade to post-quantum ML-KEM-768)."
+                        );
                         writer_builder = writer_builder.certificate(k.certificate());
                     } else {
                         anyhow::bail!(
@@ -2361,6 +2382,12 @@ pub async fn repack(args: RepackArgs<'_>) -> Result<()> {
             dest_certificate.is_some(),
         )?;
         check_threshold_duplicates(&dest_pw_source, &dest_hybrid_certs)?;
+
+        if threshold.is_none() && (dest_pw_source.len() > 1 || dest_hybrid_certs.len() > 1) {
+            anyhow::bail!(
+                "Multiple --dest-password / --hybrid-certificate values require --threshold and --shares"
+            );
+        }
 
         writer_builder = configure_builder_auth(
             writer_builder,
