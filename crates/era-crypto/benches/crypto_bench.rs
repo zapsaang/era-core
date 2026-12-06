@@ -259,10 +259,12 @@ fn bench_key_exchange_vs_argon2(c: &mut Criterion) {
 
 /// Benchmark Hybrid KEM (X25519 + ML-KEM-768) operations
 ///
-/// This measures the performance overhead of post-quantum cryptography:
-/// - Keypair generation: ~2-5ms expected
-/// - Encapsulation: ~0.5ms expected
-/// - Decapsulation: ~0.5ms expected
+/// Measured host x86_64 medians with pure-Rust `fips203 0.5.0`
+/// (vs pre-migration AVX2 `pqcrypto-mlkem 0.1.1`: 26.8 / 70.6 / 57.3 / 128.4 µs):
+/// - Keypair generation: ~71.6 µs
+/// - Encapsulation: ~117.2 µs
+/// - Decapsulation: ~118.9 µs
+/// - Full roundtrip: ~237.5 µs
 fn bench_hybrid_kem(c: &mut Criterion) {
     use era_crypto::hybrid_kem::{decapsulate, encapsulate, generate_keypair};
 

@@ -463,7 +463,46 @@ mod tests {
             "expected InvalidKey for corrupted H(ek), got: {err_h:?}"
         );
 
-        // Case B: non-canonical s_hat 12-bit coefficient 4095 (>= q = 3329) at offset 32..34.
+        // Case B: s_hat canonical modulus boundary (q = 3329) at coefficients (0, 0) and (2, 255).
+        // Even coefficient (0, 0) lives at bytes 32..34 (low nibble of byte 33).
+        let mut ok_boundary_first = base.clone();
+        ok_boundary_first[32] = 0x00;
+        ok_boundary_first[33] = (ok_boundary_first[33] & 0xF0) | 0x0D; // 3328 = 0xD00 (< q)
+        assert!(
+            HybridSecretKey::from_bytes(&ok_boundary_first).is_ok(),
+            "canonical s_hat boundary q-1 (3328) at (0, 0) must be accepted"
+        );
+
+        let mut bad_boundary_first = ok_boundary_first.clone();
+        bad_boundary_first[32] = 0x01; // 3329 = 0xD01 (== q)
+        let Err(err_q_first) = HybridSecretKey::from_bytes(&bad_boundary_first) else {
+            panic!("non-canonical s_hat == q (3329) at (0, 0) must be rejected");
+        };
+        assert!(
+            matches!(err_q_first, EraError::InvalidKey(_)),
+            "expected InvalidKey for s_hat == 3329 at (0, 0), got: {err_q_first:?}"
+        );
+
+        // Odd last coefficient (2, 255) lives at bytes 32+1150..32+1152 (high nibble of 1150, byte 1151).
+        let mut ok_boundary_last = base.clone();
+        ok_boundary_last[32 + 1150] &= 0x0F;
+        ok_boundary_last[32 + 1151] = 0xD0; // 3328 = 0xD00 (< q)
+        assert!(
+            HybridSecretKey::from_bytes(&ok_boundary_last).is_ok(),
+            "canonical s_hat boundary q-1 (3328) at (2, 255) must be accepted"
+        );
+
+        let mut bad_boundary_last = ok_boundary_last.clone();
+        bad_boundary_last[32 + 1150] = (bad_boundary_last[32 + 1150] & 0x0F) | 0x10; // 3329 = 0xD01
+        let Err(err_q_last) = HybridSecretKey::from_bytes(&bad_boundary_last) else {
+            panic!("non-canonical s_hat == q (3329) at (2, 255) must be rejected");
+        };
+        assert!(
+            matches!(err_q_last, EraError::InvalidKey(_)),
+            "expected InvalidKey for s_hat == 3329 at (2, 255), got: {err_q_last:?}"
+        );
+
+        // Case C: non-canonical s_hat 12-bit coefficient 4095 (>= q = 3329) at offset 32..34.
         let mut bad_s = base;
         bad_s[32] = 0xFF;
         bad_s[33] = 0x0F;
