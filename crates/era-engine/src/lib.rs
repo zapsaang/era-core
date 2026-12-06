@@ -11,10 +11,11 @@
 //!
 //! - **Password mode**: Traditional Argon2id key derivation (~50-300ms overhead).
 //! - **Legacy Certificate mode**: X25519 key exchange (~0.05ms overhead).
-//! - **Hybrid KEM Certificate mode**: X25519 + Kyber-768 for post-quantum key encapsulation.
+//! - **Hybrid KEM Certificate mode**: X25519 + ML-KEM-768 for post-quantum key encapsulation.
 //! - **Multi-recipient (OR) mode**: Password and certificate (legacy or hybrid) as separate
 //!   recipient slots under AnyOfN. Either credential can unlock the archive.
-//! - **Threshold mode**: T-of-N Shamir secret sharing across passwords or hybrid certificates.
+//! - **Threshold mode**: T-of-N Shamir secret sharing across passwords, hybrid certificates,
+//!   or a mixed combination of both (keep password count `< T` to preserve post-quantum security).
 //!
 //! **Caution**: Certificate modes provide high-performance key exchange, but the engine
 //! does not perform automated identity verification. Certificate trust should be managed

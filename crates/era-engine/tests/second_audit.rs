@@ -1322,27 +1322,84 @@ async fn behavioral_hybrid_kem_threshold_requires_two_keys() {
     }
 }
 
-/// Mixed threshold families (password + hybrid cert) are rejected.
+/// Legacy X25519 mixed threshold is rejected, while HybridKem + Password mixed threshold succeeds and enforces T-of-N.
 #[tokio::test]
 async fn behavioral_mixed_threshold_rejected() {
     let temp_dir = TempDir::new().unwrap();
-    let archive_path = temp_dir.path().join("mixed_threshold.era");
-
+    let legacy_kp = era_crypto::EraKeyPair::generate().unwrap();
     let kp = era_engine::HybridKeyPair::generate();
 
-    let result = era_engine::ArchiveWriterBuilder::new(&archive_path)
+    let mut cfg = era_common::ArchiveConfig {
+        erasure: None,
+        ..Default::default()
+    };
+    cfg.encryption.kdf_memory_cost = 1024;
+    cfg.encryption.kdf_time_cost = 1;
+
+    // 1. Legacy X25519 certificate + password in Threshold(2) must still be rejected.
+    let legacy_res =
+        era_engine::ArchiveWriterBuilder::new(temp_dir.path().join("legacy_mixed.era"))
+            .auth_mode(era_engine::AuthMode::Hybrid {
+                password: zeroize::Zeroizing::new("secret".into()),
+                certificate: legacy_kp.certificate(),
+            })
+            .access_policy(era_volume::AccessPolicy::Threshold(2))
+            .config(cfg.clone())
+            .build()
+            .await;
+    assert!(
+        matches!(legacy_res, Err(era_common::EraError::InvalidConfig(_))),
+        "Legacy X25519 mixed threshold must still be rejected"
+    );
+
+    // 2. HybridKem + password mixed threshold succeeds and requires both shares to unlock.
+    let archive_path = temp_dir.path().join("mixed_threshold.era");
+    let test_file = temp_dir.path().join("payload.txt");
+    fs::write(&test_file, b"mixed pq threshold").unwrap();
+
+    let mut writer = era_engine::ArchiveWriterBuilder::new(&archive_path)
         .password("secret")
         .add_hybrid_certificate(kp.certificate())
         .access_policy(era_volume::AccessPolicy::Threshold(2))
-        .config(era_common::ArchiveConfig {
-            erasure: None,
-            ..Default::default()
-        })
+        .config(cfg)
         .build()
-        .await;
+        .await
+        .expect("HybridKem + Password Threshold(2) must succeed");
+    writer.add_file(&test_file).await.unwrap();
+    writer.finalize().await.unwrap();
 
+    let single_err = match era_engine::ArchiveReader::open(&archive_path, "secret").await {
+        Err(e) => e,
+        Ok(_) => panic!("password alone must not unlock 2-of-2 mixed threshold archive"),
+    };
     assert!(
-        result.is_err(),
-        "Mixed threshold (password + hybrid certificate) must be rejected"
+        matches!(
+            single_err,
+            era_common::EraError::ThresholdNotMet {
+                required: 2,
+                provided: 1
+            }
+        ),
+        "expected ThresholdNotMet(2, 1), got: {single_err:?}"
+    );
+
+    let out_dir = temp_dir.path().join("out");
+    let p_cert = Box::new(era_engine::auth::HybridCertificateProvider::new(kp));
+    let p_pw = Box::new(era_engine::auth::PasswordProvider::new(
+        "secret".to_string(),
+    ));
+    let mut reader =
+        era_engine::ArchiveReader::open_with_providers(&archive_path, vec![p_cert, p_pw])
+            .await
+            .unwrap();
+    reader.load_catalog().await.unwrap();
+    let stats = reader
+        .extract_all(&era_engine::ExtractOptions::new(&out_dir))
+        .await
+        .unwrap();
+    assert_eq!(stats.extracted, 1);
+    assert_eq!(
+        fs::read(out_dir.join("payload.txt")).unwrap(),
+        b"mixed pq threshold"
     );
 }

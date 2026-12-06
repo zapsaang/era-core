@@ -63,20 +63,88 @@ async fn r1_09_new_ew_01_threshold_rejects_unsupported_and_mixed_auth_modes() {
         "Threshold with AuthMode::Hybrid must be rejected cleanly"
     );
 
-    let hybrid_pq_res = ArchiveWriter::builder(temp.path().join("thresh_pq_mixed.era"))
+    let pq_mixed_archive = temp.path().join("thresh_pq_mixed.era");
+    let input_file = temp.path().join("mixed.txt");
+    fs::write(&input_file, b"r1 mixed pq threshold").unwrap();
+
+    let mut writer = ArchiveWriter::builder(&pq_mixed_archive)
         .config(fast_config())
         .enable_erasure(false)
         .auth_mode(AuthMode::HybridKemWithPassword {
             password: zeroize::Zeroizing::new("secret-1".into()),
             certificate: hybrid_kp.certificate(),
         })
-        .add_password("secret-2")
         .access_policy(AccessPolicy::Threshold(2))
         .build()
-        .await;
+        .await
+        .expect("Threshold(2) with HybridKemWithPassword must succeed");
+    writer.add_file(&input_file).await.unwrap();
+    writer.finalize().await.unwrap();
+
+    let cert_only_err = match ArchiveReader::open_with_providers(
+        &pq_mixed_archive,
+        vec![Box::new(era_engine::auth::HybridCertificateProvider::new(
+            hybrid_kp.clone(),
+        ))],
+    )
+    .await
+    {
+        Err(e) => e,
+        Ok(_) => panic!("hybrid cert alone must not unlock 2-of-2 mixed threshold"),
+    };
     assert!(
-        matches!(hybrid_pq_res, Err(EraError::InvalidConfig(_))),
-        "Threshold with HybridKemWithPassword must be rejected cleanly"
+        matches!(
+            cert_only_err,
+            EraError::ThresholdNotMet {
+                required: 2,
+                provided: 1
+            }
+        ),
+        "expected ThresholdNotMet(2, 1), got: {cert_only_err:?}"
+    );
+
+    let pw_only_err = match ArchiveReader::open_with_providers(
+        &pq_mixed_archive,
+        vec![Box::new(era_engine::auth::PasswordProvider::new(
+            "secret-1".to_string(),
+        ))],
+    )
+    .await
+    {
+        Err(e) => e,
+        Ok(_) => panic!("password alone must not unlock 2-of-2 mixed threshold"),
+    };
+    assert!(
+        matches!(
+            pw_only_err,
+            EraError::ThresholdNotMet {
+                required: 2,
+                provided: 1
+            }
+        ),
+        "expected ThresholdNotMet(2, 1), got: {pw_only_err:?}"
+    );
+
+    let out_dir = temp.path().join("mixed_out");
+    let mut reader = ArchiveReader::open_with_providers(
+        &pq_mixed_archive,
+        vec![
+            Box::new(era_engine::auth::HybridCertificateProvider::new(hybrid_kp)),
+            Box::new(era_engine::auth::PasswordProvider::new(
+                "secret-1".to_string(),
+            )),
+        ],
+    )
+    .await
+    .expect("hybrid cert + password must unlock 2-of-2 mixed threshold");
+    reader.load_catalog().await.unwrap();
+    reader
+        .extract_all(&ExtractOptions::new(&out_dir))
+        .await
+        .unwrap();
+    assert_eq!(
+        fs::read(out_dir.join("mixed.txt")).unwrap(),
+        b"r1 mixed pq threshold"
     );
 }
 

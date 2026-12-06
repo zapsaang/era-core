@@ -238,13 +238,18 @@ mod low_severity {
         let source = include_str!("../src/writer.rs");
 
         assert!(
+            source.contains("additional_passwords: Vec<Zeroizing<String>>"),
+            "builder additional_passwords field must be typed as Vec<Zeroizing<String>>"
+        );
+        assert!(
             source.contains("let mut all_passwords: Vec<zeroize::Zeroizing<String>>"),
             "threshold password collection must be typed as Vec<Zeroizing<String>>"
         );
         assert!(
             source.contains("zeroize::Zeroizing::new(pwd.as_str().to_string())")
-                && source.contains(".map(|p| zeroize::Zeroizing::new(p.clone()))"),
-            "primary and additional threshold passwords must be wrapped in Zeroizing"
+                && source
+                    .contains("all_passwords.extend(self.additional_passwords.iter().cloned())"),
+            "primary and additional threshold passwords must remain wrapped in Zeroizing"
         );
     }
 

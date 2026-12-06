@@ -751,3 +751,379 @@ fn test_legacy_hybrid_archive_without_key_id_still_unlocks() {
         "key_id=None slot must fall back to full decapsulation"
     );
 }
+
+fn fast_test_config_no_ec() -> ArchiveConfig {
+    let mut cfg = test_config_no_ec();
+    cfg.encryption.kdf_memory_cost = 1024;
+    cfg.encryption.kdf_time_cost = 1;
+    cfg
+}
+
+#[tokio::test]
+async fn test_mixed_threshold_2of2_hybrid_cert_and_password_roundtrip() {
+    use era_engine::auth::{HybridCertificateProvider, PasswordProvider};
+    use era_engine::AuthMode;
+
+    let temp_dir = TempDir::new().unwrap();
+    let archive_path = temp_dir.path().join("mixed_2of2.era");
+    let test_file = temp_dir.path().join("secret.bin");
+    let payload = b"mixed threshold 2-of-2 post-quantum payload";
+    fs::write(&test_file, payload).unwrap();
+
+    let kp = era_engine::HybridKeyPair::generate();
+
+    let mut writer = ArchiveWriterBuilder::new(&archive_path)
+        .auth_mode(AuthMode::HybridKemWithPassword {
+            password: zeroize::Zeroizing::new("archive-secret-2of2".into()),
+            certificate: kp.certificate(),
+        })
+        .access_policy(era_volume::AccessPolicy::Threshold(2))
+        .config(fast_test_config_no_ec())
+        .build()
+        .await
+        .expect("mixed 2-of-2 Threshold(2) with HybridKemWithPassword must succeed");
+    writer.add_file(&test_file).await.unwrap();
+    writer.finalize().await.unwrap();
+
+    // Only HybridCertificateProvider -> ThresholdNotMet(2, 1)
+    let err_cert_only = match ArchiveReader::open_with_providers(
+        &archive_path,
+        vec![Box::new(HybridCertificateProvider::new(kp.clone()))],
+    )
+    .await
+    {
+        Err(e) => e,
+        Ok(_) => panic!("cert alone must not unlock 2-of-2 mixed threshold"),
+    };
+    assert!(
+        matches!(
+            err_cert_only,
+            EraError::ThresholdNotMet {
+                required: 2,
+                provided: 1
+            }
+        ),
+        "expected ThresholdNotMet(2, 1), got: {err_cert_only:?}"
+    );
+
+    // Only PasswordProvider -> ThresholdNotMet(2, 1)
+    let err_pw_only = match ArchiveReader::open_with_providers(
+        &archive_path,
+        vec![Box::new(PasswordProvider::new(
+            "archive-secret-2of2".to_string(),
+        ))],
+    )
+    .await
+    {
+        Err(e) => e,
+        Ok(_) => panic!("password alone must not unlock 2-of-2 mixed threshold"),
+    };
+    assert!(
+        matches!(
+            err_pw_only,
+            EraError::ThresholdNotMet {
+                required: 2,
+                provided: 1
+            }
+        ),
+        "expected ThresholdNotMet(2, 1), got: {err_pw_only:?}"
+    );
+
+    // Duplicate PasswordProviders must still count as only 1 share
+    let err_dup_pw = match ArchiveReader::open_with_providers(
+        &archive_path,
+        vec![
+            Box::new(PasswordProvider::new("archive-secret-2of2".to_string())),
+            Box::new(PasswordProvider::new("archive-secret-2of2".to_string())),
+        ],
+    )
+    .await
+    {
+        Err(e) => e,
+        Ok(_) => panic!("duplicate passwords must not satisfy threshold 2"),
+    };
+    assert!(
+        matches!(
+            err_dup_pw,
+            EraError::ThresholdNotMet {
+                required: 2,
+                provided: 1
+            }
+        ),
+        "expected ThresholdNotMet(2, 1) for duplicate passwords, got: {err_dup_pw:?}"
+    );
+
+    // Combined HybridCertificateProvider + PasswordProvider -> extracts exact content
+    let mut reader = ArchiveReader::open_with_providers(
+        &archive_path,
+        vec![
+            Box::new(HybridCertificateProvider::new(kp)),
+            Box::new(PasswordProvider::new("archive-secret-2of2".to_string())),
+        ],
+    )
+    .await
+    .expect("both hybrid keypair and password must unlock mixed 2-of-2 archive");
+    reader.load_catalog().await.unwrap();
+    let out_dir = temp_dir.path().join("out");
+    let stats = reader
+        .extract_all(&era_engine::ExtractOptions::new(&out_dir))
+        .await
+        .unwrap();
+    assert_eq!(stats.extracted, 1);
+    assert_eq!(fs::read(out_dir.join("secret.bin")).unwrap(), payload);
+}
+
+#[tokio::test]
+async fn test_mixed_threshold_2of3_two_hybrid_certs_one_password() {
+    use era_engine::auth::{HybridCertificateProvider, PasswordProvider};
+    use era_engine::AuthMode;
+
+    let temp_dir = TempDir::new().unwrap();
+    let archive_path = temp_dir.path().join("mixed_2of3.era");
+    let test_file = temp_dir.path().join("data.bin");
+    let payload = b"mixed threshold 2-of-3 pq payload";
+    fs::write(&test_file, payload).unwrap();
+
+    let kp1 = era_engine::HybridKeyPair::generate();
+    let kp2 = era_engine::HybridKeyPair::generate();
+    let pw = "mixed-2of3-password";
+
+    let mut writer = ArchiveWriterBuilder::new(&archive_path)
+        .auth_mode(AuthMode::HybridKemWithPassword {
+            password: zeroize::Zeroizing::new(pw.into()),
+            certificate: kp1.certificate(),
+        })
+        .add_hybrid_certificate(kp2.certificate())
+        .access_policy(era_volume::AccessPolicy::Threshold(2))
+        .config(fast_test_config_no_ec())
+        .build()
+        .await
+        .expect("mixed 2-of-3 Threshold(2) must succeed");
+    writer.add_file(&test_file).await.unwrap();
+    writer.finalize().await.unwrap();
+
+    // Any single credential must fail with ThresholdNotMet(2, 1)
+    let singles: Vec<Vec<Box<dyn AuthProvider>>> = vec![
+        vec![Box::new(HybridCertificateProvider::new(kp1.clone()))],
+        vec![Box::new(HybridCertificateProvider::new(kp2.clone()))],
+        vec![Box::new(PasswordProvider::new(pw.to_string()))],
+    ];
+    for providers in singles {
+        let err = match ArchiveReader::open_with_providers(&archive_path, providers).await {
+            Err(e) => e,
+            Ok(_) => panic!("single credential must not unlock 2-of-3 threshold"),
+        };
+        assert!(
+            matches!(
+                err,
+                EraError::ThresholdNotMet {
+                    required: 2,
+                    provided: 1
+                }
+            ),
+            "expected ThresholdNotMet(2, 1), got: {err:?}"
+        );
+    }
+
+    // All three 2-of-3 pairs must succeed and extract identically
+    let pairs: Vec<(&str, Vec<Box<dyn AuthProvider>>)> = vec![
+        (
+            "c1_c2",
+            vec![
+                Box::new(HybridCertificateProvider::new(kp1.clone())),
+                Box::new(HybridCertificateProvider::new(kp2.clone())),
+            ],
+        ),
+        (
+            "c1_pw",
+            vec![
+                Box::new(HybridCertificateProvider::new(kp1)),
+                Box::new(PasswordProvider::new(pw.to_string())),
+            ],
+        ),
+        (
+            "c2_pw",
+            vec![
+                Box::new(HybridCertificateProvider::new(kp2)),
+                Box::new(PasswordProvider::new(pw.to_string())),
+            ],
+        ),
+    ];
+    for (label, providers) in pairs {
+        let mut reader = ArchiveReader::open_with_providers(&archive_path, providers)
+            .await
+            .unwrap_or_else(|e| panic!("pair {label} must unlock: {e:?}"));
+        reader.load_catalog().await.unwrap();
+        let out_dir = temp_dir.path().join(format!("out_{label}"));
+        reader
+            .extract_all(&era_engine::ExtractOptions::new(&out_dir))
+            .await
+            .unwrap();
+        assert_eq!(fs::read(out_dir.join("data.bin")).unwrap(), payload);
+    }
+}
+
+#[tokio::test]
+async fn test_threshold_rejects_duplicate_credentials_in_engine() {
+    let temp_dir = TempDir::new().unwrap();
+    let kp1 = era_engine::HybridKeyPair::generate();
+
+    let dup_pw_res = ArchiveWriterBuilder::new(temp_dir.path().join("dup_pw.era"))
+        .password("duplicate-secret")
+        .add_password("duplicate-secret")
+        .access_policy(era_volume::AccessPolicy::Threshold(2))
+        .config(fast_test_config_no_ec())
+        .build()
+        .await;
+    assert!(
+        matches!(dup_pw_res, Err(EraError::InvalidConfig(_))),
+        "duplicate threshold passwords must be rejected in engine"
+    );
+
+    let dup_cert_res = ArchiveWriterBuilder::new(temp_dir.path().join("dup_cert.era"))
+        .hybrid_certificate(kp1.certificate())
+        .add_hybrid_certificate(kp1.certificate())
+        .access_policy(era_volume::AccessPolicy::Threshold(2))
+        .config(fast_test_config_no_ec())
+        .build()
+        .await;
+    assert!(
+        matches!(dup_cert_res, Err(EraError::InvalidConfig(_))),
+        "duplicate threshold hybrid certificates must be rejected in engine"
+    );
+}
+
+#[tokio::test]
+async fn test_anyofn_rejects_stray_additional_credentials() {
+    let temp_dir = TempDir::new().unwrap();
+    let kp1 = era_engine::HybridKeyPair::generate();
+    let kp2 = era_engine::HybridKeyPair::generate();
+
+    let stray_pw_res = ArchiveWriterBuilder::new(temp_dir.path().join("stray_pw.era"))
+        .password("primary-pw")
+        .add_password("extra-pw")
+        .config(fast_test_config_no_ec())
+        .build()
+        .await;
+    assert!(
+        matches!(stray_pw_res, Err(EraError::InvalidConfig(_))),
+        "AnyOfN must reject stray add_password"
+    );
+
+    let stray_cert_res = ArchiveWriterBuilder::new(temp_dir.path().join("stray_cert.era"))
+        .hybrid_certificate(kp1.certificate())
+        .add_hybrid_certificate(kp2.certificate())
+        .config(fast_test_config_no_ec())
+        .build()
+        .await;
+    assert!(
+        matches!(stray_cert_res, Err(EraError::InvalidConfig(_))),
+        "AnyOfN must reject stray add_hybrid_certificate"
+    );
+
+    // Also verify append_existing rejects stray additional credentials instead of ignoring them
+    let append_archive = temp_dir.path().join("append_base.era");
+    let src_file = temp_dir.path().join("base.txt");
+    fs::write(&src_file, b"base payload").unwrap();
+    let mut writer = ArchiveWriterBuilder::new(&append_archive)
+        .password("base-pw")
+        .config(fast_test_config_no_ec())
+        .build()
+        .await
+        .unwrap();
+    writer.add_file(&src_file).await.unwrap();
+    writer.finalize().await.unwrap();
+
+    let append_stray_pw = ArchiveWriterBuilder::new(&append_archive)
+        .password("base-pw")
+        .add_password("ignored-pw")
+        .append_existing(true)
+        .config(fast_test_config_no_ec())
+        .build()
+        .await;
+    assert!(
+        matches!(append_stray_pw, Err(EraError::InvalidConfig(_))),
+        "append_existing must reject stray add_password"
+    );
+
+    let append_stray_cert = ArchiveWriterBuilder::new(&append_archive)
+        .password("base-pw")
+        .add_hybrid_certificate(kp1.certificate())
+        .append_existing(true)
+        .config(fast_test_config_no_ec())
+        .build()
+        .await;
+    assert!(
+        matches!(append_stray_cert, Err(EraError::InvalidConfig(_))),
+        "append_existing must reject stray add_hybrid_certificate"
+    );
+}
+
+#[tokio::test]
+async fn test_oversized_threshold_header_fails_without_creating_orphan_volume() {
+    let temp_dir = TempDir::new().unwrap();
+    let archive_path = temp_dir.path().join("oversized.era");
+    let kp1 = era_engine::HybridKeyPair::generate();
+    let kp2 = era_engine::HybridKeyPair::generate();
+    let kp3 = era_engine::HybridKeyPair::generate();
+    let kp4 = era_engine::HybridKeyPair::generate();
+
+    // 4 HybridKem slots (~4 * 1189B = 4756B) exceed SuperHeader's 4096B HEADER_SIZE.
+    let res = ArchiveWriterBuilder::new(&archive_path)
+        .hybrid_certificate(kp1.certificate())
+        .add_hybrid_certificate(kp2.certificate())
+        .add_hybrid_certificate(kp3.certificate())
+        .add_hybrid_certificate(kp4.certificate())
+        .access_policy(era_volume::AccessPolicy::Threshold(2))
+        .config(fast_test_config_no_ec())
+        .build()
+        .await;
+
+    assert!(
+        matches!(res, Err(EraError::Serialization(_))),
+        "oversized header must fail with Serialization error"
+    );
+    assert!(
+        !archive_path.exists(),
+        "oversized header failure must not leave a 0-byte orphan volume on disk"
+    );
+    assert_eq!(
+        fs::read_dir(temp_dir.path()).unwrap().count(),
+        0,
+        "output directory must remain empty when header size preflight fails"
+    );
+}
+
+#[tokio::test]
+async fn test_threshold_rejects_implicit_default_empty_password() {
+    let temp_dir = TempDir::new().unwrap();
+    let archive_path = temp_dir.path().join("implicit_default_pw.era");
+    let kp = era_engine::HybridKeyPair::generate();
+
+    // Omit primary .password()/.hybrid_certificate() setter; builder must NOT inject empty AuthMode::default().
+    let res_pw_only =
+        ArchiveWriterBuilder::new(temp_dir.path().join("implicit_default_pw_only.era"))
+            .add_password("pw1")
+            .access_policy(era_volume::AccessPolicy::Threshold(2))
+            .config(fast_test_config_no_ec())
+            .build()
+            .await;
+    assert!(
+        matches!(res_pw_only, Err(EraError::InvalidConfig(_))),
+        "Threshold with only add_password (omitting primary setter) must be rejected"
+    );
+
+    let res = ArchiveWriterBuilder::new(&archive_path)
+        .add_password("pw1")
+        .add_hybrid_certificate(kp.certificate())
+        .access_policy(era_volume::AccessPolicy::Threshold(2))
+        .config(fast_test_config_no_ec())
+        .build()
+        .await;
+
+    assert!(
+        matches!(res, Err(EraError::InvalidConfig(_))),
+        "Threshold without explicit primary credential must be rejected"
+    );
+    assert!(!archive_path.exists());
+}

@@ -174,7 +174,7 @@ pub enum AuthMode {
         certificate: EraCertificate,
     },
 
-    /// Post-quantum certificate authentication using X25519 + Kyber-768 hybrid KEM.
+    /// Post-quantum certificate authentication using X25519 + ML-KEM-768 hybrid KEM.
     HybridKemCertificate(HybridCertificate),
 
     /// Multi-recipient mode with a password slot and a hybrid certificate slot.
@@ -274,6 +274,8 @@ pub struct ArchiveWriterBuilder {
     output_path: PathBuf,
     /// Authentication mode (password, certificate, or hybrid)
     auth_mode: AuthMode,
+    /// Tracks whether an explicit primary credential setter was called
+    auth_mode_explicit: bool,
     config: ArchiveConfig,
     enable_cdc: bool,
     chunker_config: Option<ChunkerConfig>,
@@ -299,7 +301,7 @@ pub struct ArchiveWriterBuilder {
     /// Access policy for multi-party decryption
     access_policy: era_volume::AccessPolicy,
     /// Additional passwords for threshold mode
-    additional_passwords: Vec<String>,
+    additional_passwords: Vec<Zeroizing<String>>,
     /// Additional hybrid certificates for threshold mode
     additional_hybrid_certificates: Vec<HybridCertificate>,
     /// Private keypair for unlocking an existing legacy certificate archive in append mode
@@ -314,6 +316,7 @@ impl ArchiveWriterBuilder {
         Self {
             output_path: output_path.into(),
             auth_mode: AuthMode::default(),
+            auth_mode_explicit: false,
             config: ArchiveConfig::default(),
             enable_cdc: true, // MANDATORY DEFAULT: CDC enabled for k-Bounded Best-Fit
             chunker_config: None,
@@ -347,6 +350,7 @@ impl ArchiveWriterBuilder {
     /// For faster key derivation, consider using `certificate()` instead.
     pub fn password(mut self, password: impl Into<String>) -> Self {
         self.auth_mode = AuthMode::Password(Zeroizing::new(password.into()));
+        self.auth_mode_explicit = true;
         self
     }
 
@@ -367,12 +371,14 @@ impl ArchiveWriterBuilder {
     /// ```
     pub fn certificate(mut self, cert: EraCertificate) -> Self {
         self.auth_mode = AuthMode::Certificate(cert);
+        self.auth_mode_explicit = true;
         self
     }
 
     /// Set the legacy keypair for both creating and appending to a certificate-encrypted archive.
     pub fn keypair(mut self, keypair: EraKeyPair) -> Self {
         self.auth_mode = AuthMode::Certificate(keypair.certificate());
+        self.auth_mode_explicit = true;
         self.append_keypair = Some(keypair);
         self
     }
@@ -386,15 +392,17 @@ impl ArchiveWriterBuilder {
 
     /// Set the recipient hybrid certificate (post-quantum certificate mode).
     ///
-    /// This uses X25519 + Kyber-768 hybrid KEM for post-quantum security.
+    /// This uses X25519 + ML-KEM-768 hybrid KEM for post-quantum security.
     pub fn hybrid_certificate(mut self, cert: HybridCertificate) -> Self {
         self.auth_mode = AuthMode::HybridKemCertificate(cert);
+        self.auth_mode_explicit = true;
         self
     }
 
     /// Set the hybrid keypair for both creating and appending to a hybrid-certificate archive.
     pub fn hybrid_keypair(mut self, keypair: HybridKeyPair) -> Self {
         self.auth_mode = AuthMode::HybridKemCertificate(keypair.certificate());
+        self.auth_mode_explicit = true;
         self.append_hybrid_keypair = Some(keypair);
         self
     }
@@ -409,6 +417,7 @@ impl ArchiveWriterBuilder {
     /// Set the authentication mode directly.
     pub fn auth_mode(mut self, mode: AuthMode) -> Self {
         self.auth_mode = mode;
+        self.auth_mode_explicit = true;
         self
     }
 
@@ -533,18 +542,19 @@ impl ArchiveWriterBuilder {
 
     /// Add an additional password for threshold mode.
     ///
-    /// The primary password is set via `.password()`. Additional passwords
-    /// are added here. For `Threshold(t)`, you need at least `t` total passwords.
+    /// The primary password is set via `.password()` or `.auth_mode(...)`. Additional passwords
+    /// are added here. For `Threshold(t)`, total credentials (passwords + hybrid certificates) must be >= `t`.
     pub fn add_password(mut self, password: impl Into<String>) -> Self {
-        self.additional_passwords.push(password.into());
+        self.additional_passwords
+            .push(Zeroizing::new(password.into()));
         self
     }
 
     /// Add an additional hybrid certificate for threshold mode.
     ///
-    /// The primary hybrid certificate is set via `.hybrid_certificate()`.
+    /// The primary hybrid certificate is set via `.hybrid_certificate()` or `.auth_mode(...)`.
     /// Additional hybrid certificates are added here.
-    /// For `Threshold(t)`, you need at least `t` total hybrid certificates.
+    /// For `Threshold(t)`, total credentials (hybrid certificates + passwords) must be >= `t`.
     pub fn add_hybrid_certificate(mut self, cert: HybridCertificate) -> Self {
         self.additional_hybrid_certificates.push(cert);
         self
@@ -579,7 +589,7 @@ impl ArchiveWriterBuilder {
             validate_builder_password(password, "primary")?;
         }
         for (idx, extra_pw) in self.additional_passwords.iter().enumerate() {
-            validate_builder_password(extra_pw, &format!("additional #{idx}"))?;
+            validate_builder_password(extra_pw.as_str(), &format!("additional #{idx}"))?;
         }
 
         let mut archive_id = ArchiveId::new();
@@ -682,6 +692,14 @@ impl ArchiveWriterBuilder {
             if loaded_header.config().erasure.is_some() || explicit_enable_erasure == Some(true) {
                 return Err(era_common::EraError::InvalidFormat(
                     "Append mode is not supported for erasure-coded archives".into(),
+                ));
+            }
+            if !self.additional_passwords.is_empty()
+                || !self.additional_hybrid_certificates.is_empty()
+            {
+                return Err(era_common::EraError::InvalidConfig(
+                    "Additional passwords or hybrid certificates require AccessPolicy::Threshold(t) and are unsupported in append mode"
+                        .into(),
                 ));
             }
             drop(vol0_reader);
@@ -992,6 +1010,23 @@ impl ArchiveWriterBuilder {
                         archive_salt = Salt::from_bytes(*loaded_header.salt());
                         recipients = loaded_header.recipients().to_vec();
 
+                        if !self.additional_hybrid_certificates.is_empty() {
+                            return Err(era_common::EraError::InvalidConfig(
+                                "Additional hybrid certificates are unsupported when resuming archive creation"
+                                    .into(),
+                            ));
+                        }
+                        if matches!(
+                            loaded_header.access_policy(),
+                            era_volume::AccessPolicy::AnyOfN
+                        ) && !self.additional_passwords.is_empty()
+                        {
+                            return Err(era_common::EraError::InvalidConfig(
+                                "Additional passwords require AccessPolicy::Threshold(t) and are unsupported on AnyOfN resume"
+                                    .into(),
+                            ));
+                        }
+
                         let providers = build_unlock_auth_providers(
                             &self.auth_mode,
                             &self.additional_passwords,
@@ -1065,271 +1100,67 @@ impl ArchiveWriterBuilder {
             })?;
             (session, volume_key, append.encrypted_volume_key().clone())
         } else {
-            if matches!(self.access_policy, era_volume::AccessPolicy::Threshold(_)) {
-                match &self.auth_mode {
-                    AuthMode::Password(_) | AuthMode::HybridKemCertificate(_) => {}
-                    AuthMode::Certificate(_) => {
+            let session = KeySession::from_master_key(&master_key)?;
+            let kdf_params = KdfParams {
+                memory_cost: config.encryption.kdf_memory_cost,
+                time_cost: config.encryption.kdf_time_cost,
+                parallelism: 4,
+            };
+
+            match self.access_policy {
+                era_volume::AccessPolicy::AnyOfN => {
+                    if !self.additional_passwords.is_empty()
+                        || !self.additional_hybrid_certificates.is_empty()
+                    {
                         return Err(era_common::EraError::InvalidConfig(
-                            "Threshold access policy is not supported with legacy X25519 Certificate authentication"
+                            "Additional passwords or hybrid certificates require AccessPolicy::Threshold(t)"
                                 .into(),
                         ));
                     }
-                    AuthMode::Hybrid { .. } | AuthMode::HybridKemWithPassword { .. } => {
-                        return Err(era_common::EraError::InvalidConfig(
-                            "Mixed threshold (password + certificate) is not supported".into(),
-                        ));
-                    }
-                }
-            }
-            let session = KeySession::from_master_key(&master_key)?;
-            // 1. Password Mode (adds password recipient(s))
-            let has_password = matches!(
-                self.auth_mode,
-                AuthMode::Password(_)
-                    | AuthMode::Hybrid { .. }
-                    | AuthMode::HybridKemWithPassword { .. }
-            );
 
-            if has_password {
-                let pwd = match &self.auth_mode {
-                    AuthMode::Password(p) => p,
-                    AuthMode::Hybrid { password, .. } => password,
-                    AuthMode::HybridKemWithPassword { password, .. } => password,
-                    _ => unreachable!(),
-                };
-
-                let kdf_params = KdfParams {
-                    memory_cost: config.encryption.kdf_memory_cost,
-                    time_cost: config.encryption.kdf_time_cost,
-                    parallelism: 4,
-                };
-
-                match self.access_policy {
-                    era_volume::AccessPolicy::Threshold(t) => {
-                        // Collect all passwords
-                        let mut all_passwords: Vec<zeroize::Zeroizing<String>> =
-                            vec![zeroize::Zeroizing::new(pwd.as_str().to_string())];
-                        all_passwords.extend(
-                            self.additional_passwords
-                                .iter()
-                                .map(|p| zeroize::Zeroizing::new(p.clone())),
+                    let maybe_pwd = match &self.auth_mode {
+                        AuthMode::Password(p)
+                        | AuthMode::Hybrid { password: p, .. }
+                        | AuthMode::HybridKemWithPassword { password: p, .. } => Some(p),
+                        AuthMode::Certificate(_) | AuthMode::HybridKemCertificate(_) => None,
+                    };
+                    if let Some(pwd) = maybe_pwd {
+                        recipients.push(
+                            wrap_password_recipient_slot(pwd.as_str(), &*master_key, &kdf_params)
+                                .await?,
                         );
-                        let n = all_passwords.len();
-
-                        if (n as u32) < t {
-                            return Err(era_common::EraError::InvalidConfig(format!(
-                                "Threshold({}) requires at least {} passwords, got {}",
-                                t, t, n
-                            )));
-                        }
-                        if t < 2 {
-                            return Err(era_common::EraError::InvalidConfig(
-                                "Threshold must be >= 2".into(),
-                            ));
-                        }
-
-                        // Reject mixed threshold families in this iteration
-                        if !self.additional_hybrid_certificates.is_empty() {
-                            return Err(era_common::EraError::InvalidConfig(
-                                "Mixed threshold (password + hybrid certificate) is not supported"
-                                    .into(),
-                            ));
-                        }
-
-                        let t_u8 = u8::try_from(t).map_err(|_| {
-                            era_common::EraError::InvalidConfig(format!(
-                                "Threshold {} exceeds maximum 255",
-                                t
-                            ))
-                        })?;
-                        let n_u8 = u8::try_from(n).map_err(|_| {
-                            era_common::EraError::InvalidConfig(format!(
-                                "Share count {} exceeds maximum 255",
-                                n
-                            ))
-                        })?;
-
-                        // Split MK into N shares with threshold T
-                        let shares = era_crypto::split_master_key(&master_key, t_u8, n_u8)?;
-
-                        // Create a recipient slot for each (password, share) pair
-                        for (password, share) in all_passwords.iter().zip(shares.iter()) {
-                            let salt = Salt::generate();
-                            let pw_bytes = Zeroizing::new(password.as_bytes().to_vec());
-                            let salt_clone = salt.clone();
-                            let kdf_clone = kdf_params.clone();
-                            let kek = tokio::task::spawn_blocking(move || {
-                                era_crypto::derive_key(&pw_bytes, &salt_clone, &kdf_clone)
-                            })
-                            .await
-                            .map_err(|e| {
-                                era_common::EraError::AsyncError(format!(
-                                    "Key derivation task failed: {e}"
-                                ))
-                            })??;
-                            let ctx = XChaCha20Poly1305Context::from_derived_key(&kek)?;
-                            let nonce = Nonce::generate();
-                            let encrypted_share = ctx.encrypt(
-                                nonce.as_bytes(),
-                                crate::auth::MK_WRAP_AAD_DOMAIN,
-                                share,
-                            )?;
-
-                            let mut combined = Vec::new();
-                            combined.extend_from_slice(nonce.as_bytes());
-                            combined.extend_from_slice(&encrypted_share);
-
-                            let p_params = PasswordSlotParams {
-                                salt: *salt.as_bytes(),
-                                kdf_memory_cost: kdf_params.memory_cost,
-                                kdf_time_cost: kdf_params.time_cost,
-                                kdf_parallelism: kdf_params.parallelism,
-                            };
-
-                            recipients.push(RecipientSlot::new(
-                                RecipientType::Argon2idPassword,
-                                None,
-                                rkyv::to_bytes::<rkyv::rancor::Error>(&p_params)
-                                    .map_err(|e| {
-                                        era_common::EraError::Serialization(e.to_string())
-                                    })?
-                                    .to_vec(),
-                                combined,
-                            ));
-                        }
                     }
-                    era_volume::AccessPolicy::AnyOfN => {
-                        // Standard: each slot encrypts the full MK
-                        let salt = Salt::generate();
-                        let pw_bytes = Zeroizing::new(pwd.as_bytes().to_vec());
-                        let salt_clone = salt.clone();
-                        let kdf_clone = kdf_params.clone();
-                        let kek = tokio::task::spawn_blocking(move || {
-                            era_crypto::derive_key(&pw_bytes, &salt_clone, &kdf_clone)
-                        })
-                        .await
-                        .map_err(|e| {
-                            era_common::EraError::AsyncError(format!(
-                                "Key derivation task failed: {e}"
-                            ))
-                        })??;
 
-                        let ctx = XChaCha20Poly1305Context::from_derived_key(&kek)?;
-                        let nonce = Nonce::generate();
-                        let encrypted_mk = ctx.encrypt(
-                            nonce.as_bytes(),
-                            crate::auth::MK_WRAP_AAD_DOMAIN,
-                            &*master_key,
-                        )?;
+                    if let AuthMode::Certificate(ref cert)
+                    | AuthMode::Hybrid {
+                        certificate: ref cert,
+                        ..
+                    } = self.auth_mode
+                    {
+                        let encapsulation = EraKeyPair::encapsulate_for(cert, &*master_key)?;
+                        key_encapsulation = Some(encapsulation.clone());
 
-                        let mut combined = Vec::new();
-                        combined.extend_from_slice(nonce.as_bytes());
-                        combined.extend_from_slice(&encrypted_mk);
-
-                        let p_params = PasswordSlotParams {
-                            salt: *salt.as_bytes(),
-                            kdf_memory_cost: kdf_params.memory_cost,
-                            kdf_time_cost: kdf_params.time_cost,
-                            kdf_parallelism: kdf_params.parallelism,
-                        };
+                        let key_id_bytes: [u8; 8] =
+                            cert.key_id()[..8].try_into().map_err(|_| {
+                                era_common::EraError::InvalidKey(
+                                    "Certificate key_id too short".into(),
+                                )
+                            })?;
 
                         recipients.push(RecipientSlot::new(
-                            RecipientType::Argon2idPassword,
-                            None,
-                            rkyv::to_bytes::<rkyv::rancor::Error>(&p_params)
-                                .map_err(|e| era_common::EraError::Serialization(e.to_string()))?
-                                .to_vec(),
-                            combined,
+                            RecipientType::X25519PubKey,
+                            Some(key_id_bytes),
+                            encapsulation.ephemeral_public.to_vec(),
+                            encapsulation.encrypted_master_key,
                         ));
                     }
-                    _ => unreachable!(),
-                }
-            }
 
-            // 2. Legacy Certificate Mode (adds a certificate recipient)
-            if let AuthMode::Certificate(ref cert)
-            | AuthMode::Hybrid {
-                certificate: ref cert,
-                ..
-            } = self.auth_mode
-            {
-                let encapsulation = EraKeyPair::encapsulate_for(cert, &*master_key)?;
-                key_encapsulation = Some(encapsulation.clone());
-
-                let key_id_bytes: [u8; 8] = cert.key_id()[..8].try_into().map_err(|_| {
-                    era_common::EraError::InvalidKey("Certificate key_id too short".into())
-                })?;
-
-                recipients.push(RecipientSlot::new(
-                    RecipientType::X25519PubKey,
-                    Some(key_id_bytes),
-                    encapsulation.ephemeral_public.to_vec(),
-                    encapsulation.encrypted_master_key,
-                ));
-            }
-
-            // 3. Hybrid KEM Certificate Mode (adds a post-quantum certificate recipient)
-            let maybe_hybrid_cert = match &self.auth_mode {
-                AuthMode::HybridKemCertificate(c) => Some(c),
-                AuthMode::HybridKemWithPassword { certificate: c, .. } => Some(c),
-                _ => None,
-            };
-
-            if let Some(cert) = maybe_hybrid_cert {
-                match self.access_policy {
-                    era_volume::AccessPolicy::Threshold(t) => {
-                        let mut all_certs = vec![cert.clone()];
-                        all_certs.extend(self.additional_hybrid_certificates.iter().cloned());
-                        let n = all_certs.len();
-
-                        if (n as u32) < t {
-                            return Err(era_common::EraError::InvalidConfig(format!(
-                                "Threshold({}) requires at least {} hybrid certificates, got {}",
-                                t, t, n
-                            )));
-                        }
-                        if t < 2 {
-                            return Err(era_common::EraError::InvalidConfig(
-                                "Threshold must be >= 2".into(),
-                            ));
-                        }
-
-                        // Reject mixed threshold families in this iteration
-                        if !self.additional_passwords.is_empty() {
-                            return Err(era_common::EraError::InvalidConfig(
-                                "Mixed threshold (password + hybrid certificate) is not supported"
-                                    .into(),
-                            ));
-                        }
-
-                        let t_u8 = u8::try_from(t).map_err(|_| {
-                            era_common::EraError::InvalidConfig(format!(
-                                "Threshold {} exceeds maximum 255",
-                                t
-                            ))
-                        })?;
-                        let n_u8 = u8::try_from(n).map_err(|_| {
-                            era_common::EraError::InvalidConfig(format!(
-                                "Share count {} exceeds maximum 255",
-                                n
-                            ))
-                        })?;
-
-                        // Split MK into N shares with threshold T
-                        let shares = era_crypto::split_master_key(&master_key, t_u8, n_u8)?;
-
-                        for (cert, share) in all_certs.iter().zip(shares.iter()) {
-                            let (params, encrypted_share) =
-                                HybridKeyPair::encapsulate_for(cert, share)?;
-                            recipients.push(RecipientSlot::new(
-                                RecipientType::HybridKem,
-                                Some(cert.key_id()),
-                                params,
-                                encrypted_share,
-                            ));
-                        }
-                    }
-                    era_volume::AccessPolicy::AnyOfN => {
+                    if let AuthMode::HybridKemCertificate(ref cert)
+                    | AuthMode::HybridKemWithPassword {
+                        certificate: ref cert,
+                        ..
+                    } = self.auth_mode
+                    {
                         let (params, encrypted_mk) =
                             HybridKeyPair::encapsulate_for(cert, &*master_key)?;
                         recipients.push(RecipientSlot::new(
@@ -1339,7 +1170,123 @@ impl ArchiveWriterBuilder {
                             encrypted_mk,
                         ));
                     }
-                    _ => unreachable!(),
+                }
+                era_volume::AccessPolicy::Threshold(t) => {
+                    if !self.auth_mode_explicit {
+                        return Err(era_common::EraError::InvalidConfig(
+                            "Threshold policy requires an explicit primary credential (.password() or .hybrid_certificate())"
+                                .into(),
+                        ));
+                    }
+
+                    // Legacy X25519 certificates remain barred from Threshold mode (no PQ protection).
+                    // PQ preservation rule for mixed Threshold: keep password slot count P < T so any
+                    // valid T-share quorum includes at least one HybridKem slot.
+                    // Capacity note: SuperHeader is fixed at 4096 bytes (~1189B per HybridKem slot,
+                    // ~107B per password slot), typically accommodating at most 3 HybridKem slots.
+                    let mut all_passwords: Vec<zeroize::Zeroizing<String>> = Vec::new();
+                    let mut all_hybrid_certs: Vec<HybridCertificate> = Vec::new();
+                    match &self.auth_mode {
+                        AuthMode::Password(pwd) => {
+                            all_passwords.push(zeroize::Zeroizing::new(pwd.as_str().to_string()));
+                        }
+                        AuthMode::HybridKemCertificate(cert) => {
+                            all_hybrid_certs.push(cert.clone());
+                        }
+                        AuthMode::HybridKemWithPassword {
+                            password: pwd,
+                            certificate: cert,
+                        } => {
+                            all_passwords.push(zeroize::Zeroizing::new(pwd.as_str().to_string()));
+                            all_hybrid_certs.push(cert.clone());
+                        }
+                        AuthMode::Certificate(_) | AuthMode::Hybrid { .. } => {
+                            return Err(era_common::EraError::InvalidConfig(
+                                "Threshold access policy is not supported with legacy X25519 Certificate authentication"
+                                    .into(),
+                            ));
+                        }
+                    }
+                    all_passwords.extend(self.additional_passwords.iter().cloned());
+                    all_hybrid_certs.extend(self.additional_hybrid_certificates.iter().cloned());
+
+                    if t < 2 {
+                        return Err(era_common::EraError::InvalidConfig(
+                            "Threshold must be >= 2".into(),
+                        ));
+                    }
+                    let t_u8 = u8::try_from(t).map_err(|_| {
+                        era_common::EraError::InvalidConfig(format!(
+                            "Threshold {} exceeds maximum 255",
+                            t
+                        ))
+                    })?;
+                    let n = all_passwords
+                        .len()
+                        .checked_add(all_hybrid_certs.len())
+                        .ok_or_else(|| {
+                            era_common::EraError::InvalidConfig("Share count overflow".into())
+                        })?;
+                    let n_u8 = u8::try_from(n).map_err(|_| {
+                        era_common::EraError::InvalidConfig(format!(
+                            "Share count {} exceeds maximum 255",
+                            n
+                        ))
+                    })?;
+                    if n_u8 < t_u8 {
+                        return Err(era_common::EraError::InvalidConfig(format!(
+                            "Threshold({}) requires at least {} credentials, got {}",
+                            t, t, n
+                        )));
+                    }
+
+                    let mut seen_passwords = HashSet::with_capacity(all_passwords.len());
+                    for pw in &all_passwords {
+                        if !seen_passwords.insert(pw.as_str()) {
+                            return Err(era_common::EraError::InvalidConfig(
+                                "Duplicate password in threshold credentials".into(),
+                            ));
+                        }
+                    }
+                    let mut seen_certs = HashSet::with_capacity(all_hybrid_certs.len());
+                    for cert in &all_hybrid_certs {
+                        if !seen_certs.insert(cert.to_bytes()) {
+                            return Err(era_common::EraError::InvalidConfig(
+                                "Duplicate hybrid certificate in threshold credentials".into(),
+                            ));
+                        }
+                    }
+
+                    let shares = era_crypto::split_master_key(&master_key, t_u8, n_u8)?;
+                    let mut share_iter = shares.into_iter();
+
+                    for password in &all_passwords {
+                        let share = share_iter.next().ok_or_else(|| {
+                            era_common::EraError::InvalidConfig("Missing threshold share".into())
+                        })?;
+                        recipients.push(
+                            wrap_password_recipient_slot(password.as_str(), &share, &kdf_params)
+                                .await?,
+                        );
+                    }
+                    for cert in &all_hybrid_certs {
+                        let share = share_iter.next().ok_or_else(|| {
+                            era_common::EraError::InvalidConfig("Missing threshold share".into())
+                        })?;
+                        let (params, encrypted_share) =
+                            HybridKeyPair::encapsulate_for(cert, &share)?;
+                        recipients.push(RecipientSlot::new(
+                            RecipientType::HybridKem,
+                            Some(cert.key_id()),
+                            params,
+                            encrypted_share,
+                        ));
+                    }
+                }
+                _ => {
+                    return Err(era_common::EraError::InvalidConfig(
+                        "Unsupported access policy".into(),
+                    ));
                 }
             }
             // Generate random Volume Key and wrap it with IK derived from MK
@@ -1483,6 +1430,14 @@ impl ArchiveWriterBuilder {
             encrypted_volume_key,
             self.access_policy,
         )?;
+        // Preflight serialized header size with worst-case varint volume indices before touching disk,
+        // preventing 0-byte orphan volume creation and late multi-volume/finalize header overflow.
+        if !append_to_existing && create_resume_manager.is_none() {
+            let mut worst_case_header = header.clone();
+            worst_case_header.set_volume_sequence(u16::MAX - 1);
+            worst_case_header.set_total_volumes(u16::MAX);
+            let _ = worst_case_header.to_bytes()?;
+        }
 
         // Unified Volume Management
         let base_path = self
@@ -3149,9 +3104,53 @@ fn encrypt_manifest_block_with_ctx(
     })
 }
 
+async fn wrap_password_recipient_slot(
+    password: &str,
+    secret_to_wrap: &[u8],
+    kdf_params: &KdfParams,
+) -> Result<RecipientSlot> {
+    let salt = Salt::generate();
+    let pw_bytes = Zeroizing::new(password.as_bytes().to_vec());
+    let salt_clone = salt.clone();
+    let kdf_clone = kdf_params.clone();
+    let kek = tokio::task::spawn_blocking(move || {
+        era_crypto::derive_key(&pw_bytes, &salt_clone, &kdf_clone)
+    })
+    .await
+    .map_err(|e| era_common::EraError::AsyncError(format!("Key derivation task failed: {e}")))??;
+
+    let ctx = XChaCha20Poly1305Context::from_derived_key(&kek)?;
+    let nonce = Nonce::generate();
+    let encrypted_secret = ctx.encrypt(
+        nonce.as_bytes(),
+        crate::auth::MK_WRAP_AAD_DOMAIN,
+        secret_to_wrap,
+    )?;
+
+    let mut combined = Vec::with_capacity(NONCE_SIZE + encrypted_secret.len());
+    combined.extend_from_slice(nonce.as_bytes());
+    combined.extend_from_slice(&encrypted_secret);
+
+    let p_params = PasswordSlotParams {
+        salt: *salt.as_bytes(),
+        kdf_memory_cost: kdf_params.memory_cost,
+        kdf_time_cost: kdf_params.time_cost,
+        kdf_parallelism: kdf_params.parallelism,
+    };
+
+    Ok(RecipientSlot::new(
+        RecipientType::Argon2idPassword,
+        None,
+        rkyv::to_bytes::<rkyv::rancor::Error>(&p_params)
+            .map_err(|e| era_common::EraError::Serialization(e.to_string()))?
+            .to_vec(),
+        combined,
+    ))
+}
+
 fn build_unlock_auth_providers(
     auth_mode: &AuthMode,
-    additional_passwords: &[String],
+    additional_passwords: &[Zeroizing<String>],
     append_keypair: Option<&EraKeyPair>,
     append_hybrid_keypair: Option<&HybridKeyPair>,
 ) -> Result<Vec<Box<dyn AuthProvider>>> {
@@ -3165,7 +3164,7 @@ fn build_unlock_auth_providers(
         AuthMode::Certificate(_) | AuthMode::HybridKemCertificate(_) => {}
     }
     for extra in additional_passwords {
-        providers.push(Box::new(PasswordProvider::new(extra.clone())));
+        providers.push(Box::new(PasswordProvider::new(extra.as_str().to_string())));
     }
     if let Some(kp) = append_keypair {
         providers.push(Box::new(CertificateProvider::new(kp.clone())));
