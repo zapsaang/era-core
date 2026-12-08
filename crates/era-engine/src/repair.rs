@@ -389,11 +389,14 @@ impl RepairStats {
         self.archive_health.is_incomplete()
     }
 
+    /// Check if all damaged blocks are recoverable without unrecoverable errors.
+    pub fn is_repairable(&self) -> bool {
+        self.is_healthy() && self.unrecoverable_blocks == 0
+    }
+
     /// Check if all corrupted shards were repaired
     pub fn fully_repaired(&self) -> bool {
-        self.is_healthy()
-            && self.unrecoverable_blocks == 0
-            && self.corrupted_shards_found == self.shards_repaired
+        self.is_repairable() && self.corrupted_shards_found == self.shards_repaired
     }
 }
 
@@ -489,20 +492,37 @@ async fn plan_volume_footer_repairs(
             let canonical_primary_offset = footer
                 .backup_header_offset()
                 .checked_add(era_volume::HEADER_SIZE as u64);
-            if footer.backup_header_offset() < DATA_REGION_START
-                || canonical_primary_offset != Some(primary_offset)
-            {
+            let canonical_end = canonical_primary_offset
+                .and_then(|offset| offset.checked_add(era_volume::FOOTER_SIZE as u64));
+            let layout_is_canonical = footer.backup_header_offset() >= DATA_REGION_START
+                && footer.data_end_offset() == footer.backup_header_offset();
+            if !layout_is_canonical {
                 tracing::warn!(
                     "Volume {}: primary footer is missing outside the finalized layout; skipping footer repair",
                     volume_path.display()
                 );
                 return Ok(Vec::new());
             }
+            let (Some(canonical_primary), Some(canonical_end)) =
+                (canonical_primary_offset, canonical_end)
+            else {
+                return Err(EraError::IntegrityError(format!(
+                    "Volume {}: canonical footer offset overflow",
+                    volume_path.display()
+                )));
+            };
+            if size < canonical_end {
+                return Err(EraError::IntegrityError(format!(
+                    "Volume {}: canonical finalized layout ends at {canonical_end} bytes but the volume is only {size} bytes",
+                    volume_path.display()
+                )));
+            }
+            let truncate_to = (size > canonical_end).then_some(canonical_end);
             Ok(vec![FooterRepair {
                 volume_path: volume_path.to_path_buf(),
-                offset: primary_offset,
+                offset: canonical_primary,
                 bytes: backup_bytes,
-                truncate_to: None,
+                truncate_to,
             }])
         }
         (None, None) => {
@@ -975,7 +995,7 @@ pub async fn repair_archive_with_providers(
     // If the archive is multi-volume, use matrix-aware repair
     if header.total_volumes() > 1 {
         return Box::pin(repair_archive_matrix_with_providers(
-            path, providers, options,
+            path, providers, None, options,
         ))
         .await;
     }
@@ -1012,9 +1032,19 @@ pub async fn repair_archive_with_providers(
         manifest_repairs,
         index_repairs,
         verify_stats,
+        authenticated_committed_end0,
         (session, volume_key),
     ) = if needs_header || needs_footer || has_catalog || has_manifest || has_index {
         let mut archive = ArchiveReader::open_with_providers(path, providers).await?;
+        if archive.header().total_volumes() > 1 || archive.expected_volume_count() > 1 {
+            return Box::pin(repair_archive_matrix_with_providers(
+                path,
+                Vec::new(),
+                Some(archive),
+                options,
+            ))
+            .await;
+        }
         let repairs = if needs_header {
             plan_volume_header_repairs(&volume_reader, path, &archive).await?
         } else {
@@ -1022,6 +1052,9 @@ pub async fn repair_archive_with_providers(
         };
         header = archive.header().clone();
         erasure_config = header.config().erasure;
+        let committed_end0 = archive
+            .manifest()
+            .and_then(|m| m.volume_committed_ends.first().copied());
         let catalogs = if erasure_config.is_some() {
             archive.plan_catalog_repairs().await?
         } else {
@@ -1050,16 +1083,37 @@ pub async fn repair_archive_with_providers(
             manifests,
             indices,
             verify_stats,
+            committed_end0,
             (session, volume_key),
         )
     } else {
         let keys = crate::auth::unlock_header_session_async(header.clone(), providers).await?;
-        (Vec::new(), Vec::new(), Vec::new(), Vec::new(), None, keys)
+        (
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            None,
+            None,
+            keys,
+        )
     };
     let keys = Arc::new((session, volume_key));
+
+    if erasure_config.is_none() && verify_stats.as_ref().is_some_and(|stats| !stats.is_ok()) {
+        return Err(EraError::IntegrityError(
+            "Non-erasure archive has damage beyond its recoverable headers and catalogs".into(),
+        ));
+    }
     let archive_id = *header.archive_id().0.as_bytes();
     let salt = *header.salt();
     let epoch = header.epoch_id();
+
+    if erasure_config.is_none() && verify_stats.as_ref().is_some_and(|stats| !stats.is_ok()) {
+        return Err(EraError::IntegrityError(
+            "Non-erasure archive has damage beyond its recoverable headers".into(),
+        ));
+    }
 
     // Create backup if requested
     if options.create_backup && !options.dry_run {
@@ -1146,7 +1200,10 @@ pub async fn repair_archive_with_providers(
     let total_shards = erasure_config.data_shards as usize + erasure_config.parity_shards as usize;
 
     let (data_start, _) = volume_reader.data_region();
-    let erasure_data_end = crate::erasure_scan::erasure_data_end(&volume_reader);
+    let mut erasure_data_end = crate::erasure_scan::erasure_data_end(&volume_reader);
+    if let Some(committed_end0) = authenticated_committed_end0 {
+        erasure_data_end = erasure_data_end.min(committed_end0);
+    }
 
     let mut offset = data_start;
     let mut block_index = 0u32;
@@ -1158,6 +1215,7 @@ pub async fn repair_archive_with_providers(
     'stripe_loop: while offset < erasure_data_end {
         let mut shards: Vec<(usize, Bytes)> = Vec::with_capacity(total_shards);
         let mut shard_offsets: Vec<Option<u64>> = vec![None; total_shards];
+        let mut observed_prefixes: Vec<Option<(u64, Bytes)>> = vec![None; total_shards];
         let mut corrupted_indices: Vec<usize> = Vec::new();
         let mut data_lengths: Vec<Option<u32>> = vec![None; erasure_config.data_shards as usize];
         let mut max_len: usize = 0;
@@ -1197,9 +1255,10 @@ pub async fn repair_archive_with_providers(
         }
 
         for shard_idx in 0..total_shards {
+            let prefix_offset = offset;
             let shard_header_offset = offset + header_prefix_len as u64;
 
-            let _prefix_bytes = match volume_reader.read_raw(offset, header_prefix_len).await {
+            let prefix_bytes = match volume_reader.read_raw(offset, header_prefix_len).await {
                 Ok(bytes) if bytes.len() == header_prefix_len => bytes,
                 _ => {
                     stats.blocks_with_corruption += 1;
@@ -1217,6 +1276,7 @@ pub async fn repair_archive_with_providers(
                     break 'stripe_loop;
                 }
             };
+            observed_prefixes[shard_idx] = Some((prefix_offset, prefix_bytes));
 
             // Determine authoritative shard length from reconciled stripe prefix for data shards
             let is_data_shard = shard_idx < erasure_config.data_shards as usize;
@@ -1364,6 +1424,20 @@ pub async fn repair_archive_with_providers(
                 continue;
             };
 
+            let payload_end = shard_header_offset
+                .checked_add(ShardHeader::SIZE as u64)
+                .and_then(|o| o.checked_add(shard_len as u64));
+            if !payload_end.is_some_and(|end| end <= erasure_data_end) {
+                corrupted_indices.push(shard_idx);
+                stats.corrupted_shards_found += 1;
+                if is_data_shard {
+                    data_lengths[shard_idx] = authoritative_len;
+                }
+                max_len = max_len.max(shard_len);
+                offset = erasure_data_end;
+                continue;
+            }
+
             shard_offsets[shard_idx] = Some(shard_header_offset);
 
             if is_data_shard {
@@ -1417,6 +1491,8 @@ pub async fn repair_archive_with_providers(
             stripe_lengths.as_deref(),
             &mut max_len,
         )?;
+        let auth_prefix = encode_authoritative_stripe_prefix(&data_lengths);
+        let stripe_had_corrupt_shards = !corrupted_indices.is_empty();
 
         stats.blocks_scanned += 1;
 
@@ -1499,13 +1575,22 @@ pub async fn repair_archive_with_providers(
                         }
                         for (shard_idx, shard_data) in repaired_shards {
                             let shard_offset = shard_offsets.get(shard_idx).and_then(|v| *v);
-                            if let Some(off) = shard_offset {
+                            let within_end = shard_offset.is_some_and(|off| {
+                                off.checked_add(ShardHeader::SIZE as u64)
+                                    .and_then(|e| e.checked_add(shard_data.len() as u64))
+                                    .is_some_and(|e| e <= erasure_data_end)
+                            });
+                            if let (Some(off), true) = (shard_offset, within_end) {
                                 repairs.push(ShardRepair {
                                     offset: off,
                                     shard_idx,
-                                    data: shard_data,
+                                    data: Some(shard_data),
+                                    prefix_offset: off.checked_sub(header_prefix_len as u64),
+                                    prefix: auth_prefix.clone(),
                                 });
-                                stats.shards_repaired += 1;
+                                if !options.dry_run {
+                                    stats.shards_repaired += 1;
+                                }
                             } else {
                                 stats.unrecoverable_blocks += 1;
                                 let msg = format!(
@@ -1529,12 +1614,46 @@ pub async fn repair_archive_with_providers(
                         );
                     }
                     Err(e) => {
+                        if cancel_flag.load(Ordering::Relaxed)
+                            || !options.continue_on_error
+                            || matches!(e, EraError::Other(ref msg) if msg.starts_with("Operation cancelled during "))
+                        {
+                            return Err(e);
+                        }
                         stats.unrecoverable_blocks += 1;
                         let msg = format!("Block {}: RS reconstruction failed: {}", block_index, e);
                         warn!("{}", msg);
                         stats.errors.push(msg);
                     }
                 }
+            }
+        }
+
+        if let Some(ref expected_prefix) = auth_prefix {
+            let mut prefix_damaged_any = false;
+            for (shard_idx, prefix_slot) in observed_prefixes.iter().enumerate() {
+                if corrupted_indices.contains(&shard_idx) {
+                    continue;
+                }
+                if let Some((p_off, actual_prefix)) = prefix_slot {
+                    if actual_prefix != expected_prefix {
+                        prefix_damaged_any = true;
+                        stats.corrupted_shards_found += 1;
+                        repairs.push(ShardRepair {
+                            offset: *p_off,
+                            shard_idx,
+                            data: None,
+                            prefix_offset: Some(*p_off),
+                            prefix: Some(expected_prefix.clone()),
+                        });
+                        if !options.dry_run {
+                            stats.shards_repaired += 1;
+                        }
+                    }
+                }
+            }
+            if prefix_damaged_any && !stripe_had_corrupt_shards {
+                stats.blocks_with_corruption += 1;
             }
         }
 
@@ -1569,14 +1688,29 @@ pub async fn repair_archive_with_providers(
     Ok(stats)
 }
 
+fn encode_authoritative_stripe_prefix(data_lengths: &[Option<u32>]) -> Option<Bytes> {
+    if data_lengths.is_empty() {
+        return None;
+    }
+    let mut prefix = Vec::with_capacity(data_lengths.len() * 4);
+    for len in data_lengths {
+        prefix.extend_from_slice(&(*len)?.to_le_bytes());
+    }
+    Some(Bytes::from(prefix))
+}
+
 /// Represents a shard repair operation
 struct ShardRepair {
-    /// File offset of the shard header
+    /// File offset of the shard header (or prefix for prefix-only repair)
     offset: u64,
     /// Shard index (for logging)
     shard_idx: usize,
-    /// Repaired shard data
-    data: Bytes,
+    /// Repaired shard data (None for prefix-only repairs)
+    data: Option<Bytes>,
+    /// File offset of the preceding stripe_lengths prefix
+    prefix_offset: Option<u64>,
+    /// Canonical stripe_lengths prefix bytes
+    prefix: Option<Bytes>,
 }
 
 /// Use Reed-Solomon to reconstruct missing shards
@@ -1739,20 +1873,17 @@ async fn apply_repairs(path: &Path, repairs: Vec<ShardRepair>) -> Result<()> {
         let mut file = open_regular_rw_no_follow(&path)?;
 
         for repair in &repairs {
-            // Write new shard header with CRC
-            let crc = compute_shard_crc(&repair.data);
-            let len = u32::try_from(repair.data.len())
-                .map_err(|_| EraError::InvalidFormat("Repaired shard exceeds u32::MAX".into()))?;
-            let header = ShardHeader::new(len, crc);
+            if let Some(ref data) = repair.data {
+                let crc = compute_shard_crc(data);
+                let len = u32::try_from(data.len()).map_err(|_| {
+                    EraError::InvalidFormat("Repaired shard exceeds u32::MAX".into())
+                })?;
+                let header = ShardHeader::new(len, crc);
+                let header_bytes = header.to_bytes();
+                let data_offset = repair.offset + header_bytes.len() as u64;
 
-            // Write shard data first, then flush, then write header
-            // This ensures a crash between writes leaves the header unwritten (detectable)
-            // rather than pointing to garbage data (V2-SEC-06 fix)
-            let header_bytes = header.to_bytes();
-            let data_offset = repair.offset + header_bytes.len() as u64;
-
-            file.seek(SeekFrom::Start(data_offset))?;
-            file.write_all(&repair.data)?;
+                file.seek(SeekFrom::Start(data_offset))?;
+                file.write_all(data)?;
             file.flush()?;
 
             // Now write the header (which points to the data we just wrote)
@@ -1763,7 +1894,7 @@ async fn apply_repairs(path: &Path, repairs: Vec<ShardRepair>) -> Result<()> {
             file.flush()?;
             file.seek(SeekFrom::Start(data_offset))?;
 
-            let mut read_buffer = vec![0u8; repair.data.len()];
+            let mut read_buffer = vec![0u8; data.len()];
             file.read_exact(&mut read_buffer)?;
 
             let read_crc = compute_shard_crc(&read_buffer);
@@ -1778,8 +1909,27 @@ async fn apply_repairs(path: &Path, repairs: Vec<ShardRepair>) -> Result<()> {
                 "Repaired shard {} at offset {} ({} bytes)",
                 repair.shard_idx,
                 repair.offset,
-                repair.data.len()
+                data.len()
             );
+            }
+            if let (Some(prefix_offset), Some(ref prefix_bytes)) =
+                (repair.prefix_offset, &repair.prefix)
+            {
+                if !prefix_bytes.is_empty() {
+                    file.seek(SeekFrom::Start(prefix_offset))?;
+                    file.write_all(prefix_bytes)?;
+                    file.flush()?;
+                    file.seek(SeekFrom::Start(prefix_offset))?;
+                    let mut verify_prefix = vec![0u8; prefix_bytes.len()];
+                    file.read_exact(&mut verify_prefix)?;
+                    if verify_prefix != prefix_bytes.as_ref() {
+                        return Err(EraError::IntegrityError(format!(
+                            "Post-write prefix verification failed for shard {} at offset {}",
+                            repair.shard_idx, prefix_offset
+                        )));
+                    }
+                }
+            }
         }
 
         file.sync_all()?;
@@ -1808,12 +1958,13 @@ pub async fn repair_archive_matrix(
     options: RepairOptions,
 ) -> Result<RepairStats> {
     let provider = Box::new(crate::auth::PasswordProvider::new(password.to_string()));
-    repair_archive_matrix_with_providers(path, vec![provider], options).await
+    repair_archive_matrix_with_providers(path, vec![provider], None, options).await
 }
 
 async fn repair_archive_matrix_with_providers(
     path: &Path,
     _providers: Vec<Box<dyn crate::auth::AuthProvider>>,
+    preopened_archive: Option<ArchiveReader>,
     options: RepairOptions,
 ) -> Result<RepairStats> {
     let cancel_flag = Arc::new(AtomicBool::new(false));
@@ -1823,14 +1974,14 @@ async fn repair_archive_matrix_with_providers(
     );
 
     let DiscoveredVolumes {
-        volume_readers,
+        mut volume_readers,
         volume_paths,
         volume_indices,
-        expected_volume_count,
-        missing_volume_indices,
+        mut expected_volume_count,
+        mut missing_volume_indices,
     } = ArchiveReader::discover_volumes(path).await?;
     let volume_count = volume_readers.len();
-    let expected_volumes = expected_volume_count.max(1);
+    let mut expected_volumes = expected_volume_count.max(1);
 
     if volume_count < 2 {
         return Err(EraError::ErasureError(
@@ -1885,81 +2036,105 @@ async fn repair_archive_matrix_with_providers(
     let mut index_repairs = Vec::new();
     let mut authenticated_committed_ends = None;
     let mut verify_stats = None;
-    let ((session, volume_key), archive_id, salt, epoch) =
-        if header_repair_needed || footer_repair_needed || has_catalog || has_manifest || has_index
-        {
-            let mut archive = ArchiveReader::open_with_providers(path, _providers).await?;
-            header = archive.header().clone();
-            erasure_config = header.config().erasure;
-            authenticated_committed_ends = archive
-                .manifest()
-                .filter(|manifest| manifest.volume_committed_ends.len() == expected_volumes)
-                .map(|manifest| manifest.volume_committed_ends.clone());
-            for (reader, volume_path) in volume_readers.iter().zip(&volume_paths) {
-                header_repairs
-                    .extend(plan_volume_header_repairs(reader, volume_path, &archive).await?);
-            }
-            for res in planned_footer_repairs {
-                footer_repairs.extend(res?);
-            }
-            for repair in archive.plan_catalog_repairs().await? {
-                let index = volume_indices
-                    .iter()
-                    .position(|&index| index == usize::from(repair.sequence))
-                    .ok_or_else(|| {
-                        EraError::IntegrityError("Catalog repair volume not found".into())
-                    })?;
-                catalog_repairs.push((index, repair));
-            }
-            for repair in archive.plan_manifest_repairs()? {
-                let index = volume_indices
-                    .iter()
-                    .position(|&index| index == usize::from(repair.sequence))
-                    .ok_or_else(|| {
-                        EraError::IntegrityError("Manifest repair volume not found".into())
-                    })?;
-                manifest_repairs.push((index, repair));
-            }
-            for repair in archive.plan_index_repairs().await? {
-                let index = volume_indices
-                    .iter()
-                    .position(|&index| index == usize::from(repair.sequence))
-                    .ok_or_else(|| {
-                        EraError::IntegrityError("Embedded index repair volume not found".into())
-                    })?;
-                index_repairs.push((index, repair));
-            }
-            if erasure_config.is_none() {
-                if header_repairs.is_empty()
-                    && footer_repairs.is_empty()
-                    && catalog_repairs.is_empty()
-                    && manifest_repairs.is_empty()
-                    && index_repairs.is_empty()
-                {
-                    return Err(EraError::ErasureError(
-                        "Archive does not use erasure coding".into(),
-                    ));
-                }
-                verify_stats = Some(archive.verify().await?);
-            }
-            let session = archive.session().try_clone()?;
-            let volume_key = archive.volume_key().try_clone()?;
-            (
-                (session, volume_key),
-                archive.archive_id_bytes(),
-                archive.nonce_context(),
-                archive.epoch_id(),
-            )
-        } else {
-            let keys = crate::auth::unlock_header_session_async(header.clone(), _providers).await?;
-            (
-                keys,
-                *header.archive_id().0.as_bytes(),
-                *header.salt(),
-                header.epoch_id(),
-            )
+    let ((session, volume_key), archive_id, salt, epoch) = if preopened_archive.is_some()
+        || header_repair_needed
+        || footer_repair_needed
+        || has_catalog
+        || has_manifest
+        || has_index
+    {
+        let mut archive = match preopened_archive {
+            Some(archive) => archive,
+            None => ArchiveReader::open_with_providers(path, _providers).await?,
         };
+        expected_volume_count = expected_volume_count.max(archive.expected_volume_count());
+        expected_volumes = expected_volume_count.max(1);
+        missing_volume_indices = archive.missing_volume_indices().to_vec();
+        for (local_reader, archive_reader) in volume_readers
+            .iter_mut()
+            .zip(archive.volume_readers().iter())
+        {
+            if local_reader.header().volume_sequence() == archive_reader.header().volume_sequence()
+            {
+                local_reader.adopt_authenticated_backup_header(archive_reader.header().clone());
+            }
+        }
+        header = archive.header().clone();
+        erasure_config = header.config().erasure;
+        authenticated_committed_ends = archive
+            .manifest()
+            .filter(|manifest| manifest.volume_committed_ends.len() == expected_volumes)
+            .map(|manifest| manifest.volume_committed_ends.clone());
+        for (reader, volume_path) in volume_readers.iter().zip(&volume_paths) {
+            header_repairs.extend(plan_volume_header_repairs(reader, volume_path, &archive).await?);
+        }
+        for res in planned_footer_repairs {
+            footer_repairs.extend(res?);
+        }
+        for repair in archive.plan_catalog_repairs().await? {
+            let index = volume_indices
+                .iter()
+                .position(|&index| index == usize::from(repair.sequence))
+                .ok_or_else(|| {
+                    EraError::IntegrityError("Catalog repair volume not found".into())
+                })?;
+            catalog_repairs.push((index, repair));
+        }
+        for repair in archive.plan_manifest_repairs()? {
+            let index = volume_indices
+                .iter()
+                .position(|&index| index == usize::from(repair.sequence))
+                .ok_or_else(|| {
+                    EraError::IntegrityError("Manifest repair volume not found".into())
+                })?;
+            manifest_repairs.push((index, repair));
+        }
+        for repair in archive.plan_index_repairs().await? {
+            let index = volume_indices
+                .iter()
+                .position(|&index| index == usize::from(repair.sequence))
+                .ok_or_else(|| {
+                    EraError::IntegrityError("Embedded index repair volume not found".into())
+                })?;
+            index_repairs.push((index, repair));
+        }
+        if erasure_config.is_none() {
+            if header_repairs.is_empty()
+                && footer_repairs.is_empty()
+                && catalog_repairs.is_empty()
+                && manifest_repairs.is_empty()
+                && index_repairs.is_empty()
+            {
+                return Err(EraError::ErasureError(
+                    "Archive does not use erasure coding".into(),
+                ));
+            }
+            verify_stats = Some(archive.verify().await?);
+        }
+        let session = archive.session().try_clone()?;
+        let volume_key = archive.volume_key().try_clone()?;
+        (
+            (session, volume_key),
+            archive.archive_id_bytes(),
+            archive.nonce_context(),
+            archive.epoch_id(),
+        )
+    } else {
+        let keys = crate::auth::unlock_header_session_async(header.clone(), _providers).await?;
+        (
+            keys,
+            *header.archive_id().0.as_bytes(),
+            *header.salt(),
+            header.epoch_id(),
+        )
+    };
     let keys = Arc::new((session, volume_key));
+
+    if erasure_config.is_none() && verify_stats.as_ref().is_some_and(|stats| !stats.is_ok()) {
+        return Err(EraError::IntegrityError(
+            "Non-erasure archive has damage beyond its recoverable headers and catalogs".into(),
+        ));
+    }
 
     // Create backups if requested
     if options.create_backup && !options.dry_run {
@@ -2116,6 +2291,7 @@ async fn repair_archive_matrix_with_providers(
         }
         let mut shards: Vec<(usize, Bytes)> = Vec::with_capacity(total_shards);
         let mut shard_locations: Vec<(usize, usize, u64)> = Vec::new(); // (shard_idx, reader_idx, offset)
+        let mut shard_prefix_info: Vec<Option<(usize, u64, Bytes)>> = vec![None; total_shards];
         let mut corrupted_indices: Vec<usize> = Vec::new();
         let mut data_lengths: Vec<Option<u32>> = vec![None; erasure_config.data_shards as usize];
         let mut max_len: usize = 0;
@@ -2145,7 +2321,7 @@ async fn repair_archive_matrix_with_providers(
                     temp_offsets[reader_idx] = data_ends[reader_idx];
                     continue;
                 };
-                if u64::from(shard_header.length) > MAX_SHARD_SIZE {
+                if shard_header.length == 0 || u64::from(shard_header.length) > MAX_SHARD_SIZE {
                     temp_offsets[reader_idx] = data_ends[reader_idx];
                     continue;
                 }
@@ -2165,7 +2341,8 @@ async fn repair_archive_matrix_with_providers(
         }
 
         // Scan all shards across volumes using matrix distribution
-        for shard_idx in 0..total_shards {
+        for (shard_idx, prefix_slot) in shard_prefix_info.iter_mut().enumerate().take(total_shards)
+        {
             let vol_idx = geometry.volume_sequence(shard_idx, block_sequence)?;
 
             let reader_idx_opt = geometry.reader_index(vol_idx);
@@ -2185,7 +2362,7 @@ async fn repair_archive_matrix_with_providers(
                     crate::erasure_scan::parity_bound_from_lengths(stripe_lengths.as_deref())
                         .unwrap_or(0);
 
-                let Some((_, shard_header)) = read_matrix_shard_header(
+                let Some((prefix_bytes, shard_header)) = read_matrix_shard_header(
                     reader,
                     shard_offset,
                     data_ends[reader_idx],
@@ -2220,6 +2397,7 @@ async fn repair_archive_matrix_with_providers(
                     continue;
                 };
                 any_frame_seen = true;
+                *prefix_slot = Some((reader_idx, shard_offset, prefix_bytes));
                 let header_offset = shard_offset + header_prefix_len as u64;
                 let payload_offset = header_offset + ShardHeader::SIZE as u64;
 
@@ -2357,6 +2535,8 @@ async fn repair_archive_matrix_with_providers(
             stripe_lengths.as_deref(),
             &mut max_len,
         )?;
+        let auth_prefix = encode_authoritative_stripe_prefix(&data_lengths);
+        let stripe_had_corrupt_shards = !corrupted_indices.is_empty();
 
         if !any_frame_seen {
             let error = EraError::ErasureError(format!(
@@ -2456,15 +2636,36 @@ async fn repair_archive_matrix_with_providers(
                             if let Some(&(_, reader_idx, offset)) =
                                 shard_locations.iter().find(|(idx, _, _)| *idx == shard_idx)
                             {
+                                let within_end = offset
+                                    .checked_add(ShardHeader::SIZE as u64)
+                                    .and_then(|e| e.checked_add(shard_data.len() as u64))
+                                    .is_some_and(|e| e <= data_ends[reader_idx]);
+                                if !within_end {
+                                    stats.unrecoverable_blocks += 1;
+                                    let msg = format!(
+                                        "Block {}: reconstructed shard {} for volume reader {} exceeds committed data end",
+                                        block_sequence, shard_idx, reader_idx
+                                    );
+                                    warn!("{}", msg);
+                                    if !options.continue_on_error {
+                                        return Err(EraError::ErasureError(msg));
+                                    }
+                                    stats.errors.push(msg);
+                                    continue;
+                                }
                                 all_repairs
                                     .entry(reader_idx)
                                     .or_default()
                                     .push(ShardRepair {
                                         offset,
                                         shard_idx,
-                                        data: shard_data,
+                                        data: Some(shard_data),
+                                        prefix_offset: offset.checked_sub(header_prefix_len as u64),
+                                        prefix: auth_prefix.clone(),
                                     });
-                                stats.shards_repaired += 1;
+                                if !options.dry_run {
+                                    stats.shards_repaired += 1;
+                                }
                             } else {
                                 let vol_seq =
                                     geometry.volume_sequence(shard_idx, block_sequence)?;
@@ -2492,6 +2693,12 @@ async fn repair_archive_matrix_with_providers(
                         );
                     }
                     Err(e) => {
+                        if cancel_flag.load(Ordering::Relaxed)
+                            || !options.continue_on_error
+                            || matches!(e, EraError::Other(ref msg) if msg.starts_with("Operation cancelled during "))
+                        {
+                            return Err(e);
+                        }
                         stats.unrecoverable_blocks += 1;
                         let msg =
                             format!("Block {}: RS reconstruction failed: {}", block_sequence, e);
@@ -2499,6 +2706,41 @@ async fn repair_archive_matrix_with_providers(
                         stats.errors.push(msg);
                     }
                 }
+            }
+        }
+
+        if let Some(ref expected_prefix) = auth_prefix {
+            let mut prefix_damaged_any = false;
+            for (shard_idx, prefix_slot) in shard_prefix_info.iter().enumerate() {
+                if corrupted_indices.contains(&shard_idx) {
+                    continue;
+                }
+                if let Some((reader_idx, p_off, actual_prefix)) = prefix_slot {
+                    if actual_prefix != expected_prefix
+                        && p_off
+                            .checked_add(expected_prefix.len() as u64)
+                            .is_some_and(|end| end <= data_ends[*reader_idx])
+                    {
+                        prefix_damaged_any = true;
+                        stats.corrupted_shards_found += 1;
+                        all_repairs
+                            .entry(*reader_idx)
+                            .or_default()
+                            .push(ShardRepair {
+                                offset: *p_off,
+                                shard_idx,
+                                data: None,
+                                prefix_offset: Some(*p_off),
+                                prefix: Some(expected_prefix.clone()),
+                            });
+                        if !options.dry_run {
+                            stats.shards_repaired += 1;
+                        }
+                    }
+                }
+            }
+            if prefix_damaged_any && !stripe_had_corrupt_shards {
+                stats.blocks_with_corruption += 1;
             }
         }
 
@@ -2736,7 +2978,9 @@ mod tests {
             vec![ShardRepair {
                 offset: shard_offset,
                 shard_idx: 2,
-                data: payload.clone(),
+                data: Some(payload.clone()),
+                prefix_offset: None,
+                prefix: None,
             }],
         )
         .await

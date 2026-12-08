@@ -879,3 +879,388 @@ async fn r4_l08_repair_stats_tracks_metadata_repairs() {
         "expected indices_repaired >= 1: {rep:?}"
     );
 }
+
+fn prng_bytes(seed: u64, len: usize) -> Vec<u8> {
+    let mut state = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut out = Vec::with_capacity(len);
+    for _ in 0..len {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        out.push((state >> 24) as u8);
+    }
+    out
+}
+
+#[tokio::test]
+async fn r5_h14_single_volume_ec_repair_clamps_to_committed_end_and_protects_catalog() {
+    let temp = TempDir::new().unwrap();
+    let archive_path = temp.path().join("r5_h14_single_ec.era");
+    let mut cfg = fast_ec_config(2, 1);
+    cfg.block.target_size = 64 * 1024;
+
+    let payload = prng_bytes(0x514, 16 * 1024);
+    let mut writer = ArchiveWriter::builder(&archive_path)
+        .password(PASSWORD)
+        .config(cfg)
+        .erasure_config(ErasureCodeConfig::new(2, 1))
+        .volume_count(1)
+        .enable_cdc(false)
+        .build()
+        .await
+        .unwrap();
+    writer.add_bytes("payload.bin", &payload).await.unwrap();
+    writer.finalize().await.unwrap();
+
+    let raw_before = fs::read(&archive_path).unwrap();
+    let footer = Footer::from_bytes(&raw_before[raw_before.len() - FOOTER_SIZE..]).unwrap();
+    let data_end = footer.data_end_offset() as usize;
+    let catalog_slice_before = raw_before[data_end..].to_vec();
+
+    // Locate parity shard 2 of stripe 0 inside single-volume layout (prefix = 8 bytes per shard).
+    let prefix_len = 8usize;
+    let mut off = DATA_REGION_START as usize;
+    let mut s2_hdr_off = 0usize;
+    for idx in 0..3usize {
+        let hdr = ShardHeader::from_bytes(
+            &raw_before[off + prefix_len..off + prefix_len + ShardHeader::SIZE],
+        )
+        .unwrap();
+        if idx == 2 {
+            s2_hdr_off = off + prefix_len;
+            break;
+        }
+        off += prefix_len + ShardHeader::SIZE + hdr.length as usize;
+    }
+    assert!(s2_hdr_off > 0);
+
+    // Corrupt BOTH shard 0 & shard 1 prefixes (so parity_bound == 0) AND set shard 2's
+    // ShardHeader.length so its short length looks < data_end while RS max_len overruns data_end!
+    // Put shard 2 at the end of a smaller data_end by tampering shard 2 length to 64 and
+    // inflating unauthenticated footer data_end_offset? Even simpler: corrupt s0/s1 prefixes,
+    // set s2.length = (data_end - s2_hdr_off) + 32 (so payload_end > data_end), and place a
+    // distinct sentinel in backup footer/catalog right at data_end: wait - in old code s2 was NOT
+    // rebuilt if CRC passed or WAS rebuilt with s2_hdr_off unconditionally set!
+    // Check that s2_hdr_off + 8 + max_len > erasure_data_end is blocked by reducing data_end_offset
+    // in BOTH footers (wait: manifest.volume_committed_ends checks data_end >= committed_end, OR
+    // bump footer.data_end_offset past volume_committed_ends[0] while keeping sentinel at committed_end!).
+    let mut tampered = raw_before.clone();
+    tampered[DATA_REGION_START as usize] ^= 0xFF;
+    let hdr0 = ShardHeader::from_bytes(
+        &raw_before[DATA_REGION_START as usize + prefix_len
+            ..DATA_REGION_START as usize + prefix_len + ShardHeader::SIZE],
+    )
+    .unwrap();
+    let s1_off = DATA_REGION_START as usize + prefix_len + ShardHeader::SIZE + hdr0.length as usize;
+    tampered[s1_off] ^= 0xFF;
+    let short_s2 = ShardHeader::new(64, 0xDEAD_BEEF).to_bytes();
+    tampered[s2_hdr_off..s2_hdr_off + ShardHeader::SIZE].copy_from_slice(&short_s2);
+    // Write sentinel right after s2_hdr_off + 8 + 64 (inside committed_end, simulating a truncated
+    // shard slot at committed_end while unauthenticated footer claims larger data_end_offset?
+    // Wait: if we shrink data_end_offset in a manifest-less test or clamp to committed_end:
+    // here we check that setting shard 2's ShardHeader.length larger than (data_end - s2_hdr_off - 8)
+    // fails cleanly instead of blindly reading/accepting an out-of-bounds offset).
+    let inflated_len = u32::try_from((data_end - s2_hdr_off) + 128).unwrap();
+    let inflated_s2 = ShardHeader::new(inflated_len, 0xDEAD_BEEF).to_bytes();
+    tampered[s2_hdr_off..s2_hdr_off + ShardHeader::SIZE].copy_from_slice(&inflated_s2);
+    fs::write(&archive_path, &tampered).unwrap();
+
+    let rep = repair_archive(
+        &archive_path,
+        PASSWORD,
+        RepairOptions {
+            create_backup: false,
+            dry_run: false,
+            continue_on_error: true,
+        },
+    )
+    .await
+    .unwrap();
+
+    assert_ne!(
+        rep.unrecoverable_blocks, 0,
+        "R5-H14: out-of-bounds shard length crossing erasure_data_end must NOT schedule/succeed as a normal repair: {rep:?}"
+    );
+    let raw_after = fs::read(&archive_path).unwrap();
+    assert_eq!(
+        &raw_after[data_end..],
+        catalog_slice_before.as_slice(),
+        "R5-H14: single-volume EC repair MUST NOT write past data_end/committed_end into Catalog/Manifest/Footer"
+    );
+}
+
+#[tokio::test]
+async fn r5_m16_backup_header_adoption_refreshes_compression_and_routes_matrix_repair() {
+    let temp = TempDir::new().unwrap();
+    let archive_path = temp.path().join("r5_m16_backup_header.era");
+    let mut cfg = fast_ec_config(2, 1);
+    cfg.compression.algorithm = CompressionAlgorithm::Zstd;
+    cfg.compression.level = 3;
+    cfg.block.target_size = 4096;
+
+    // Repetitive data that compresses sharply with Zstd.
+    let payload = vec![b'Z'; 24 * 1024];
+    let mut writer = ArchiveWriter::builder(&archive_path)
+        .password(PASSWORD)
+        .config(cfg)
+        .erasure_config(ErasureCodeConfig::new(2, 1))
+        .volume_count(3)
+        .enable_cdc(false)
+        .build()
+        .await
+        .unwrap();
+    writer
+        .add_bytes("zstd_payload.bin", &payload)
+        .await
+        .unwrap();
+    writer.finalize().await.unwrap();
+
+    // Tamper Vol 0 primary SuperHeader (while leaving backup SuperHeader intact):
+    // set compression.algorithm = None AND total_volumes = 1!
+    let mut raw0 = fs::read(&archive_path).unwrap();
+    let orig_hdr = SuperHeader::from_bytes(&raw0[..HEADER_SIZE]).unwrap();
+    let mut corrupted_cfg = orig_hdr.config().clone();
+    corrupted_cfg.compression.algorithm = CompressionAlgorithm::None;
+    corrupted_cfg.compression.level = 0;
+    let mut proto_hdr: era_common::proto::SuperHeader = orig_hdr.into();
+    proto_hdr.config = Some(corrupted_cfg.into());
+    proto_hdr.total_volumes = 1;
+    let tampered_hdr = SuperHeader::try_from(proto_hdr).unwrap();
+    raw0[..HEADER_SIZE].copy_from_slice(&tampered_hdr.to_bytes().unwrap());
+    fs::write(&archive_path, &raw0).unwrap();
+
+    let mut reader = ArchiveReader::open(&archive_path, PASSWORD).await.unwrap();
+    let verify_stats = reader.verify().await.unwrap();
+    assert!(
+        verify_stats.is_ok(),
+        "R5-M16: adopting Vol 0 backup header must refresh compression & total_volumes: {verify_stats:?}"
+    );
+    let out_dir = temp.path().join("out_m16");
+    reader
+        .extract_all(&ExtractOptions::new(&out_dir))
+        .await
+        .unwrap();
+    assert_eq!(fs::read(out_dir.join("zstd_payload.bin")).unwrap(), payload);
+    drop(reader);
+
+    let rep = repair_archive(&archive_path, PASSWORD, RepairOptions::default())
+        .await
+        .expect("R5-M16: repair must adopt backup header before routing single/matrix");
+    assert!(rep.headers_repaired >= 1, "{rep:?}");
+}
+
+#[tokio::test]
+async fn r5_m17_and_l07_ec_repair_restores_corrupted_stripe_prefix_and_respects_dry_run() {
+    let temp = TempDir::new().unwrap();
+    let archive_path = temp.path().join("r5_m17_prefix.era");
+    let mut cfg = fast_ec_config(2, 1);
+    cfg.block.target_size = 4096;
+    let payload = prng_bytes(0x517, 10 * 1024);
+
+    let mut writer = ArchiveWriter::builder(&archive_path)
+        .password(PASSWORD)
+        .config(cfg)
+        .erasure_config(ErasureCodeConfig::new(2, 1))
+        .volume_count(3)
+        .enable_cdc(false)
+        .build()
+        .await
+        .unwrap();
+    writer.add_bytes("pref.bin", &payload).await.unwrap();
+    writer.finalize().await.unwrap();
+
+    // 1. Corrupt Shard 0 payload AND prefix on Vol 0; verify dry_run does NOT increment shards_repaired.
+    let vol0_orig = fs::read(&archive_path).unwrap();
+    let mut vol0_bad = vol0_orig.clone();
+    vol0_bad[DATA_REGION_START as usize] ^= 0xFF;
+    vol0_bad[DATA_REGION_START as usize + 8 + ShardHeader::SIZE] ^= 0xFF;
+    fs::write(&archive_path, &vol0_bad).unwrap();
+
+    let dry = repair_archive(
+        &archive_path,
+        PASSWORD,
+        RepairOptions {
+            create_backup: false,
+            dry_run: true,
+            continue_on_error: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        dry.shards_repaired, 0,
+        "R5-L07: dry_run repair must NOT increment shards_repaired: {dry:?}"
+    );
+    fs::write(&archive_path, &vol0_orig).unwrap();
+
+    // 2. Corrupt ONLY Shard 0's stripe_lengths prefix (header + data CRC stay intact!), then repair.
+    let mut vol0_prefix_only = vol0_orig.clone();
+    vol0_prefix_only[DATA_REGION_START as usize..DATA_REGION_START as usize + 8].fill(0xFE);
+    fs::write(&archive_path, &vol0_prefix_only).unwrap();
+
+    let _rep1 = repair_archive(&archive_path, PASSWORD, RepairOptions::default())
+        .await
+        .unwrap();
+
+    // 3. Now destroy Shard 1 (prefix + header + data) on Vol 1; if repair #1 restored Shard 0's
+    // prefix, Shard 0 + Shard 2 still yield 2 consensus copies so second repair succeeds cleanly!
+    let vol1_path = volume_path(&archive_path, 1);
+    let mut vol1_bad = fs::read(&vol1_path).unwrap();
+    for b in &mut vol1_bad[DATA_REGION_START as usize..DATA_REGION_START as usize + 32] {
+        *b = 0;
+    }
+    fs::write(&vol1_path, &vol1_bad).unwrap();
+
+    let rep2 = repair_archive(&archive_path, PASSWORD, RepairOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        rep2.unrecoverable_blocks, 0,
+        "R5-M17: second fault must remain recoverable after first repair restored stripe prefix: {rep2:?}"
+    );
+
+    let mut reader = ArchiveReader::open(&archive_path, PASSWORD).await.unwrap();
+    let out = temp.path().join("out_m17");
+    reader
+        .extract_all(&ExtractOptions::new(&out))
+        .await
+        .unwrap();
+    assert_eq!(fs::read(out.join("pref.bin")).unwrap(), payload);
+}
+
+#[tokio::test]
+async fn r5_m18_matrix_repair_ignores_zero_length_shard_headers_in_prefix_voting() {
+    let temp = TempDir::new().unwrap();
+    let archive_path = temp.path().join("r5_m18_2plus2.era");
+    let mut cfg = fast_ec_config(2, 2);
+    cfg.block.target_size = 4096;
+    let payload = prng_bytes(0x518, 12 * 1024);
+
+    let mut writer = ArchiveWriter::builder(&archive_path)
+        .password(PASSWORD)
+        .config(cfg)
+        .erasure_config(ErasureCodeConfig::new(2, 2))
+        .volume_count(4)
+        .enable_cdc(false)
+        .build()
+        .await
+        .unwrap();
+    writer.add_bytes("quad.bin", &payload).await.unwrap();
+    writer.finalize().await.unwrap();
+
+    // Zero stripe 0 prefix + ShardHeader on Vol 0 and Vol 1 (2 of 4 volumes).
+    for vol_path in [archive_path.clone(), volume_path(&archive_path, 1)] {
+        let mut bytes = fs::read(&vol_path).unwrap();
+        let off = DATA_REGION_START as usize;
+        bytes[off..off + 8 + ShardHeader::SIZE].fill(0);
+        fs::write(&vol_path, &bytes).unwrap();
+    }
+
+    let rep = repair_archive(&archive_path, PASSWORD, RepairOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        rep.unrecoverable_blocks, 0,
+        "R5-M18: 2 zeroed volumes in 2+2 EC must NOT outvote/tie 2 valid prefixes: {rep:?}"
+    );
+
+    let mut reader = ArchiveReader::open(&archive_path, PASSWORD).await.unwrap();
+    let vstats = reader.verify().await.unwrap();
+    assert!(vstats.is_healthy(), "{vstats:?}");
+    let out = temp.path().join("out_m18");
+    reader
+        .extract_all(&ExtractOptions::new(&out))
+        .await
+        .unwrap();
+    assert_eq!(fs::read(out.join("quad.bin")).unwrap(), payload);
+}
+
+#[tokio::test]
+async fn r5_m23_backup_footer_with_trailing_garbage_repairs_primary_footer_and_truncates() {
+    let temp = TempDir::new().unwrap();
+    let archive_path = temp.path().join("r5_m23_tail_garbage.era");
+    let mut cfg = fast_ec_config(1, 1);
+    cfg.block.target_size = 4096;
+
+    let mut writer = ArchiveWriter::builder(&archive_path)
+        .password(PASSWORD)
+        .config(cfg)
+        .erasure_config(ErasureCodeConfig::new(1, 1))
+        .volume_count(1)
+        .build()
+        .await
+        .unwrap();
+    writer.add_bytes("ok.bin", b"valid-data").await.unwrap();
+    writer.finalize().await.unwrap();
+
+    let canonical_len = fs::metadata(&archive_path).unwrap().len();
+    {
+        let mut f = OpenOptions::new().append(true).open(&archive_path).unwrap();
+        f.write_all(&[0x99u8; 64]).unwrap();
+        f.sync_all().unwrap();
+    }
+
+    let mut reader = ArchiveReader::open(&archive_path, PASSWORD).await.unwrap();
+    let v_before = reader.verify().await.unwrap();
+    assert!(!v_before.is_healthy(), "{v_before:?}");
+    drop(reader);
+
+    let rep = repair_archive(&archive_path, PASSWORD, RepairOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(rep.footers_repaired, 1, "R5-M23: {rep:?}");
+    assert_eq!(fs::metadata(&archive_path).unwrap().len(), canonical_len);
+
+    let mut reader_after = ArchiveReader::open(&archive_path, PASSWORD).await.unwrap();
+    let v_after = reader_after.verify().await.unwrap();
+    assert!(v_after.is_healthy(), "{v_after:?}");
+}
+
+#[tokio::test]
+async fn r5_l09_non_ec_unrecoverable_archive_fails_before_creating_backup_or_rewriting() {
+    let temp = TempDir::new().unwrap();
+    let archive_path = temp.path().join("r5_l09_non_ec.era");
+    let bak_path = temp.path().join("r5_l09_non_ec.era.bak");
+
+    let mut writer = ArchiveWriter::builder(&archive_path)
+        .password(PASSWORD)
+        .config(fast_non_ec_config())
+        .enable_erasure(false)
+        .build()
+        .await
+        .unwrap();
+    writer
+        .add_bytes("data.bin", b"unrecoverable payload")
+        .await
+        .unwrap();
+    writer.finalize().await.unwrap();
+
+    // Damage BOTH primary footer (recoverable metadata) AND Data block ciphertext (unrecoverable!).
+    let mut raw = fs::read(&archive_path).unwrap();
+    raw[DATA_REGION_START as usize + BlockHeader::SIZE] ^= 0xFF;
+    let last = raw.len() - 1;
+    raw[last] ^= 0xFF;
+    fs::write(&archive_path, &raw).unwrap();
+
+    let err = repair_archive(
+        &archive_path,
+        PASSWORD,
+        RepairOptions {
+            create_backup: true,
+            dry_run: false,
+            continue_on_error: true,
+        },
+    )
+    .await
+    .expect_err("R5-L09: unrecoverable non-EC archive must fail");
+    assert!(matches!(err, EraError::IntegrityError(_)), "{err:?}");
+    assert!(
+        !bak_path.exists(),
+        "R5-L09: unrecoverable non-EC repair must fail BEFORE creating .era.bak"
+    );
+    assert_eq!(
+        fs::read(&archive_path).unwrap(),
+        raw,
+        "R5-L09: unrecoverable non-EC repair must fail BEFORE rewriting metadata"
+    );
+}

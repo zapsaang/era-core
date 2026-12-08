@@ -580,7 +580,9 @@ async fn r1_11_new_repair_04_dry_run_leaves_archive_and_backup_untouched() {
     .await
     .unwrap();
     assert_eq!(stats.corrupted_shards_found, 1);
-    assert!(stats.fully_repaired());
+    assert_eq!(stats.shards_repaired, 0);
+    assert!(stats.is_repairable());
+    assert!(!stats.fully_repaired());
     assert_eq!(fs::read(&archive_path).unwrap(), raw);
     assert!(!archive_path.with_extension("era.bak").exists());
 }

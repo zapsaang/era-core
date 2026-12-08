@@ -1496,6 +1496,19 @@ async fn open_archive(
         .context("Failed to open archive")
 }
 
+/// Open an archive for checkpoint discard, allowing an unfinalized checkpoint-only volume.
+async fn open_archive_for_checkpoint_recovery(
+    archive: &Path,
+    passwords: &[Zeroizing<String>],
+    key_paths: &[PathBuf],
+    key_passphrase: Option<&Zeroizing<String>>,
+) -> Result<ArchiveReader> {
+    let providers = build_auth_providers(passwords, key_paths, key_passphrase)?;
+    ArchiveReader::open_for_checkpoint_recovery_with_providers(archive, providers)
+        .await
+        .context("Failed to open archive for checkpoint recovery")
+}
+
 /// List contents of an ERA archive
 pub async fn list(
     archive: &Path,
@@ -1987,7 +2000,12 @@ pub async fn repair(
                 );
                 info!("");
 
-                if repair_stats.fully_repaired() {
+                let repair_succeeded = if force {
+                    repair_stats.fully_repaired()
+                } else {
+                    repair_stats.is_repairable()
+                };
+                if repair_succeeded {
                     if force {
                         info!("✅ Archive successfully repaired!");
                         return Ok(RepairOutcome::Complete);
@@ -2064,12 +2082,9 @@ pub async fn repair(
         .await
         .context("Failed to load recovery state")?;
 
-    // Open archive to load manifest for integrity validation before truncation.
-    // preflight_metadata_recovery is intentionally skipped here because:
-    // 1. open_archive already calls load_manifest() during reader construction
-    // 2. repair --force only needs the manifest for committed_end validation
-    // 3. restore_embedded_index + load_catalog would add unnecessary I/O
-    let reader = open_archive(archive, passwords, key_paths, key_passphrase).await?;
+    // Open archive to load manifest (if finalized) for integrity validation before truncation.
+    let reader =
+        open_archive_for_checkpoint_recovery(archive, passwords, key_paths, key_passphrase).await?;
 
     if let Some(manifest) = reader.manifest() {
         manager

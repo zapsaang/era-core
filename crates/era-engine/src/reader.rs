@@ -435,18 +435,41 @@ impl ArchiveReader {
         providers: Vec<Box<dyn crate::auth::AuthProvider>>,
     ) -> Result<Self> {
         info!("Opening archive: {}", path.display());
-
         let discovered = Self::discover_volumes(path).await?;
-
-        // Use first available reader for key derivation (all volumes share same crypto params)
-        let volume_reader = &discovered.volume_readers[0];
-        let header = volume_reader.header().clone();
-
+        let header = discovered.volume_readers[0].header().clone();
         let (session, volume_key) =
             crate::auth::unlock_header_session_async(header.clone(), providers).await?;
+        Self::finish_open_with_session(discovered, &header, session, volume_key, false).await
+    }
 
-        let mut reader = Self::from_discovered(discovered, session, volume_key, &header);
-        reader.load_manifest().await?;
+    /// Open an archive during checkpoint discard/recovery, permitting an unfinalized
+    /// archive that only carries a durable checkpoint and has no finalized metadata yet.
+    pub async fn open_for_checkpoint_recovery_with_providers(
+        path: &Path,
+        providers: Vec<Box<dyn crate::auth::AuthProvider>>,
+    ) -> Result<Self> {
+        info!(
+            "Opening archive for checkpoint recovery: {}",
+            path.display()
+        );
+        let discovered = Self::discover_volumes(path).await?;
+        let header = discovered.volume_readers[0].header().clone();
+        let (session, volume_key) =
+            crate::auth::unlock_header_session_async(header.clone(), providers).await?;
+        Self::finish_open_with_session(discovered, &header, session, volume_key, true).await
+    }
+
+    async fn finish_open_with_session(
+        discovered: DiscoveredVolumes,
+        header: &SuperHeader,
+        session: KeySession,
+        volume_key: VolumeKey,
+        allow_unfinalized_checkpoint: bool,
+    ) -> Result<Self> {
+        let mut reader = Self::from_discovered(discovered, session, volume_key, header);
+        reader
+            .load_manifest_with_options(allow_unfinalized_checkpoint)
+            .await?;
         Ok(reader)
     }
 
@@ -840,11 +863,16 @@ impl ArchiveReader {
     fn refresh_cached_header_fields(&mut self, header: &era_volume::SuperHeader) {
         self.archive_id = *header.archive_id().0.as_bytes();
         self.epoch_id = header.epoch_id();
-        if header.volume_sequence() == 0 {
+        self.compression_level = header.config().compression.level;
+        self.compression_algorithm = header.config().compression.algorithm;
+        self.expected_volume_count = self
+            .expected_volume_count
+            .max(usize::from(header.total_volumes()));
+        self.missing_volume_indices = (0..self.expected_volume_count)
+            .filter(|idx| !self.volume_indices.contains(idx))
+            .collect();
+        if header.volume_sequence() == 0 || !self.volume_indices.contains(&0) {
             self.nonce_context = *header.salt();
-            self.expected_volume_count = self
-                .expected_volume_count
-                .max(usize::from(header.total_volumes()));
         }
     }
 
@@ -1362,6 +1390,13 @@ impl ArchiveReader {
     }
 
     async fn load_manifest(&mut self) -> Result<()> {
+        self.load_manifest_with_options(false).await
+    }
+
+    async fn load_manifest_with_options(
+        &mut self,
+        allow_unfinalized_checkpoint: bool,
+    ) -> Result<()> {
         let mut best_manifest: Option<ArchiveManifest> = None;
         let mut best_header_digests = Vec::new();
         let mut best_local_header_digests: HashMap<u16, [u8; 32]> = HashMap::new();
@@ -1371,6 +1406,7 @@ impl ArchiveReader {
         let mut seen_manifests_by_seq: HashMap<u64, ArchiveManifest> = HashMap::new();
         let mut any_volume_has_manifest = false;
         let mut any_volume_has_finalized_metadata = false;
+        let mut decrypted_candidates = Vec::new();
 
         for i in 0..self.volume_readers.len() {
             let Some(footer) = self.volume_readers[i].footer().cloned() else {
@@ -1382,8 +1418,8 @@ impl ArchiveReader {
             if footer.has_manifest()
                 || footer.has_catalog_location()
                 || footer.has_index()
-                || footer.block_count() > 0
-                || footer.last_checkpoint_offset() != 0
+                || (!allow_unfinalized_checkpoint
+                    && (footer.block_count() > 0 || footer.last_checkpoint_offset() != 0))
             {
                 any_volume_has_finalized_metadata = true;
             }
@@ -1512,7 +1548,10 @@ impl ArchiveReader {
                         continue;
                     }
                 };
+            decrypted_candidates.push((volume_sequence, manifest, digests));
+        }
 
+        for (volume_sequence, manifest, digests) in decrypted_candidates {
             if !digests.by_sequence.is_empty()
                 && (manifest.epoch_id != self.epoch_id
                     || digests.by_sequence.len() != self.expected_volume_count
@@ -1618,7 +1657,13 @@ impl ArchiveReader {
                                 .scan_for_typed_blocks(BlockType::IndexManifest)
                                 .await
                                 .unwrap_or_default()
-                                .is_empty())
+                                .is_empty()
+                            || (allow_unfinalized_checkpoint
+                                && !reader
+                                    .scan_for_typed_blocks(BlockType::Catalog)
+                                    .await
+                                    .unwrap_or_default()
+                                    .is_empty()))
                     {
                         scan_found_manifest_or_index = true;
                         break;

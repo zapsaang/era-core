@@ -133,12 +133,21 @@ fn check_reader_commit_horizon_opt<R: era_storage::StorageReader>(
     }
 }
 
+fn finish_erasure_offsets(current_offsets: &mut [u64], data_ends: &[u64]) {
+    for (offset, &end) in current_offsets.iter_mut().zip(data_ends.iter()) {
+        *offset = end;
+    }
+}
+
 macro_rules! check_commit_or_end {
-    ($ends:expr, $reader:expr, $offset:expr, $size:expr) => {
+    ($ends:expr, $reader:expr, $offset:expr, $size:expr, $on_err:expr) => {
         match check_reader_commit_horizon_opt($ends, $reader, $offset, $size) {
             Some(Ok(())) => {}
             None => return None,
-            Some(Err(e)) => return Some(Err(e)),
+            Some(Err(e)) => {
+                $on_err;
+                return Some(Err(e));
+            }
         }
     };
 }
@@ -151,7 +160,10 @@ macro_rules! check_commit_or_next_volume {
                 ($this).current_volume_idx += 1;
                 continue;
             }
-            Some(Err(e)) => return Some(Err(e)),
+            Some(Err(e)) => {
+                ($this).current_volume_idx = ($this).volume_readers.len();
+                return Some(Err(e));
+            }
         }
     };
 }
@@ -222,7 +234,8 @@ impl<'a, R: era_storage::StorageReader> BlockIterator for StandardBlockIterator<
             self.committed_ends.as_deref(),
             self.volume_reader,
             self.current_offset,
-            BlockHeader::SIZE as u64
+            BlockHeader::SIZE as u64,
+            self.current_offset = self.data_end
         );
 
         // Read BlockHeader (16 bytes)
@@ -287,7 +300,8 @@ impl<'a, R: era_storage::StorageReader> BlockIterator for StandardBlockIterator<
             self.committed_ends.as_deref(),
             self.volume_reader,
             self.current_offset,
-            BlockHeader::SIZE as u64 + block_size as u64
+            BlockHeader::SIZE as u64 + block_size as u64,
+            self.current_offset = self.data_end
         );
 
         let location = BlockLocation::single(
@@ -381,6 +395,7 @@ impl<'a, R: era_storage::StorageReader> ErasureBlockIterator<'a, R> {
         if volume_readers.is_empty() {
             return Err(EraError::InvalidFormat("No volume readers provided".into()));
         }
+        ErasureConfig::new(usize::from(data_shards), usize::from(parity_shards))?;
         if volume_readers.len() != volume_indices.len() {
             return Err(EraError::InvalidFormat(
                 "volume_readers and volume_indices length mismatch".to_string(),
@@ -449,24 +464,43 @@ impl<'a, R: era_storage::StorageReader> BlockIterator for ErasureBlockIterator<'
         if exhausted_volumes > self.parity_shards as usize {
             return None;
         }
+        let missing_volumes = self
+            .original_volume_count
+            .saturating_sub(self.volume_readers.len());
+        if exhausted_volumes + missing_volumes > self.parity_shards as usize
+            || exhausted_volumes == self.volume_readers.len()
+        {
+            return None;
+        }
 
-        // Read erasure block header (4 bytes original_len) from the first available volume
-        // All volumes now have this header written before their first shard of each block
+        let hdr_vol_idx = self
+            .current_offsets
+            .iter()
+            .zip(self.data_ends.iter())
+            .position(|(offset, end)| *offset < *end)?;
+
+        // Read erasure block header (4 bytes original_len) from the first non-exhausted volume.
         check_commit_or_end!(
             self.committed_ends.as_deref(),
-            &self.volume_readers[0],
-            self.current_offsets[0],
-            4
+            &self.volume_readers[hdr_vol_idx],
+            self.current_offsets[hdr_vol_idx],
+            4,
+            finish_erasure_offsets(&mut self.current_offsets, &self.data_ends)
         );
-        let header_bytes = match self.volume_readers[0]
-            .read_raw(self.current_offsets[0], 4)
+        let to_read =
+            4usize.min((self.data_ends[hdr_vol_idx] - self.current_offsets[hdr_vol_idx]) as usize);
+        let header_bytes = match self.volume_readers[hdr_vol_idx]
+            .read_raw(self.current_offsets[hdr_vol_idx], to_read)
             .await
         {
             Ok(bytes) if bytes.len() == 4 => bytes,
-            Ok(bytes) if bytes.is_empty() => return None,
+            Ok(bytes) if bytes.is_empty() => {
+                finish_erasure_offsets(&mut self.current_offsets, &self.data_ends);
+                return None;
+            }
             Ok(bytes) => {
                 self.stats.blocks_failed += 1;
-                self.current_offsets[0] = self.data_ends[0];
+                finish_erasure_offsets(&mut self.current_offsets, &self.data_ends);
                 return Some(Err(EraError::IntegrityError(format!(
                     "Unexpected partial read: expected {} bytes, got {}",
                     4,
@@ -475,7 +509,7 @@ impl<'a, R: era_storage::StorageReader> BlockIterator for ErasureBlockIterator<'
             }
             Err(e) => {
                 self.stats.blocks_failed += 1;
-                self.current_offsets[0] = self.data_ends[0];
+                finish_erasure_offsets(&mut self.current_offsets, &self.data_ends);
                 return Some(Err(e));
             }
         };
@@ -486,8 +520,8 @@ impl<'a, R: era_storage::StorageReader> BlockIterator for ErasureBlockIterator<'
             header_bytes[3],
         ]);
 
-        // Advance past the header on the first available volume
-        self.current_offsets[0] += 4;
+        // Advance past the header on the chosen non-exhausted volume
+        self.current_offsets[hdr_vol_idx] += 4;
 
         // Read all shards for this block, preserving CRC verification status
         let mut verified_shards: Vec<VerifiedShard> = Vec::with_capacity(self.total_shards);
@@ -495,9 +529,8 @@ impl<'a, R: era_storage::StorageReader> BlockIterator for ErasureBlockIterator<'
         let mut first_shard_size = 0u32;
 
         // Track which volumes have had their block header read
-        // We already read it from volume_readers[0], so mark that
         let mut header_read_for_volume = vec![false; self.volume_readers.len()];
-        header_read_for_volume[0] = true;
+        header_read_for_volume[hdr_vol_idx] = true;
 
         for shard_idx in 0..self.total_shards {
             // Use original volume count for shard distribution mapping
@@ -513,17 +546,27 @@ impl<'a, R: era_storage::StorageReader> BlockIterator for ErasureBlockIterator<'
                 }
             };
 
+            if self.current_offsets[reader_idx] >= self.data_ends[reader_idx] {
+                corrupted_count += 1;
+                continue;
+            }
+
             let reader = &self.volume_readers[reader_idx];
             let mut offset = self.current_offsets[reader_idx];
 
             // If this is the first shard for this volume in this block,
             // skip the original_len header (4 bytes)
             if !header_read_for_volume[reader_idx] {
+                if self.data_ends[reader_idx].saturating_sub(offset) < 4 {
+                    self.current_offsets[reader_idx] = self.data_ends[reader_idx];
+                    corrupted_count += 1;
+                    continue;
+                }
                 if let Err(e) =
                     check_reader_commit_horizon(self.committed_ends.as_deref(), reader, offset, 4)
                 {
                     self.stats.blocks_failed += 1;
-                    self.current_offsets[reader_idx] = self.data_ends[reader_idx];
+                    finish_erasure_offsets(&mut self.current_offsets, &self.data_ends);
                     return Some(Err(e));
                 }
                 offset += 4;
@@ -531,20 +574,29 @@ impl<'a, R: era_storage::StorageReader> BlockIterator for ErasureBlockIterator<'
                 header_read_for_volume[reader_idx] = true;
             }
 
+            if self.data_ends[reader_idx].saturating_sub(offset) < ShardHeader::SIZE as u64 {
+                self.current_offsets[reader_idx] = self.data_ends[reader_idx];
+                corrupted_count += 1;
+                continue;
+            }
+
             // Read shard header (8 bytes: 4 length + 4 CRC)
             check_commit_or_end!(
                 self.committed_ends.as_deref(),
                 reader,
                 offset,
-                ShardHeader::SIZE as u64
+                ShardHeader::SIZE as u64,
+                finish_erasure_offsets(&mut self.current_offsets, &self.data_ends)
             );
             let header_bytes = match reader.read_raw(offset, ShardHeader::SIZE).await {
                 Ok(bytes) if bytes.len() == ShardHeader::SIZE => bytes,
                 Ok(_) => {
+                    self.current_offsets[reader_idx] = self.data_ends[reader_idx];
                     corrupted_count += 1;
                     continue;
                 }
                 Err(_) => {
+                    self.current_offsets[reader_idx] = self.data_ends[reader_idx];
                     corrupted_count += 1;
                     continue;
                 }
@@ -553,6 +605,7 @@ impl<'a, R: era_storage::StorageReader> BlockIterator for ErasureBlockIterator<'
             let shard_header = match ShardHeader::from_bytes(&header_bytes) {
                 Some(h) => h,
                 None => {
+                    self.current_offsets[reader_idx] = self.data_ends[reader_idx];
                     corrupted_count += 1;
                     continue;
                 }
@@ -570,6 +623,7 @@ impl<'a, R: era_storage::StorageReader> BlockIterator for ErasureBlockIterator<'
             };
             if bounded_len > MAX_SHARD_SIZE {
                 self.stats.blocks_failed += 1;
+                finish_erasure_offsets(&mut self.current_offsets, &self.data_ends);
                 return Some(Err(EraError::ShardTooLarge {
                     size: bounded_len as usize,
                     max_size: MAX_SHARD_SIZE as usize,
@@ -585,7 +639,8 @@ impl<'a, R: era_storage::StorageReader> BlockIterator for ErasureBlockIterator<'
                 self.committed_ends.as_deref(),
                 reader,
                 offset,
-                ShardHeader::SIZE as u64 + shard_len as u64
+                ShardHeader::SIZE as u64 + shard_len as u64,
+                finish_erasure_offsets(&mut self.current_offsets, &self.data_ends)
             );
 
             // Read shard data
@@ -622,6 +677,7 @@ impl<'a, R: era_storage::StorageReader> BlockIterator for ErasureBlockIterator<'
             // If we failed to read ANY shards, verification fails.
             // Also if we failed to update offsets correctly, subsequent blocks will fail.
             self.stats.blocks_failed += 1;
+            finish_erasure_offsets(&mut self.current_offsets, &self.data_ends);
             return Some(Err(EraError::ErasureError(format!(
                 "No valid shards for block {}",
                 self.block_index
@@ -630,6 +686,7 @@ impl<'a, R: era_storage::StorageReader> BlockIterator for ErasureBlockIterator<'
 
         if first_shard_size == 0 {
             self.stats.blocks_failed += 1;
+            finish_erasure_offsets(&mut self.current_offsets, &self.data_ends);
             return Some(Err(EraError::InvalidFormat(
                 "first_shard_size is 0 — cannot proceed with RS decode".to_string(),
             )));
@@ -807,7 +864,8 @@ impl<'a, R: era_storage::StorageReader> BlockIterator for SessionBlockIterator<'
                 self.committed_ends.as_deref(),
                 self.volume_reader,
                 self.current_offset,
-                BlockHeader::SIZE as u64
+                BlockHeader::SIZE as u64,
+                self.current_offset = self.data_end
             );
 
             // Read BlockHeader (16 bytes)
@@ -855,7 +913,8 @@ impl<'a, R: era_storage::StorageReader> BlockIterator for SessionBlockIterator<'
                     self.committed_ends.as_deref(),
                     self.volume_reader,
                     self.current_offset,
-                    BlockHeader::SIZE as u64 + block_size as u64
+                    BlockHeader::SIZE as u64 + block_size as u64,
+                    self.current_offset = self.data_end
                 );
                 self.current_offset += BlockHeader::SIZE as u64 + block_size as u64;
                 // Don't increment block_index — index blocks use their own ID space
@@ -886,7 +945,8 @@ impl<'a, R: era_storage::StorageReader> BlockIterator for SessionBlockIterator<'
                 self.committed_ends.as_deref(),
                 self.volume_reader,
                 self.current_offset,
-                BlockHeader::SIZE as u64 + block_size as u64
+                BlockHeader::SIZE as u64 + block_size as u64,
+                self.current_offset = self.data_end
             );
 
             let location = BlockLocation::single(
@@ -1224,6 +1284,7 @@ impl<'a, R: era_storage::StorageReader> SessionErasureBlockIterator<'a, R> {
         let first = volume_readers
             .first()
             .ok_or_else(|| EraError::InvalidFormat("No volume readers provided".into()))?;
+        ErasureConfig::new(usize::from(data_shards), usize::from(parity_shards))?;
         if volume_readers.len() != volume_indices.len() {
             return Err(EraError::InvalidFormat(
                 "volume_readers and volume_indices length mismatch".to_string(),
@@ -2001,7 +2062,7 @@ mod tests {
         );
 
         let mut iter =
-            ErasureBlockIterator::new(&volume_readers, &[0], &unpacker, 1, 0, None).unwrap();
+            ErasureBlockIterator::new(&volume_readers, &[0], &unpacker, 1, 1, None).unwrap();
         match iter.next_block().await {
             Some(Err(EraError::ShardTooLarge { size, max_size })) => {
                 assert_eq!(size, oversized_len as usize);
@@ -2157,7 +2218,7 @@ mod tests {
             // 2. ErasureBlockIterator
             {
                 let mut iter =
-                    ErasureBlockIterator::new(&readers_vec, &[0], &er_unpacker, 1, 0, None)
+                    ErasureBlockIterator::new(&readers_vec, &[0], &er_unpacker, 1, 1, None)
                         .unwrap();
                 assert!(matches!(iter.next_block().await, Some(Err(_))));
                 assert!(
@@ -2202,5 +2263,142 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn r5_m19_erasure_iterators_reject_zero_params_and_terminate_on_errors() {
+        use era_common::{ArchiveConfig, ArchiveId, CompressionAlgorithm};
+        use era_storage::MemoryStorageBackend;
+
+        let backend = MemoryStorageBackend::new();
+        let mut cfg = ArchiveConfig::default();
+        cfg.compression.algorithm = CompressionAlgorithm::None;
+        let session = KeySession::from_master_key(&[0x22; 32]).unwrap();
+        let (vk, wrapped) = session.generate_and_wrap_volume_key().unwrap();
+        let mut header = SuperHeader::new(
+            ArchiveId::new(),
+            vec![RecipientSlot::new(
+                RecipientType::Argon2idPassword,
+                None,
+                vec![0u8; 16],
+                vec![0u8; 48],
+            )],
+            cfg,
+            [0x33; 16],
+            EncryptedVolumeKey::new(
+                era_volume::KeyWrapAlgorithm::XChaCha20Poly1305,
+                wrapped.nonce,
+                wrapped.ciphertext,
+            ),
+            AccessPolicy::AnyOfN,
+        )
+        .unwrap();
+        header.set_total_volumes(3);
+
+        let mut readers = Vec::new();
+        for seq in 0..3u16 {
+            header.set_volume_sequence(seq);
+            let name = if seq == 0 {
+                "m19.era".to_string()
+            } else {
+                format!("m19.era.{seq:03}")
+            };
+            let mut w = VolumeWriter::create(&backend, Path::new(&name), header.clone())
+                .await
+                .unwrap();
+            if seq == 0 {
+                w.write_raw(&[0xAA, 0xBB]).await.unwrap();
+            } else {
+                w.write_raw(&[0xAA; 32]).await.unwrap();
+            }
+            w.finalize().await.unwrap();
+            readers.push(
+                VolumeReader::open(&backend, Path::new(&name))
+                    .await
+                    .unwrap(),
+            );
+        }
+
+        let er_unpacker = ErasureBlockUnpacker::new(
+            DerivedKey::from_bytes([0x66; 32]).unwrap(),
+            [0x33; 16],
+            [0x44; 16],
+            2,
+            1,
+            Box::new(NoCompressor),
+        );
+        let err_zero = ErasureBlockIterator::new(&readers[..1], &[0], &er_unpacker, 0, 0, None)
+            .err()
+            .expect("R5-M19: ErasureBlockIterator::new(0, 0) must return InvalidConfig");
+        assert!(
+            matches!(err_zero, EraError::InvalidConfig(_)),
+            "{err_zero:?}"
+        );
+
+        let sess_err_zero = SessionErasureBlockIterator::new(SessionErasureBlockIteratorArgs {
+            volume_readers: &readers[..1],
+            volume_indices: &[0],
+            original_volume_count: 1,
+            session: &session,
+            volume_key: &vk,
+            nonce_context: [0x33; 16],
+            archive_id: [0x44; 16],
+            epoch_id: 0,
+            compressor: Box::new(NoCompressor),
+            data_shards: 0,
+            parity_shards: 0,
+            distribution_strategy: era_common::MatrixDistributionStrategy::RotatingOffset,
+            committed_ends: None,
+        })
+        .err()
+        .expect("R5-M19: SessionErasureBlockIterator::new(0, 0) must return InvalidConfig");
+        assert!(
+            matches!(sess_err_zero, EraError::InvalidConfig(_)),
+            "{sess_err_zero:?}"
+        );
+
+        // ErasureBlockIterator with parity_shards=1 must terminate after vol0 partial header error.
+        let mut iter =
+            ErasureBlockIterator::new(&readers, &[0, 1, 2], &er_unpacker, 2, 1, None).unwrap();
+        assert!(matches!(iter.next_block().await, Some(Err(_))));
+        assert!(
+            iter.next_block().await.is_none(),
+            "R5-M19: ErasureBlockIterator(parity >= 1) must return None after vol0 partial read error"
+        );
+
+        // check_commit_or_end! / check_commit_or_next_volume! with missing committed_ends entry
+        // must emit Err once and terminate (None) on the next call.
+        let unpacker = MacroBlockUnpacker::new(
+            DerivedKey::from_bytes([0x66; 32]).unwrap(),
+            [0x33; 16],
+            [0x44; 16],
+            1,
+            0,
+            Box::new(NoCompressor),
+        );
+        let empty_ends: [u64; 0] = [];
+        let mut std_iter =
+            StandardBlockIterator::new(&readers[1], &unpacker, Some(empty_ends.to_vec()));
+        assert!(matches!(std_iter.next_block().await, Some(Err(_))));
+        assert!(
+            std_iter.next_block().await.is_none(),
+            "R5-M19: check_commit_or_end! error must terminate StandardBlockIterator"
+        );
+
+        let mut mv_iter = MultiVolumeSessionBlockIterator::new(
+            &readers[1..2],
+            &session,
+            &vk,
+            [0x33; 16],
+            [0x44; 16],
+            0,
+            Box::new(NoCompressor),
+            Some(empty_ends.to_vec()),
+        );
+        assert!(matches!(mv_iter.next_block().await, Some(Err(_))));
+        assert!(
+            mv_iter.next_block().await.is_none(),
+            "R5-M19: check_commit_or_next_volume! error must terminate MultiVolumeSessionBlockIterator"
+        );
     }
 }
