@@ -462,14 +462,12 @@ async fn test_v5_depth_01_chunk_idx_bounds() {
     ctx.set_overwrite(true);
     ctx.register_multi_chunk_file(1, file_path, 8, 1);
 
-    let hash = ChunkHash::from_bytes([0xAB; 32]);
+    let payload = bytes::Bytes::from_static(b"data");
+    let hash = era_crypto::hash(&payload);
     ctx.chunk_to_files.insert(hash, vec![(1, 7, 0)]);
 
     let mut stats = ExtractStats::default();
-    let result = ctx.process_chunks(
-        vec![(hash, bytes::Bytes::from_static(b"data"))].into(),
-        &mut stats,
-    );
+    let result = ctx.process_chunks(vec![(hash, payload)].into(), &mut stats);
 
     assert!(
         result.is_err(),
@@ -493,15 +491,13 @@ async fn test_v5_depth_02_secondary_chunk_write_containment() {
     ctx.set_canonical_output_dir(canonical_root).unwrap();
     let outside = temp.path().join("outside.txt");
 
-    let hash = ChunkHash::from_bytes([0xCD; 32]);
+    let payload = bytes::Bytes::from_static(b"escape");
+    let hash = era_crypto::hash(&payload);
     ctx.single_chunk_pending
         .insert(hash, vec![(0usize, outside.clone())]);
 
     let mut stats = ExtractStats::default();
-    let result = ctx.process_chunks(
-        vec![(hash, bytes::Bytes::from_static(b"escape"))].into(),
-        &mut stats,
-    );
+    let result = ctx.process_chunks(vec![(hash, payload)].into(), &mut stats);
 
     assert!(
         result.is_err(),

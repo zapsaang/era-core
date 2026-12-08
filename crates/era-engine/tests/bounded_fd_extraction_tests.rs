@@ -237,21 +237,21 @@ fn lazy_multi_chunk_evicted_handle_rejects_symlink_and_inode_swap() {
         ctx.set_overwrite(false);
 
         let mut first_chunks = Vec::with_capacity(65);
+        let mut target_second_payload = Bytes::new();
         let mut target_second_hash = ChunkHash::from_bytes([0u8; 32]);
         for idx in 0..65usize {
-            let mut h0 = [0u8; 32];
-            h0[..8].copy_from_slice(&(idx as u64).to_le_bytes());
-            let mut h1 = [0u8; 32];
-            h1[..8].copy_from_slice(&((idx + 1000) as u64).to_le_bytes());
-            let ch0 = ChunkHash::from_bytes(h0);
-            let ch1 = ChunkHash::from_bytes(h1);
+            let d0 = Bytes::from(format!("A{idx:03}"));
+            let d1 = Bytes::from(format!("B{idx:03}"));
+            let ch0 = era_crypto::hash(&d0);
+            let ch1 = era_crypto::hash(&d1);
             if idx == 0 {
                 target_second_hash = ch1;
+                target_second_payload = d1;
             }
             ctx.register_multi_chunk_file(idx, out_dir.join(format!("file_{idx:03}.bin")), 8, 2);
             ctx.chunk_to_files.insert(ch0, vec![(idx, 0, 0)]);
             ctx.chunk_to_files.insert(ch1, vec![(idx, 1, 4)]);
-            first_chunks.push((ch0, Bytes::from_static(b"AAAA")));
+            first_chunks.push((ch0, d0));
         }
 
         let mut stats = ExtractStats::default();
@@ -263,7 +263,7 @@ fn lazy_multi_chunk_evicted_handle_rejects_symlink_and_inode_swap() {
 
         let err = ctx
             .process_chunks(
-                vec![(target_second_hash, Bytes::from_static(b"BBBB"))].into(),
+                vec![(target_second_hash, target_second_payload)].into(),
                 &mut stats,
             )
             .expect_err("reopening evicted handle replaced by symlink must fail with Security");
@@ -285,21 +285,21 @@ fn lazy_multi_chunk_evicted_handle_rejects_symlink_and_inode_swap() {
         ctx.set_overwrite(false);
 
         let mut first_chunks = Vec::with_capacity(65);
+        let mut target_second_payload = Bytes::new();
         let mut target_second_hash = ChunkHash::from_bytes([0u8; 32]);
         for idx in 0..65usize {
-            let mut h0 = [0u8; 32];
-            h0[..8].copy_from_slice(&((idx + 2000) as u64).to_le_bytes());
-            let mut h1 = [0u8; 32];
-            h1[..8].copy_from_slice(&((idx + 3000) as u64).to_le_bytes());
-            let ch0 = ChunkHash::from_bytes(h0);
-            let ch1 = ChunkHash::from_bytes(h1);
+            let d0 = Bytes::from(format!("C{idx:03}"));
+            let d1 = Bytes::from(format!("D{idx:03}"));
+            let ch0 = era_crypto::hash(&d0);
+            let ch1 = era_crypto::hash(&d1);
             if idx == 0 {
                 target_second_hash = ch1;
+                target_second_payload = d1;
             }
             ctx.register_multi_chunk_file(idx, out_dir.join(format!("file_{idx:03}.bin")), 8, 2);
             ctx.chunk_to_files.insert(ch0, vec![(idx, 0, 0)]);
             ctx.chunk_to_files.insert(ch1, vec![(idx, 1, 4)]);
-            first_chunks.push((ch0, Bytes::from_static(b"AAAA")));
+            first_chunks.push((ch0, d0));
         }
 
         let mut stats = ExtractStats::default();
@@ -311,7 +311,7 @@ fn lazy_multi_chunk_evicted_handle_rejects_symlink_and_inode_swap() {
 
         let err = ctx
             .process_chunks(
-                vec![(target_second_hash, Bytes::from_static(b"BBBB"))].into(),
+                vec![(target_second_hash, target_second_payload)].into(),
                 &mut stats,
             )
             .expect_err(

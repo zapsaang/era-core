@@ -141,7 +141,7 @@ impl ExtractionContext {
     }
 
     #[cfg(unix)]
-    fn cloned_root_dir_fd(&self) -> Option<OwnedFd> {
+    pub(crate) fn cloned_root_dir_fd(&self) -> Option<OwnedFd> {
         self.root_dir_fd
             .as_ref()
             .and_then(|fd| fd.as_fd().try_clone_to_owned().ok())
@@ -170,6 +170,11 @@ impl ExtractionContext {
     /// Return paths opened or overwritten during `process_chunks`
     pub(crate) fn take_created_output_paths(&mut self) -> Vec<PathBuf> {
         std::mem::take(&mut self.created_output_paths)
+    }
+
+    /// Mark newly created output files as committed so `Drop` will not unlink them.
+    pub(crate) fn clear_created_output_paths(&mut self) {
+        self.created_output_paths.clear();
     }
 
     /// Remove sibling backup files after extraction and metadata restoration succeed.
@@ -790,6 +795,16 @@ impl ExtractionContext {
     /// Returns the number of files completed and bytes written
     pub fn process_chunks(&mut self, chunks: ChunkVec, stats: &mut ExtractStats) -> Result<()> {
         for (hash, data) in chunks {
+            let needed = self.packed_chunks.contains_key(&hash)
+                || self.single_chunk_pending.contains_key(&hash)
+                || self.chunk_to_files.contains_key(&hash);
+            if needed && era_crypto::hash(&data) != hash {
+                return Err(EraError::IntegrityError(format!(
+                    "Chunk payload BLAKE3 hash mismatch during extraction for {}",
+                    hash
+                )));
+            }
+
             // Handle packed chunks first (small files packed together)
             if let Some(entries) = self.packed_chunks.remove(&hash) {
                 for (file_idx, file_index_in_pack, output_path) in entries {
@@ -1008,9 +1023,10 @@ impl ExtractionContext {
 impl Drop for ExtractionContext {
     fn drop(&mut self) {
         self.close_open_handles();
+        let created_paths = self.take_created_output_paths();
         let identity_records = self.take_identity_link_records();
         let backups = std::mem::take(&mut self.overwritten_backups);
-        if identity_records.is_empty() && backups.is_empty() {
+        if created_paths.is_empty() && identity_records.is_empty() && backups.is_empty() {
             return;
         }
         let canonical_dir = self.canonical_output_dir.take();
@@ -1021,6 +1037,12 @@ impl Drop for ExtractionContext {
             #[cfg(test)]
             LAST_DROP_USED_SPAWN_BLOCKING.store(true, Ordering::SeqCst);
             drop(handle.spawn_blocking(move || {
+                cleanup_created_paths_sync(
+                    &created_paths,
+                    canonical_dir.as_deref(),
+                    #[cfg(unix)]
+                    root_fd.as_ref(),
+                );
                 run_abort_cleanup(
                     identity_records,
                     backups,
@@ -1032,6 +1054,12 @@ impl Drop for ExtractionContext {
         } else {
             #[cfg(test)]
             LAST_DROP_USED_SPAWN_BLOCKING.store(false, Ordering::SeqCst);
+            cleanup_created_paths_sync(
+                &created_paths,
+                canonical_dir.as_deref(),
+                #[cfg(unix)]
+                root_fd.as_ref(),
+            );
             run_abort_cleanup(
                 identity_records,
                 backups,
@@ -1897,6 +1925,7 @@ impl VerificationContext {
                     "Block {}: chunk hash mismatch (expected {:?}, got {:?})",
                     block_index, hash, computed_hash
                 ));
+                continue;
             }
 
             // Track which files got their distinct chunk indices
@@ -2296,5 +2325,75 @@ mod tests {
         );
         assert_eq!(stats.files_verified, 0);
         assert!(!stats.is_ok());
+    }
+
+    #[test]
+    fn r5_m20_extract_and_verify_reject_chunk_hash_mismatch() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let out_dir = temp.path().join("out");
+        fs::create_dir_all(&out_dir).unwrap();
+        let target = out_dir.join("tampered.bin");
+
+        let legit = Bytes::from_static(b"expected-chunk-content");
+        let expected_hash = era_crypto::hash(&legit);
+        let tampered = Bytes::from_static(b"corrupted-chunk-conten"); // same len, different hash
+        assert_eq!(legit.len(), tampered.len());
+
+        // Extraction must fail closed on BLAKE3 hash mismatch rather than writing tampered payload.
+        {
+            let mut ctx = ExtractionContext::new();
+            ctx.set_canonical_output_dir(fs::canonicalize(&out_dir).unwrap())
+                .unwrap();
+            ctx.register_single_chunk_file(0, expected_hash, target.clone(), legit.len() as u64);
+            let mut stats = ExtractStats::default();
+            let err = ctx
+                .process_chunks(vec![(expected_hash, tampered.clone())].into(), &mut stats)
+                .expect_err("R5-M20: ExtractionContext must verify BLAKE3 hash before writing");
+            assert!(matches!(err, EraError::IntegrityError(_)), "{err:?}");
+        }
+        assert!(!target.exists());
+
+        // Verification must NOT call record_verified_chunk when hash mismatches.
+        let mut vctx = VerificationContext::new(1);
+        vctx.file_chunk_counts.push(1);
+        vctx.expected_chunks
+            .entry(expected_hash)
+            .or_default()
+            .push((0, 0, legit.len() as u64));
+        let mut vstats = VerifyStats::default();
+        vctx.process_chunks(&[(expected_hash, tampered)], 0, &mut vstats);
+        vctx.check_file_completeness(&mut vstats, |_| "tampered.bin".to_string());
+        assert_eq!(
+            vstats.files_verified, 0,
+            "R5-M20: hash mismatch must NOT increment files_verified: {vstats:?}"
+        );
+        assert_eq!(vstats.files_incomplete, 1);
+    }
+
+    #[test]
+    fn r5_m21_drop_cleans_up_created_output_paths_without_explicit_abort() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let out_dir = temp.path().join("out");
+        fs::create_dir_all(&out_dir).unwrap();
+        let target = out_dir.join("new_partial.bin");
+
+        {
+            let mut ctx = ExtractionContext::new();
+            ctx.set_canonical_output_dir(fs::canonicalize(&out_dir).unwrap())
+                .unwrap();
+            let payload = Bytes::from_static(b"new-file-payload");
+            let hash = era_crypto::hash(&payload);
+            ctx.register_single_chunk_file(0, hash, target.clone(), payload.len() as u64);
+            let mut stats = ExtractStats::default();
+            ctx.process_chunks(vec![(hash, payload)].into(), &mut stats)
+                .unwrap();
+            assert!(target.exists());
+            // Dropped without commit/clear -> simulates async cancel / early return!
+        }
+
+        assert!(
+            !target.exists(),
+            "R5-M21: Drop for ExtractionContext must unlink uncommitted created_output_paths"
+        );
     }
 }

@@ -2245,7 +2245,9 @@ impl ArchiveReader {
                 .volume_readers
                 .iter()
                 .find(|r| r.header().volume_id() == location.volume_id)
-                .unwrap_or(&self.volume_readers[0]);
+                .ok_or_else(|| EraError::VolumeNotFound {
+                    volume_id: location.volume_id.0.to_string(),
+                })?;
             let volume_sequence = reader.header().volume_sequence();
             self.check_read_bound(
                 volume_sequence,
@@ -2374,27 +2376,8 @@ impl ArchiveReader {
             }
             let output_path = options.output_dir.join(&entry.path);
 
-            // Path traversal protection: verify output_path stays within output_dir
-            {
-                let rel = &entry.path;
-                for component in rel.components() {
-                    match component {
-                        std::path::Component::ParentDir => {
-                            return Err(EraError::Security(format!(
-                                "Path traversal detected: {}",
-                                rel.display()
-                            )));
-                        }
-                        std::path::Component::RootDir => {
-                            return Err(EraError::Security(format!(
-                                "Absolute path in archive entry: {}",
-                                rel.display()
-                            )));
-                        }
-                        _ => {}
-                    }
-                }
-            }
+            // Path traversal and dot-only entry protection: verify entry.path stays within output_dir.
+            Self::validate_safe_archive_entry_path(&entry.path)?;
 
             let target_key = normalize_target(&output_path);
             if target_winners.get(&target_key) != Some(&file_idx) {
@@ -2619,52 +2602,72 @@ impl ArchiveReader {
         );
 
         context.commit_identity_links().await;
+        #[cfg(unix)]
+        let meta_root_fd = context.cloned_root_dir_fd();
+        #[cfg(unix)]
+        let sync_root_fd = context.cloned_root_dir_fd();
         Self::apply_extracted_metadata(
             metadata_candidates,
             &options.output_dir,
             &stats.extracted_paths,
+            #[cfg(unix)]
+            meta_root_fd,
         )
         .await;
         context.commit_overwritten_backups().await;
-        Self::sync_extracted_directories(&canonical_output_dir, &stats.extracted_paths).await;
+        context.clear_created_output_paths();
+        Self::sync_extracted_directories(
+            &options.output_dir,
+            &canonical_output_dir,
+            &stats.extracted_paths,
+            #[cfg(unix)]
+            sync_root_fd,
+        )
+        .await;
 
         Ok(stats)
     }
 
     #[cfg(unix)]
-    async fn sync_extracted_directories(canonical_output_dir: &Path, extracted_paths: &[PathBuf]) {
+    async fn sync_extracted_directories(
+        output_dir: &Path,
+        canonical_output_dir: &Path,
+        extracted_paths: &[PathBuf],
+        root_fd: Option<std::os::unix::io::OwnedFd>,
+    ) {
+        let Some(root_fd) = root_fd else {
+            warn!(
+                "Skipping extracted directory fsync for {}: root directory descriptor unavailable",
+                canonical_output_dir.display()
+            );
+            return;
+        };
         let root = canonical_output_dir.to_path_buf();
+        let output_dir = output_dir.to_path_buf();
         let parents: Vec<PathBuf> = extracted_paths
             .iter()
-            .filter_map(|p| p.parent().map(Path::to_path_buf))
+            .filter_map(|p| {
+                p.strip_prefix(&output_dir)
+                    .or_else(|_| p.strip_prefix(&root))
+                    .ok()
+                    .and_then(Path::parent)
+                    .map(Path::to_path_buf)
+            })
             .collect();
         if let Err(e) = tokio::task::spawn_blocking(move || {
-            let root_fd = match crate::chunk_processor::open_root_dir_fd(&root) {
-                Ok(fd) => fd,
-                Err(e) => {
-                    warn!(
-                        "Failed to open extracted root directory {} for fsync: {}",
-                        root.display(),
-                        e
-                    );
-                    return;
-                }
-            };
             let mut rel_dirs_to_sync: HashSet<PathBuf> = HashSet::new();
             rel_dirs_to_sync.insert(PathBuf::new());
 
             let mut seen_parents = HashSet::new();
             for parent in parents {
-                if !seen_parents.insert(parent.clone()) {
+                let normalized_parent: PathBuf = parent
+                    .components()
+                    .filter(|c| matches!(c, std::path::Component::Normal(_)))
+                    .collect();
+                if !seen_parents.insert(normalized_parent.clone()) {
                     continue;
                 }
-                let synthetic_child = parent.join(".era_dir_sync");
-                let Ok((rel_parent, _)) =
-                    crate::chunk_processor::relative_target_in_root(&synthetic_child, &root)
-                else {
-                    continue;
-                };
-                let mut cur = rel_parent.as_path();
+                let mut cur = normalized_parent.as_path();
                 loop {
                     rel_dirs_to_sync.insert(cur.to_path_buf());
                     match cur.parent() {
@@ -2712,6 +2715,7 @@ impl ArchiveReader {
 
     #[cfg(not(unix))]
     async fn sync_extracted_directories(
+        _output_dir: &Path,
         _canonical_output_dir: &Path,
         _extracted_paths: &[PathBuf],
     ) {
@@ -2721,6 +2725,7 @@ impl ArchiveReader {
         entries: Vec<FileEntry>,
         output_dir: &Path,
         extracted_paths: &[PathBuf],
+        #[cfg(unix)] pinned_root_fd: Option<std::os::unix::io::OwnedFd>,
     ) {
         let output_dir = output_dir.to_path_buf();
         let extracted_set: std::collections::HashSet<PathBuf> =
@@ -2728,21 +2733,12 @@ impl ArchiveReader {
 
         if let Err(e) = tokio::task::spawn_blocking(move || {
             #[cfg(unix)]
-            let (canonical_output_dir, root_fd) = match fs::canonicalize(&output_dir)
-                .map_err(EraError::Io)
-                .and_then(|canon| {
-                    let fd = crate::chunk_processor::open_root_dir_fd(&canon)?;
-                    Ok((canon, fd))
-                }) {
-                Ok(pair) => pair,
-                Err(e) => {
-                    warn!(
-                        "Failed to open output directory {} for metadata restoration: {}",
-                        output_dir.display(),
-                        e
-                    );
-                    return;
-                }
+            let Some(root_fd) = pinned_root_fd else {
+                warn!(
+                    "Skipping metadata restoration for {}: pinned root directory descriptor unavailable",
+                    output_dir.display()
+                );
+                return;
             };
 
             for entry in &entries {
@@ -2759,21 +2755,15 @@ impl ArchiveReader {
 
                 #[cfg(unix)]
                 let file = {
-                    let (rel_parent, file_name) =
-                        match crate::chunk_processor::relative_target_in_root(
-                            &output_path,
-                            &canonical_output_dir,
-                        ) {
-                            Ok(pair) => pair,
-                            Err(e) => {
-                                warn!(
-                                    "Refusing metadata restoration outside output directory {}: {}",
-                                    output_path.display(),
-                                    e
-                                );
-                                continue;
-                            }
-                        };
+                    let Some((rel_parent, file_name)) =
+                        Self::normalize_relative_entry_parts(&entry.path)
+                    else {
+                        warn!(
+                            "Refusing metadata restoration for unsafe relative entry path {}",
+                            entry.path.display()
+                        );
+                        continue;
+                    };
                     let parent_fd = match crate::chunk_processor::open_parent_dir_no_follow(
                         &root_fd,
                         &rel_parent,
@@ -2870,6 +2860,14 @@ impl ArchiveReader {
                 {
                     use xattr::FileExt;
                     for (key, value) in &entry.xattrs {
+                        if !Self::is_safe_restore_xattr_key(key) {
+                            warn!(
+                                "Refusing to restore non-user xattr '{}' for {} (only 'user.*' namespace allowed by default)",
+                                key,
+                                output_path.display()
+                            );
+                            continue;
+                        }
                         if let Err(e) = file.set_xattr(key, value) {
                             warn!(
                                 "Failed to restore xattr {} for {}: {}",
@@ -2904,6 +2902,57 @@ impl ArchiveReader {
         }
     }
 
+    fn validate_safe_archive_entry_path(rel: &Path) -> Result<()> {
+        if rel.as_os_str().is_empty() {
+            return Err(EraError::Security(
+                "Catalog entry has empty path".to_string(),
+            ));
+        }
+        let mut has_normal = false;
+        for component in rel.components() {
+            match component {
+                std::path::Component::ParentDir => {
+                    return Err(EraError::Security(format!(
+                        "Path traversal detected: {}",
+                        rel.display()
+                    )));
+                }
+                std::path::Component::RootDir | std::path::Component::Prefix(_) => {
+                    return Err(EraError::Security(format!(
+                        "Absolute path in archive entry: {}",
+                        rel.display()
+                    )));
+                }
+                std::path::Component::Normal(_) => has_normal = true,
+                std::path::Component::CurDir => {}
+            }
+        }
+        if !has_normal {
+            return Err(EraError::Security(format!(
+                "Catalog entry has unsafe root/dot path outside archive root: {}",
+                rel.display()
+            )));
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn normalize_relative_entry_parts(rel: &Path) -> Option<(PathBuf, std::ffi::OsString)> {
+        Self::validate_safe_archive_entry_path(rel).ok()?;
+        let normalized: PathBuf = rel
+            .components()
+            .filter(|c| !matches!(c, std::path::Component::CurDir))
+            .collect();
+        let file_name = normalized.file_name()?.to_os_string();
+        let rel_parent = normalized.parent().unwrap_or(Path::new("")).to_path_buf();
+        Some((rel_parent, file_name))
+    }
+
+    #[cfg(unix)]
+    fn is_safe_restore_xattr_key(key: &str) -> bool {
+        key.starts_with("user.")
+    }
+
     async fn fail_extraction_with_context(
         err: EraError,
         context: &mut ExtractionContext,
@@ -2927,19 +2976,11 @@ impl ArchiveReader {
                 context.file_chunk_counts.push(0);
                 continue;
             }
-            if entry.path.as_os_str().is_empty()
-                || entry.path.components().any(|c| {
-                    matches!(
-                        c,
-                        std::path::Component::ParentDir
-                            | std::path::Component::RootDir
-                            | std::path::Component::Prefix(_)
-                    )
-                })
-            {
+            if let Err(err) = Self::validate_safe_archive_entry_path(&entry.path) {
                 stats.files_incomplete += 1;
                 stats.errors.push(format!(
-                    "Catalog entry has unsafe path outside archive root: {}",
+                    "Catalog entry has unsafe path outside archive root ({}): {}",
+                    err,
                     entry.path.display()
                 ));
                 context.file_chunk_counts.push(0);
@@ -4691,6 +4732,8 @@ mod tests {
             vec![overflow, normal],
             &out_dir,
             &[overflow_path, normal_path.clone()],
+            #[cfg(unix)]
+            crate::chunk_processor::open_root_dir_fd(&fs::canonicalize(&out_dir).unwrap()).ok(),
         )
         .await;
 
@@ -4735,7 +4778,14 @@ mod tests {
         entry.permissions = 0o777;
         entry.mtime = Some(1_700_000_000);
 
-        ArchiveReader::apply_extracted_metadata(vec![entry], &out_dir, &[swapped_target]).await;
+        ArchiveReader::apply_extracted_metadata(
+            vec![entry],
+            &out_dir,
+            &[swapped_target],
+            #[cfg(unix)]
+            crate::chunk_processor::open_root_dir_fd(&fs::canonicalize(&out_dir).unwrap()).ok(),
+        )
+        .await;
 
         let victim_meta = fs::metadata(&victim).unwrap();
         assert_eq!(
@@ -4783,7 +4833,14 @@ mod tests {
         entry.permissions = 0o777;
         entry.mtime = Some(1_700_000_000);
 
-        ArchiveReader::apply_extracted_metadata(vec![entry], &out_dir, &[extracted_path]).await;
+        ArchiveReader::apply_extracted_metadata(
+            vec![entry],
+            &out_dir,
+            &[extracted_path],
+            #[cfg(unix)]
+            crate::chunk_processor::open_root_dir_fd(&fs::canonicalize(&out_dir).unwrap()).ok(),
+        )
+        .await;
 
         let victim_meta = fs::metadata(&victim).unwrap();
         assert_eq!(
@@ -4846,5 +4903,147 @@ mod tests {
             synced.contains(&canonical_out.join("nested/sub")),
             "extraction must fsync leaf parent directory, got {synced:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn r5_h08_apply_extracted_metadata_allows_only_user_namespace_xattrs() {
+        use xattr::FileExt;
+
+        let temp_dir = TempDir::new().unwrap();
+        let out_dir = temp_dir.path().join("out");
+        fs::create_dir_all(&out_dir).unwrap();
+        let target = out_dir.join("file.bin");
+        fs::write(&target, b"hello").unwrap();
+
+        let mut entry = FileEntry::file(PathBuf::from("file.bin"), 5);
+        entry.xattrs.insert("user.safe_tag".into(), b"ok".to_vec());
+        // If user namespace isn't supported on tmpfs, security.capability still must never be attempted,
+        // so test BOTH with a custom recorder or verify trusted./security. key isn't written.
+        // We can also verify non-"user." prefix filtering directly via `is_safe_restore_xattr_key` helper
+        // AND ensure no "security.*" xattr exists on extracted file.
+        entry
+            .xattrs
+            .insert("security.capability".into(), vec![2, 0, 0, 0]);
+        entry.xattrs.insert("trusted.overlay".into(), vec![1]);
+
+        ArchiveReader::apply_extracted_metadata(
+            vec![entry],
+            &out_dir,
+            std::slice::from_ref(&target),
+            #[cfg(unix)]
+            crate::chunk_processor::open_root_dir_fd(&fs::canonicalize(&out_dir).unwrap()).ok(),
+        )
+        .await;
+
+        let f = std::fs::File::open(&target).unwrap();
+        if let Ok(list) = f.list_xattr() {
+            let names: Vec<String> = list.map(|s| s.to_string_lossy().into_owned()).collect();
+            assert!(!names.iter().any(|n| n.starts_with("security.")));
+            assert!(!names.iter().any(|n| n.starts_with("trusted.")));
+        }
+        assert!(!ArchiveReader::is_safe_restore_xattr_key(
+            "security.capability"
+        ));
+        assert!(!ArchiveReader::is_safe_restore_xattr_key("trusted.foo"));
+        assert!(!ArchiveReader::is_safe_restore_xattr_key(
+            "system.posix_acl_access"
+        ));
+        assert!(ArchiveReader::is_safe_restore_xattr_key("user.mime_type"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn r5_h09_pinned_root_fd_blocks_output_dir_symlink_swap_on_metadata_and_sync() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp_dir = TempDir::new().unwrap();
+        let real_out = temp_dir.path().join("real_out");
+        let relocated_out = temp_dir.path().join("relocated_out");
+        let victim_dir = temp_dir.path().join("victim_dir");
+        fs::create_dir_all(&real_out).unwrap();
+        fs::create_dir_all(&victim_dir).unwrap();
+
+        fs::write(real_out.join("item.bin"), b"real").unwrap();
+        let victim_file = victim_dir.join("item.bin");
+        fs::write(&victim_file, b"victim").unwrap();
+        fs::set_permissions(&victim_file, fs::Permissions::from_mode(0o600)).unwrap();
+
+        // ExtractionContext pins root_dir_fd before writing chunks.
+        let mut ctx = crate::chunk_processor::ExtractionContext::new();
+        let canonical_real = fs::canonicalize(&real_out).unwrap();
+        ctx.set_canonical_output_dir(canonical_real.clone())
+            .unwrap();
+        let pinned_meta = ctx.cloned_root_dir_fd();
+        let pinned_sync = ctx.cloned_root_dir_fd();
+
+        // Attacker swaps real_out -> symlink(victim_dir) before apply_extracted_metadata/sync run.
+        fs::rename(&real_out, &relocated_out).unwrap();
+        std::os::unix::fs::symlink(&victim_dir, &real_out).unwrap();
+
+        let mut entry = FileEntry::file(PathBuf::from("item.bin"), 4);
+        entry.permissions = 0o777;
+        let expected_path = real_out.join("item.bin");
+        ArchiveReader::apply_extracted_metadata(
+            vec![entry],
+            &real_out,
+            std::slice::from_ref(&expected_path),
+            pinned_meta,
+        )
+        .await;
+        ArchiveReader::sync_extracted_directories(
+            &real_out,
+            &canonical_real,
+            &[expected_path],
+            pinned_sync,
+        )
+        .await;
+
+        assert_eq!(
+            fs::metadata(&victim_file).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "R5-H09: metadata restoration must use pinned root_dir_fd and never chmod swapped victim dir"
+        );
+        assert_eq!(
+            fs::metadata(relocated_out.join("item.bin"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o777,
+            "pinned root_dir_fd must update the original directory's file"
+        );
+    }
+
+    #[tokio::test]
+    async fn r5_l08_verify_and_extract_symmetrically_reject_curdir_only_path() {
+        let temp_dir = TempDir::new().unwrap();
+        let output_dir = temp_dir.path().join("out");
+
+        let mut catalog = Catalog::new();
+        catalog.add(FileEntry::file(PathBuf::from("."), 0));
+
+        let mut extract_iter = injected_iterator(Vec::new());
+        let extract_err = ArchiveReader::extract_with_iterator(
+            &catalog,
+            &mut extract_iter,
+            &ExtractOptions::new(&output_dir),
+        )
+        .await
+        .expect_err("R5-L08: extract must reject '.' catalog entry");
+        assert!(
+            matches!(extract_err, EraError::Security(_)),
+            "{extract_err:?}"
+        );
+
+        let mut verify_iter = injected_iterator(Vec::new());
+        let verify_stats = ArchiveReader::verify_with_iterator(&catalog, &mut verify_iter)
+            .await
+            .unwrap();
+        assert!(
+            !verify_stats.is_ok(),
+            "R5-L08: verify must reject '.' catalog entry symmetrically with extract: {verify_stats:?}"
+        );
+        assert_eq!(verify_stats.files_incomplete, 1);
     }
 }
