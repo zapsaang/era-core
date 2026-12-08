@@ -1,4 +1,6 @@
-use era_common::{ArchiveConfig, BlockHeader, BlockType, CompressionAlgorithm, EraError};
+use era_common::{
+    ArchiveConfig, BlockHeader, BlockType, CompressionAlgorithm, EraError, ErasureCodeConfig,
+};
 use era_engine::{
     ArchiveReader, ArchiveWriter, ExtractOptions, GenericArchiveWriterBuilder, RecoveryManager,
     RecoveryOptions, MIN_ARCHIVE_VOLUME_SIZE,
@@ -24,6 +26,12 @@ fn fast_non_ec_config() -> ArchiveConfig {
     cfg.encryption.kdf_memory_cost = 1024;
     cfg.encryption.kdf_time_cost = 1;
     cfg.compression.algorithm = CompressionAlgorithm::None;
+    cfg
+}
+
+fn fast_ec_config(data_shards: u8, parity_shards: u8) -> ArchiveConfig {
+    let mut cfg = fast_non_ec_config();
+    cfg.erasure = Some(ErasureCodeConfig::new(data_shards, parity_shards));
     cfg
 }
 
@@ -953,4 +961,130 @@ async fn r5_m28_generic_writer_rejects_whitespace_only_password() {
         panic!("R5-M28: GenericArchiveWriterBuilder must reject whitespace-only passwords");
     };
     assert!(matches!(err, EraError::InvalidConfig(_)), "{err:?}");
+}
+
+async fn measure_executor_lag<F, Fut>(op: F) -> std::time::Duration
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    use std::time::{Duration, Instant};
+
+    let done = Arc::new(AtomicBool::new(false));
+    let done_hb = Arc::clone(&done);
+    let hb = tokio::spawn(async move {
+        let mut max_lag = Duration::ZERO;
+        while !done_hb.load(Ordering::Acquire) {
+            let start = Instant::now();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let elapsed = start.elapsed();
+            let lag = elapsed.saturating_sub(Duration::from_millis(10));
+            if lag > max_lag {
+                max_lag = lag;
+            }
+        }
+        max_lag
+    });
+
+    op().await;
+    done.store(true, Ordering::Release);
+    hb.await.expect("heartbeat task panicked")
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn r5_h21_checkpoint_commit_non_blocking_on_single_thread_runtime() {
+    use std::time::Duration;
+
+    let temp = TempDir::new().unwrap();
+    let archive_path = temp.path().join("r5_h21_ckpt_async.era");
+    let mut cfg = fast_non_ec_config();
+    cfg.compression.algorithm = era_common::CompressionAlgorithm::None;
+    cfg.chunking.min_size = 256;
+    cfg.chunking.avg_size = 512;
+    cfg.chunking.max_size = 1024;
+    cfg.block.target_size = 256 * 1024;
+    cfg.encryption.kdf_memory_cost = 1024;
+    cfg.encryption.kdf_time_cost = 1;
+
+    let mut writer = ArchiveWriter::builder(&archive_path)
+        .password(PASSWORD)
+        .config(cfg)
+        .enable_erasure(false)
+        .enable_checkpoint(true)
+        .enable_cdc(true)
+        .enable_small_file_packing(false)
+        .build()
+        .await
+        .unwrap();
+
+    // Write ~12 MiB of pseudo-random incompressible data with ~512B average chunks
+    // (~24,000 unique chunks) so checkpoint encoding + Zstd compression takes well over 100ms.
+    let mut data = vec![0u8; 12 * 1024 * 1024];
+    let mut x = 0xD1CE_5EED_u64;
+    for chunk in data.as_chunks_mut::<8>().0 {
+        x = x
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        chunk.copy_from_slice(&x.to_le_bytes());
+    }
+    writer.add_bytes("chunks.bin", &data).await.unwrap();
+
+    let max_lag = measure_executor_lag(|| async {
+        writer.commit_checkpoint().await.unwrap();
+    })
+    .await;
+    assert!(
+        max_lag < Duration::from_millis(100),
+        "R5-H21: precheck_durable_checkpoint_space/commit_checkpoint stalled single-thread executor for {max_lag:?}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn r5_m15_write_pipeline_and_finalize_non_blocking_on_single_thread_runtime() {
+    use std::time::Duration;
+
+    let temp = TempDir::new().unwrap();
+    let archive_path = temp.path().join("r5_m15_ec_zstd.era");
+    let mut cfg = fast_ec_config(2, 1);
+    cfg.compression.algorithm = era_common::CompressionAlgorithm::Zstd;
+    cfg.compression.level = 6;
+    cfg.block.target_size = 1024 * 1024;
+
+    // 16 MiB pseudo-random/structured payload compressing + RS encoding + AEAD encrypting.
+    let mut payload = vec![0u8; 16 * 1024 * 1024];
+    let mut x = 0x5A17_9876_u64;
+    for chunk in payload.as_chunks_mut::<8>().0 {
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
+        chunk.copy_from_slice(&x.to_le_bytes());
+    }
+
+    let max_lag = measure_executor_lag(|| async {
+        let mut writer = ArchiveWriter::builder(&archive_path)
+            .password(PASSWORD)
+            .config(cfg)
+            .erasure_config(ErasureCodeConfig::new(2, 1))
+            .volume_count(3)
+            .enable_cdc(false)
+            .build()
+            .await
+            .unwrap();
+        for i in 0..16usize {
+            let slice = &payload[i * 1024 * 1024..(i + 1) * 1024 * 1024];
+            writer
+                .add_bytes(&format!("seg_{i}.bin"), slice)
+                .await
+                .unwrap();
+        }
+        writer.finalize().await.unwrap();
+    })
+    .await;
+
+    assert!(
+        max_lag < Duration::from_millis(100),
+        "R5-M15: write pipeline/finalize blocked single-thread executor for {max_lag:?}"
+    );
 }

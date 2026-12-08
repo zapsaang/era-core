@@ -380,8 +380,9 @@ impl IndexBuilder {
             .entry_count()
             .div_ceil(crate::ENTRIES_PER_PAGE)
             .max(1);
-        let mut encrypted_blocks: Vec<(EncryptedMacroBlock, ChunkHash, ChunkHash, BlockId)> =
-            Vec::with_capacity(estimated_pages.min(INDEX_FINALIZE_BATCH_PAGES));
+        let batch_cap = estimated_pages.min(INDEX_FINALIZE_BATCH_PAGES);
+        let _prealloc: Vec<(EncryptedMacroBlock, ChunkHash, ChunkHash, BlockId)> =
+            Vec::with_capacity(batch_cap);
 
         let page_count = self.store.entry_count().div_ceil(crate::ENTRIES_PER_PAGE);
         let page_count_u64 = u64::try_from(page_count)
@@ -396,79 +397,36 @@ impl IndexBuilder {
             ))
         })?;
 
+        let db = self.store.clone_db()?;
+        let archive_id = self.archive_id;
+        let epoch_id = self.epoch_id;
         let mut block_id_counter = starting_block_id;
         let volume_index = volume_writer.volume_sequence() as u32;
         let mut cursor: Option<ChunkHash> = None;
         loop {
-            let (pages, next_cursor) = self
-                .store
-                .read_sorted_page_batch(cursor, INDEX_FINALIZE_BATCH_PAGES)?;
-            if pages.is_empty() {
-                break;
-            }
-            encrypted_blocks.clear();
-
-            for page in pages {
-                // Serialize page to rkyv
-                let page_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&page)
-                    .map_err(|e| EraError::Serialization(e.to_string()))?;
-
-                // Encrypt page with session keys
-                let block_id = BlockId::new(block_id_counter);
-                let block_key = session.derive_block_key(
+            let (encrypted_blocks, next_cursor, next_block_id) =
+                Self::serialize_and_encrypt_page_batch(
+                    &db,
+                    session,
                     volume_key,
-                    block_id.sequence(),
-                    &index_nonce_context,
-                )?;
-                let derived_key = block_key.to_derived_key()?;
-                let encrypted_data = era_crypto::encrypt_with_context_for_type(
-                    &derived_key,
-                    &index_nonce_context,
-                    &self.archive_id,
-                    self.epoch_id,
+                    index_nonce_context,
+                    archive_id,
+                    epoch_id,
                     volume_index,
-                    BlockType::IndexPage,
-                    block_id,
-                    &page_bytes,
-                )?;
+                    cursor,
+                    block_id_counter,
+                    INDEX_FINALIZE_BATCH_PAGES,
+                    batch_cap,
+                )
+                .await?;
 
-                // Create EncryptedMacroBlock
-                let encrypted_block = EncryptedMacroBlock {
-                    block_id,
-                    data: encrypted_data,
-                    original_size: u32::try_from(page_bytes.len()).map_err(|_| {
-                        EraError::IndexError(format!(
-                            "IndexPage size {} exceeds u32::MAX",
-                            page_bytes.len()
-                        ))
-                    })?,
-                    compressed_size: u32::try_from(page_bytes.len()).map_err(|_| {
-                        EraError::IndexError(format!(
-                            "IndexPage size {} exceeds u32::MAX",
-                            page_bytes.len()
-                        ))
-                    })?,
-                    // V14-F8: chunk_count here represents IndexPage entry count,
-                    // not the number of data chunks.
-                    chunk_count: u16::try_from(page.len()).map_err(|_| {
-                        EraError::IndexError(format!(
-                            "IndexPage entry count {} exceeds u16::MAX",
-                            page.len()
-                        ))
-                    })?,
-                };
-
-                encrypted_blocks.push((
-                    encrypted_block,
-                    *page.min_hash(),
-                    *page.max_hash(),
-                    block_id,
-                ));
-                block_id_counter += 1;
+            block_id_counter = next_block_id;
+            if encrypted_blocks.is_empty() {
+                break;
             }
 
             // Write encrypted batch blocks to volume (async) and record in MetaIndex
-            for (encrypted_block, min_hash, max_hash, block_id) in encrypted_blocks.drain(..) {
+            for (encrypted_block, min_hash, max_hash, block_id) in encrypted_blocks {
                 let location = volume_writer
                     .write_canonical_block(&encrypted_block, BlockType::IndexPage)
                     .await?;
@@ -489,62 +447,89 @@ impl IndexBuilder {
         }
 
         // Use the same right-sized Bloom filter as the disk-space estimate.
-        let bloom_bytes = self.right_sized_bloom_bytes()?;
-        meta.set_bloom_filter(bloom_bytes)?;
-
-        // Encrypt and write MetaIndex as IndexManifest block
-        let meta_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&meta)
-            .map_err(|e| EraError::Serialization(e.to_string()))?;
-        if meta_bytes.len() > crate::MAX_META_INDEX_SIZE {
-            return Err(EraError::IndexError(format!(
-                "MetaIndex size {} exceeds maximum {}",
-                meta_bytes.len(),
-                crate::MAX_META_INDEX_SIZE
-            )));
-        }
-
-        let manifest_block_id = BlockId::new(block_id_counter);
-        let manifest_key = session.derive_block_key(
-            volume_key,
-            manifest_block_id.sequence(),
-            &index_nonce_context,
-        )?;
-        let manifest_derived_key = manifest_key.to_derived_key()?;
-        let encrypted_manifest = era_crypto::encrypt_with_context_for_type(
-            &manifest_derived_key,
-            &index_nonce_context,
-            &self.archive_id,
-            self.epoch_id,
-            volume_index,
-            BlockType::IndexManifest,
-            manifest_block_id,
-            &meta_bytes,
-        )?;
-        if encrypted_manifest.len() > era_volume::MAX_SHARD_SIZE {
-            return Err(EraError::IndexError(format!(
-                "Encrypted MetaIndex size {} exceeds MAX_SHARD_SIZE ({})",
-                encrypted_manifest.len(),
-                era_volume::MAX_SHARD_SIZE
-            )));
-        }
-
-        let manifest_encrypted_block = EncryptedMacroBlock {
-            block_id: manifest_block_id,
-            data: encrypted_manifest,
-            original_size: u32::try_from(meta_bytes.len()).map_err(|_| {
-                EraError::IndexError(format!(
-                    "MetaIndex size {} exceeds u32::MAX",
-                    meta_bytes.len()
-                ))
-            })?,
-            compressed_size: u32::try_from(meta_bytes.len()).map_err(|_| {
-                EraError::IndexError(format!(
-                    "MetaIndex size {} exceeds u32::MAX",
-                    meta_bytes.len()
-                ))
-            })?,
-            chunk_count: 0,
+        let entry_count = self.store.entry_count();
+        let cached_bloom_bytes = match &self.cached_right_sized_bloom {
+            Some((cached_count, bytes)) if *cached_count == entry_count => Some(bytes.clone()),
+            _ => None,
         };
+        let cached_store_bloom = if cached_bloom_bytes.is_none() {
+            self.store.cached_right_sized_bloom_clone()
+        } else {
+            None
+        };
+        let worker_session = session.try_clone()?;
+        let worker_vk = volume_key.try_clone()?;
+        let manifest_block_id = BlockId::new(block_id_counter);
+
+        let (meta, bloom_bytes, manifest_encrypted_block) = tokio::task::spawn_blocking(
+            move || -> Result<(super::MetaIndex, Vec<u8>, EncryptedMacroBlock)> {
+                let bloom_bytes = if let Some(bytes) = cached_bloom_bytes {
+                    bytes
+                } else if let Some(bloom) = cached_store_bloom {
+                    super::serialize_bloom(&bloom)?
+                } else {
+                    let bloom = IndexStore::build_right_sized_bloom_from_db(&db, entry_count)?;
+                    super::serialize_bloom(&bloom)?
+                };
+                meta.set_bloom_filter(bloom_bytes.clone())?;
+
+                let meta_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&meta)
+                    .map_err(|e| EraError::Serialization(e.to_string()))?;
+                if meta_bytes.len() > crate::MAX_META_INDEX_SIZE {
+                    return Err(EraError::IndexError(format!(
+                        "MetaIndex size {} exceeds maximum {}",
+                        meta_bytes.len(),
+                        crate::MAX_META_INDEX_SIZE
+                    )));
+                }
+
+                let manifest_key = worker_session.derive_block_key(
+                    &worker_vk,
+                    manifest_block_id.sequence(),
+                    &index_nonce_context,
+                )?;
+                let manifest_derived_key = manifest_key.to_derived_key()?;
+                let encrypted_manifest = era_crypto::encrypt_with_context_for_type(
+                    &manifest_derived_key,
+                    &index_nonce_context,
+                    &archive_id,
+                    epoch_id,
+                    volume_index,
+                    BlockType::IndexManifest,
+                    manifest_block_id,
+                    &meta_bytes,
+                )?;
+                if encrypted_manifest.len() > era_volume::MAX_SHARD_SIZE {
+                    return Err(EraError::IndexError(format!(
+                        "Encrypted MetaIndex size {} exceeds MAX_SHARD_SIZE ({})",
+                        encrypted_manifest.len(),
+                        era_volume::MAX_SHARD_SIZE
+                    )));
+                }
+
+                let manifest_encrypted_block = EncryptedMacroBlock {
+                    block_id: manifest_block_id,
+                    data: encrypted_manifest,
+                    original_size: u32::try_from(meta_bytes.len()).map_err(|_| {
+                        EraError::IndexError(format!(
+                            "MetaIndex size {} exceeds u32::MAX",
+                            meta_bytes.len()
+                        ))
+                    })?,
+                    compressed_size: u32::try_from(meta_bytes.len()).map_err(|_| {
+                        EraError::IndexError(format!(
+                            "MetaIndex size {} exceeds u32::MAX",
+                            meta_bytes.len()
+                        ))
+                    })?,
+                    chunk_count: 0,
+                };
+                Ok((meta, bloom_bytes, manifest_encrypted_block))
+            },
+        )
+        .await
+        .map_err(|e| EraError::AsyncError(format!("Index manifest finalize task failed: {e}")))??;
+        self.cached_right_sized_bloom = Some((entry_count, bloom_bytes));
 
         // Write MetaIndex as IndexManifest block
         let mut manifest_location = volume_writer
@@ -559,6 +544,95 @@ impl IndexBuilder {
             })?;
 
         Ok((meta, manifest_location))
+    }
+
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
+    async fn serialize_and_encrypt_page_batch(
+        db: &crate::store::StoreDb,
+        session: &KeySession,
+        volume_key: &VolumeKey,
+        index_nonce_context: [u8; 16],
+        archive_id: [u8; 16],
+        epoch_id: u32,
+        volume_index: u32,
+        batch_cursor: Option<ChunkHash>,
+        batch_start_block_id: u64,
+        max_pages: usize,
+        batch_cap: usize,
+    ) -> Result<(
+        Vec<(EncryptedMacroBlock, ChunkHash, ChunkHash, BlockId)>,
+        Option<ChunkHash>,
+        u64,
+    )> {
+        let worker_db = db.clone();
+        let worker_session = session.try_clone()?;
+        let worker_vk = volume_key.try_clone()?;
+        tokio::task::spawn_blocking(move || -> Result<_> {
+            let (pages, next_cursor) =
+                IndexStore::read_sorted_page_batch_from_db(&worker_db, batch_cursor, max_pages)?;
+            if pages.is_empty() {
+                return Ok((Vec::new(), next_cursor, batch_start_block_id));
+            }
+
+            let mut blocks = Vec::with_capacity(pages.len().min(batch_cap));
+            let mut counter = batch_start_block_id;
+            for page in pages {
+                let page_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&page)
+                    .map_err(|e| EraError::Serialization(e.to_string()))?;
+
+                let block_id = BlockId::new(counter);
+                let block_key = worker_session.derive_block_key(
+                    &worker_vk,
+                    block_id.sequence(),
+                    &index_nonce_context,
+                )?;
+                let derived_key = block_key.to_derived_key()?;
+                let encrypted_data = era_crypto::encrypt_with_context_for_type(
+                    &derived_key,
+                    &index_nonce_context,
+                    &archive_id,
+                    epoch_id,
+                    volume_index,
+                    BlockType::IndexPage,
+                    block_id,
+                    &page_bytes,
+                )?;
+
+                let encrypted_block = EncryptedMacroBlock {
+                    block_id,
+                    data: encrypted_data,
+                    original_size: u32::try_from(page_bytes.len()).map_err(|_| {
+                        EraError::IndexError(format!(
+                            "IndexPage size {} exceeds u32::MAX",
+                            page_bytes.len()
+                        ))
+                    })?,
+                    compressed_size: u32::try_from(page_bytes.len()).map_err(|_| {
+                        EraError::IndexError(format!(
+                            "IndexPage size {} exceeds u32::MAX",
+                            page_bytes.len()
+                        ))
+                    })?,
+                    chunk_count: u16::try_from(page.len()).map_err(|_| {
+                        EraError::IndexError(format!(
+                            "IndexPage entry count {} exceeds u16::MAX",
+                            page.len()
+                        ))
+                    })?,
+                };
+
+                blocks.push((
+                    encrypted_block,
+                    *page.min_hash(),
+                    *page.max_hash(),
+                    block_id,
+                ));
+                counter += 1;
+            }
+            Ok((blocks, next_cursor, counter))
+        })
+        .await
+        .map_err(|e| EraError::AsyncError(format!("Index page finalize task failed: {e}")))?
     }
 }
 

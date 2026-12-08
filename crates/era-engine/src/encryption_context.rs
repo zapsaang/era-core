@@ -227,7 +227,20 @@ impl EncryptionContext {
         self.volume_index = volume_index;
     }
 
+    /// Clone key material into a `Send + 'static` snapshot for `spawn_blocking` workers.
+    pub(crate) fn to_owned_context(&self) -> era_common::Result<OwnedEncryptionContext> {
+        Ok(OwnedEncryptionContext {
+            session: self.session.try_clone()?,
+            volume_key: self.volume_key.try_clone()?,
+            nonce_context: self.nonce_context,
+            archive_id: self.archive_id,
+            epoch_id: self.epoch_id,
+            volume_index: self.volume_index,
+        })
+    }
+
     /// Create a SessionBlockBuilder configured with this context's Data block ID counter.
+    #[cfg(test)]
     pub fn create_block_builder<'a>(
         &'a self,
         compressor: Box<dyn Compressor>,
@@ -267,6 +280,7 @@ impl EncryptionContext {
     ///
     /// This is used when the write path must rebind a block to a rotated volume
     /// without consuming a new logical block ID.
+    #[cfg(test)]
     pub fn create_block_builder_with_block_id<'a>(
         &'a self,
         compressor: Box<dyn Compressor>,
@@ -286,6 +300,42 @@ impl EncryptionContext {
             self.archive_id,
             self.epoch_id,
             volume_index,
+            compressor,
+        )
+        .with_starting_block_id(block_id))
+    }
+}
+
+/// Owned, `Send + 'static` snapshot of [`EncryptionContext`] key material for blocking crypto workers.
+pub(crate) struct OwnedEncryptionContext {
+    session: KeySession,
+    volume_key: VolumeKey,
+    nonce_context: [u8; 16],
+    archive_id: [u8; 16],
+    epoch_id: u32,
+    volume_index: u32,
+}
+
+impl OwnedEncryptionContext {
+    pub(crate) fn block_builder<'a>(
+        &'a self,
+        compressor: Box<dyn Compressor>,
+        volume_index: Option<u32>,
+        block_id: u64,
+    ) -> era_common::Result<SessionBlockBuilder<'a>> {
+        if block_id > MAX_BLOCK_INDEX {
+            return Err(EraError::IntegrityError(format!(
+                "Block index {} exceeds maximum u32 capacity ({})",
+                block_id, MAX_BLOCK_INDEX
+            )));
+        }
+        Ok(SessionBlockBuilder::new(
+            &self.session,
+            &self.volume_key,
+            self.nonce_context,
+            self.archive_id,
+            self.epoch_id,
+            volume_index.unwrap_or(self.volume_index),
             compressor,
         )
         .with_starting_block_id(block_id))
@@ -367,11 +417,26 @@ mod tests {
     fn test_accessors() {
         let ctx = create_test_context();
 
-        // Verify accessors don't panic
+        // Verify accessors don't panic and builders bind distinct block IDs
         let _ = ctx.session();
         let _ = ctx.volume_key();
         let _ = ctx.nonce_context();
         let _ = ctx.archive_id();
         let _ = ctx.epoch_id();
+        let b0 = ctx
+            .create_block_builder(Box::new(era_codec::NoCompressor))
+            .unwrap();
+        assert_eq!(b0.blocks_created(), 0);
+        let b1 = ctx
+            .create_block_builder_with_block_id(Box::new(era_codec::NoCompressor), 0, 7)
+            .unwrap();
+        assert_eq!(b1.blocks_created(), 7);
+        assert!(ctx
+            .create_block_builder_with_block_id(
+                Box::new(era_codec::NoCompressor),
+                0,
+                MAX_BLOCK_INDEX + 1
+            )
+            .is_err());
     }
 }

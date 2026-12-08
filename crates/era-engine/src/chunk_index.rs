@@ -9,7 +9,6 @@
 
 use std::any::Any;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use era_common::{BlockId, BlockLocation, ChunkHash, Result as EraResult};
@@ -146,10 +145,23 @@ impl ChunkIndex for MemoryChunkIndex {
     }
 }
 
+/// Cohesive in-memory overlay state for `RedbChunkIndex`, protected by a single `RwLock`.
+#[derive(Default)]
+struct RedbIndexMemState {
+    /// Bounded fast-path point-lookup cache for dedup during the write session.
+    lookup: HashMap<ChunkHash, BlockLocation>,
+    /// Tombstones for entries removed via `delete` so first-write-wins Redb entries cannot resurrect.
+    deleted: HashSet<ChunkHash>,
+    /// Post-delete / post-eviction updates whose latest location supersedes prior Redb rows.
+    overrides: HashMap<ChunkHash, BlockLocation>,
+    spilled_to_disk: bool,
+    total_entries: usize,
+}
+
 /// Redb-backed chunk index for production use.
 ///
 /// Wraps an `IndexBuilder` (Redb staging database for volume finalization)
-/// alongside a `HashMap` (for fast point lookups during the write session).
+/// alongside a cohesive in-memory overlay (for fast point lookups during the write session).
 ///
 /// At finalization the `IndexBuilder` is extracted via `take_builder()` and
 /// finalized into typed index blocks written to the volume.
@@ -157,15 +169,11 @@ pub(crate) struct RedbChunkIndex {
     /// IndexBuilder accumulates entries for volume-embedded finalization.
     builder_state: Mutex<BuilderState>,
     builder_cv: Condvar,
-    /// Bounded fast-path point-lookup cache for dedup during the write session.
-    lookup: RwLock<HashMap<ChunkHash, BlockLocation>>,
-    /// Tombstones for entries removed via `delete` so first-write-wins Redb entries cannot resurrect.
-    deleted: RwLock<HashSet<ChunkHash>>,
-    /// Post-delete re-insertions whose latest location supersedes any prior first-write-wins Redb row.
-    overrides: RwLock<HashMap<ChunkHash, BlockLocation>>,
-    spilled_to_disk: AtomicBool,
+    /// Serializes `put`/`delete` transitions across Redb and `mem` so tombstones,
+    /// `overrides`, and `total_entries` cannot interleave or drift under concurrency.
+    mutation_lock: Mutex<()>,
+    mem: RwLock<RedbIndexMemState>,
     max_cache_entries: usize,
-    total_entries: AtomicUsize,
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -196,18 +204,15 @@ impl RedbChunkIndex {
                 archive_id, epoch_id,
             )?)),
             builder_cv: Condvar::new(),
-            lookup: RwLock::new(HashMap::new()),
-            deleted: RwLock::new(HashSet::new()),
-            overrides: RwLock::new(HashMap::new()),
-            spilled_to_disk: AtomicBool::new(false),
+            mutation_lock: Mutex::new(()),
+            mem: RwLock::new(RedbIndexMemState::default()),
             max_cache_entries,
-            total_entries: AtomicUsize::new(0),
         })
     }
 
     #[cfg(test)]
     pub(crate) fn in_memory_cache_len(&self) -> usize {
-        self.lookup.read().len()
+        self.mem.read().lookup.len()
     }
 
     /// Take the `IndexBuilder` out for finalization.
@@ -327,20 +332,20 @@ impl ChunkIndex for RedbChunkIndex {
     }
 
     fn get(&self, hash: &ChunkHash) -> EraResult<Option<BlockLocation>> {
-        if self.deleted.read().contains(hash) {
-            return Ok(None);
-        }
-        if let Some(loc) = self.overrides.read().get(hash) {
-            return Ok(Some(loc.clone()));
-        }
         {
-            let guard = self.lookup.read();
-            if let Some(loc) = guard.get(hash) {
+            let mem = self.mem.read();
+            if mem.deleted.contains(hash) {
+                return Ok(None);
+            }
+            if let Some(loc) = mem.overrides.get(hash) {
                 return Ok(Some(loc.clone()));
             }
-        }
-        if !self.spilled_to_disk.load(Ordering::Acquire) {
-            return Ok(None);
+            if let Some(loc) = mem.lookup.get(hash) {
+                return Ok(Some(loc.clone()));
+            }
+            if !mem.spilled_to_disk {
+                return Ok(None);
+            }
         }
         let Some(entry_opt) =
             self.try_with_builder(|builder| run_blocking_io(|| builder.get(hash)))?
@@ -358,82 +363,94 @@ impl ChunkIndex for RedbChunkIndex {
     }
 
     fn put(&self, hash: ChunkHash, location: BlockLocation) -> EraResult<()> {
-        let was_deleted = self.deleted.write().remove(&hash);
-        let in_cache = self.lookup.read().contains_key(&hash);
-        let in_overrides = self.overrides.read().contains_key(&hash);
-        let spilled = self.spilled_to_disk.load(Ordering::Acquire);
-        // Insert into IndexBuilder for volume finalization FIRST.
-        let inserted_new = self.put_with(|builder| {
+        let _mutation = self.mutation_lock.lock();
+        let (was_deleted, in_cache, in_overrides, spilled) = {
+            let mem = self.mem.read();
+            (
+                mem.deleted.contains(&hash),
+                mem.lookup.contains_key(&hash),
+                mem.overrides.contains_key(&hash),
+                mem.spilled_to_disk,
+            )
+        };
+
+        // Insert into IndexBuilder FIRST while keeping tombstones/overrides intact on error.
+        let existed_on_disk = self.put_with(|builder| {
             run_blocking_io(|| {
-                let existed = !was_deleted
-                    && (in_cache || in_overrides || (spilled && builder.get(&hash)?.is_some()));
+                let on_disk = spilled && builder.get(&hash)?.is_some();
                 let entry = IndexEntry::new(
                     hash,
                     location.volume_id,
                     BlockId::new(location.slot_index as u64),
                     0, // offset within block (not tracked at this level)
                     location.encrypted_size,
-                );
-                builder.insert(entry?)?;
-                Ok(!existed)
+                )?;
+                builder.insert(entry)?;
+                Ok(on_disk)
             })
         })?;
 
-        if inserted_new {
-            self.total_entries.fetch_add(1, Ordering::AcqRel);
+        let mut mem = self.mem.write();
+        let was_actually_deleted = mem.deleted.remove(&hash);
+        debug_assert_eq!(was_deleted, was_actually_deleted);
+        let already_active = !was_actually_deleted && (in_cache || in_overrides || existed_on_disk);
+        if !already_active {
+            mem.total_entries += 1;
         }
 
-        if was_deleted {
-            // Preserve the new location cleanly over any earlier Redb first-write-wins entry.
-            self.overrides.write().insert(hash, location);
+        if was_actually_deleted || mem.overrides.contains_key(&hash) || existed_on_disk {
+            // Keep overrides authoritative over any first-write-wins Redb row across repeated updates.
+            mem.lookup.remove(&hash);
+            mem.overrides.insert(hash, location);
             return Ok(());
         }
 
         // Cache hot entries in memory up to `max_cache_entries`; evicted hashes
         // fall back cleanly to `IndexBuilder::get` on miss.
-        let mut guard = self.lookup.write();
-        if guard.contains_key(&hash) || guard.len() < self.max_cache_entries {
-            guard.insert(hash, location);
+        if mem.lookup.contains_key(&hash) || mem.lookup.len() < self.max_cache_entries {
+            mem.lookup.insert(hash, location);
         } else {
-            self.spilled_to_disk.store(true, Ordering::Release);
+            mem.spilled_to_disk = true;
         }
 
         Ok(())
     }
 
     fn delete(&self, hash: &ChunkHash) -> EraResult<()> {
-        let mut removed = self.lookup.write().remove(hash).is_some();
-        if self.overrides.write().remove(hash).is_some() {
-            removed = true;
-        }
-        let exists_on_disk = if self.spilled_to_disk.load(Ordering::Acquire) {
+        let _mutation = self.mutation_lock.lock();
+        let (in_cache, in_overrides, already_deleted, spilled) = {
+            let mem = self.mem.read();
+            (
+                mem.lookup.contains_key(hash),
+                mem.overrides.contains_key(hash),
+                mem.deleted.contains(hash),
+                mem.spilled_to_disk,
+            )
+        };
+        let exists_on_disk = if !in_cache && !in_overrides && !already_deleted && spilled {
             self.try_with_builder(|builder| run_blocking_io(|| builder.get(hash)))?
                 .flatten()
                 .is_some()
         } else {
             false
         };
+
+        let mut mem = self.mem.write();
+        let mut removed = mem.lookup.remove(hash).is_some();
+        if mem.overrides.remove(hash).is_some() {
+            removed = true;
+        }
         if removed || exists_on_disk {
-            let newly_tombstoned = self.deleted.write().insert(*hash);
+            let newly_tombstoned = mem.deleted.insert(*hash);
             if removed || newly_tombstoned {
-                loop {
-                    let current = self.total_entries.load(Ordering::Acquire);
-                    let next = current.saturating_sub(1);
-                    if self
-                        .total_entries
-                        .compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire)
-                        .is_ok()
-                    {
-                        break;
-                    }
-                }
+                mem.total_entries = mem.total_entries.saturating_sub(1);
             }
         }
         Ok(())
     }
 
     fn len(&self) -> usize {
-        self.total_entries.load(Ordering::Acquire)
+        self.mem.read().total_entries
     }
 
     fn flush(&self) -> EraResult<()> {
@@ -613,5 +630,49 @@ mod tests {
         index.put(h3, l3_new).unwrap();
         assert_eq!(index.get(&h3).unwrap().unwrap().slot_index, 33);
         assert_eq!(index.len(), 3);
+    }
+
+    #[test]
+    fn r5_m26_redb_chunk_index_override_updates_and_preserves_tombstone_on_put_error() {
+        let index = RedbChunkIndex::with_cache_limit([0xAB; 16], 1, 1).unwrap();
+        let h1 = ChunkHash::from_bytes([0x11; 32]);
+        let h2 = ChunkHash::from_bytes([0x22; 32]);
+        let l1 = create_test_location(10);
+        let l2 = create_test_location(20);
+        let l3 = create_test_location(30);
+        let other = create_test_location(99);
+
+        // Case 1: Repeated put after delete must update overrides and keep len == 1.
+        index.put(h1, l1).unwrap();
+        index.delete(&h1).unwrap();
+        index.put(h1, l2).unwrap();
+        index.put(h1, l3).unwrap();
+        assert_eq!(
+            index
+                .get(&h1)
+                .unwrap()
+                .expect("h1 present after second post-delete put")
+                .slot_index,
+            30,
+            "R5-M26: second put after delete must overwrite previous override"
+        );
+        assert_eq!(index.len(), 1);
+
+        // Case 2: Evict h1 from 1-entry cache so spilled_to_disk == true, delete it,
+        // then fail put(h1, zero_len_loc); tombstone must prevent Redb resurrection.
+        index.put(h2, other).unwrap();
+        index.delete(&h1).unwrap();
+        assert!(index.get(&h1).unwrap().is_none());
+
+        let invalid_zero_len = BlockLocation::single(VolumeId::new(), 77, 8192, 0);
+        assert!(
+            index.put(h1, invalid_zero_len).is_err(),
+            "zero-length IndexEntry must fail put"
+        );
+        assert!(
+            !index.contains(&h1).unwrap() && index.get(&h1).unwrap().is_none(),
+            "R5-M26: failed put must NOT remove tombstone and resurrect evicted Redb row"
+        );
+        assert_eq!(index.len(), 1);
     }
 }

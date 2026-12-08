@@ -894,122 +894,20 @@ impl IndexReader {
             !meta.pages().is_empty() && meta.pages().iter().all(|pp| pp.has_location());
 
         if all_have_offsets {
-            tracing::info!(
-                "All {} PagePointers have location data — using direct-read recovery",
-                meta.pages().len()
-            );
-
-            let mut embedded_pages = HashMap::with_capacity(meta.pages().len());
-            let mut fallback_to_scan = false;
-
-            // Direct-read page recovery loop; falls back to scan helper on mismatch/error.
-            for (page_idx, page_ptr) in meta.pages().iter().enumerate() {
-                if Instant::now() >= effective_deadline {
-                    return Err(EraError::IndexError(
-                        "Cold recovery timed out during direct-read page recovery".into(),
-                    ));
-                }
-
-                let location = BlockLocation::single(
-                    VolumeId::new(),
-                    page_idx as u32,
-                    page_ptr.physical_offset(),
-                    page_ptr.encrypted_size(),
-                );
-
-                let (block_type, encrypted_block) = match volume_reader
-                    .read_typed_block(&location)
-                    .await
-                {
-                    Ok(result) => result,
-                    Err(e) => {
-                        tracing::warn!(
-                            "Direct read failed for PagePointer[{}] at offset {}: {}. Falling back to scan.",
-                            page_idx, page_ptr.physical_offset(), e
-                        );
-                        fallback_to_scan = true;
-                        break;
-                    }
-                };
-
-                if block_type != BlockType::IndexPage
-                    || encrypted_block.data.len() > MAX_INDEX_PAGE_SIZE + 64
-                {
-                    tracing::warn!(
-                        "Direct read invalid block at offset {} (type={:?}, len={}). Falling back to scan.",
-                        page_ptr.physical_offset(),
-                        block_type,
-                        encrypted_block.data.len()
-                    );
-                    fallback_to_scan = true;
-                    break;
-                }
-
-                let block_key = session.derive_block_key(
-                    volume_key,
-                    page_ptr.block_id().sequence(),
-                    &index_nonce_context,
-                )?;
-                let derived_key = block_key.to_derived_key()?;
-
-                let decrypted_data = match era_crypto::decrypt_with_context_for_type(
-                    &derived_key,
-                    &index_nonce_context,
-                    &archive_id,
-                    epoch_id,
-                    volume_index,
-                    BlockType::IndexPage,
-                    page_ptr.block_id(),
-                    &encrypted_block.data,
-                ) {
-                    Ok(data) => data,
-                    Err(e) => {
-                        tracing::warn!(
-                            "Decryption failed for PagePointer[{}] block_id={}: {}. Falling back to scan.",
-                            page_idx, page_ptr.block_id().sequence(), e
-                        );
-                        fallback_to_scan = true;
-                        break;
-                    }
-                };
-
-                let page = match deserialize_index_page(&decrypted_data) {
-                    Ok(val) => val,
-                    Err(e) => {
-                        tracing::warn!(
-                            "PagePointer[{}] IndexPage validation/deserialization failed: {}. Falling back to scan.",
-                            page_idx, e
-                        );
-                        fallback_to_scan = true;
-                        break;
-                    }
-                };
-
-                if *page.min_hash() != page_ptr.min_hash || *page.max_hash() != page_ptr.max_hash {
-                    tracing::warn!(
-                        "PagePointer[{}] hash mismatch. Falling back to scan.",
-                        page_idx
-                    );
-                    fallback_to_scan = true;
-                    break;
-                }
-
-                embedded_pages.insert(page_ptr.block_id(), Arc::new(page));
-            }
-
-            if !fallback_to_scan {
-                let bloom = super::deserialize_bloom(meta.bloom_filter())?;
-                tracing::info!(
-                    "Direct-read recovery complete: {} pages loaded",
-                    embedded_pages.len()
-                );
-                return Ok(Self {
-                    meta,
-                    bloom,
-                    embedded_pages,
-                    archive_id,
-                    epoch_id,
-                });
+            if let Some(recovered) = Self::recover_pages_direct_read(
+                volume_reader,
+                session,
+                volume_key,
+                &index_nonce_context,
+                &archive_id,
+                epoch_id,
+                volume_index,
+                &meta,
+                effective_deadline,
+            )
+            .await?
+            {
+                return Ok(recovered);
             }
 
             return Self::recover_pages_via_scan(
@@ -1040,6 +938,78 @@ impl IndexReader {
             Some(effective_deadline),
         )
         .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn recover_pages_direct_read<R: StorageReader>(
+        volume_reader: &VolumeReader<R>,
+        session: &KeySession,
+        volume_key: &VolumeKey,
+        index_nonce_context: &[u8; 16],
+        archive_id: &[u8; 16],
+        epoch_id: u32,
+        volume_index: u32,
+        meta: &MetaIndex,
+        effective_deadline: Instant,
+    ) -> Result<Option<Self>> {
+        let mut embedded_pages = HashMap::with_capacity(meta.pages().len());
+        const DIRECT_READ_BATCH: usize = 32;
+        for batch in meta.pages().chunks(DIRECT_READ_BATCH) {
+            if Instant::now() >= effective_deadline {
+                return Err(EraError::IndexError(
+                    "Cold recovery timed out during direct-read page recovery".into(),
+                ));
+            }
+            let mut pending_blocks = Vec::with_capacity(batch.len());
+            for (local_idx, page_ptr) in batch.iter().enumerate() {
+                let loc = BlockLocation::single(
+                    VolumeId::new(),
+                    local_idx as u32,
+                    page_ptr.physical_offset(),
+                    page_ptr.encrypted_size(),
+                );
+                let Ok((btype, enc_block)) = volume_reader.read_typed_block(&loc).await else {
+                    return Ok(None);
+                };
+                if btype != BlockType::IndexPage || enc_block.data.len() > MAX_INDEX_PAGE_SIZE + 64
+                {
+                    return Ok(None);
+                }
+                pending_blocks.push((
+                    page_ptr.block_id(),
+                    page_ptr.min_hash,
+                    page_ptr.max_hash,
+                    enc_block.data,
+                ));
+            }
+            let Some(decoded_batch) = Self::decode_direct_read_page_batch(
+                session,
+                volume_key,
+                *index_nonce_context,
+                *archive_id,
+                epoch_id,
+                volume_index,
+                pending_blocks,
+            )
+            .await?
+            else {
+                return Ok(None);
+            };
+            for (block_id, page) in decoded_batch {
+                embedded_pages.insert(block_id, Arc::new(page));
+            }
+        }
+        let bloom_bytes = meta.bloom_filter().to_vec();
+        let bloom = tokio::task::spawn_blocking(move || super::deserialize_bloom(&bloom_bytes))
+            .await
+            .map_err(|e| EraError::IndexError(format!("Bloom deserialize task failed: {e}")))??;
+        Ok(Some(Self {
+            meta: meta.clone(),
+            bloom,
+            embedded_pages,
+            archive_id: *archive_id,
+            epoch_id,
+        }))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1226,7 +1196,10 @@ impl IndexReader {
         }
 
         // Step 5: Deserialize Bloom filter using rkyv via bloom_serde
-        let bloom = super::deserialize_bloom(meta.bloom_filter())?;
+        let bloom_bytes = meta.bloom_filter().to_vec();
+        let bloom = tokio::task::spawn_blocking(move || super::deserialize_bloom(&bloom_bytes))
+            .await
+            .map_err(|e| EraError::IndexError(format!("Bloom deserialize task failed: {e}")))??;
 
         tracing::info!(
             "Cold recovery complete: {} pages loaded, bloom filter restored",
@@ -1241,6 +1214,74 @@ impl IndexReader {
             archive_id: *archive_id,
             epoch_id,
         })
+    }
+
+    async fn decode_direct_read_page_batch(
+        session: &KeySession,
+        volume_key: &VolumeKey,
+        worker_nonce: [u8; 16],
+        worker_archive_id: [u8; 16],
+        epoch_id: u32,
+        volume_index: u32,
+        pending_blocks: Vec<(BlockId, ChunkHash, ChunkHash, bytes::Bytes)>,
+    ) -> Result<Option<Vec<(BlockId, IndexPage)>>> {
+        let worker_session = session.try_clone()?;
+        let worker_vk = volume_key.try_clone()?;
+        tokio::task::spawn_blocking(move || -> Result<Option<Vec<(BlockId, IndexPage)>>> {
+            let mut decoded = Vec::with_capacity(pending_blocks.len());
+            for (block_id, min_hash, max_hash, enc_data) in pending_blocks {
+                let block_key = worker_session.derive_block_key(
+                    &worker_vk,
+                    block_id.sequence(),
+                    &worker_nonce,
+                )?;
+                let derived_key = block_key.to_derived_key()?;
+
+                let decrypted_data = match era_crypto::decrypt_with_context_for_type(
+                    &derived_key,
+                    &worker_nonce,
+                    &worker_archive_id,
+                    epoch_id,
+                    volume_index,
+                    BlockType::IndexPage,
+                    block_id,
+                    &enc_data,
+                ) {
+                    Ok(data) => data,
+                    Err(e) => {
+                        tracing::warn!(
+                            "Decryption failed for PagePointer block_id={}: {}. Falling back to scan.",
+                            block_id.sequence(), e
+                        );
+                        return Ok(None);
+                    }
+                };
+
+                let page = match deserialize_index_page(&decrypted_data) {
+                    Ok(val) => val,
+                    Err(e) => {
+                        tracing::warn!(
+                            "PagePointer block_id={} IndexPage validation/deserialization failed: {}. Falling back to scan.",
+                            block_id.sequence(), e
+                        );
+                        return Ok(None);
+                    }
+                };
+
+                if *page.min_hash() != min_hash || *page.max_hash() != max_hash {
+                    tracing::warn!(
+                        "PagePointer block_id={} hash mismatch. Falling back to scan.",
+                        block_id.sequence()
+                    );
+                    return Ok(None);
+                }
+
+                decoded.push((block_id, page));
+            }
+            Ok(Some(decoded))
+        })
+        .await
+        .map_err(|e| EraError::IndexError(format!("Direct-read page worker task failed: {e}")))?
     }
 
     /// Lookup a chunk hash

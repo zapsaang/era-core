@@ -1893,7 +1893,7 @@ impl ArchiveWriter {
             .collect()
     }
 
-    fn build_catalog_block_sets(
+    async fn build_catalog_block_sets(
         &self,
         chunks: &[(Bytes, ChunkHash)],
         catalog_block_ids: &[u64],
@@ -1925,57 +1925,62 @@ impl ArchiveWriter {
             }
         }
 
-        let mut catalog_blocks_by_volume: Vec<Vec<EncryptedMacroBlock>> = volume_indices
-            .iter()
-            .map(|_| Vec::with_capacity(chunks.len()))
-            .collect();
+        let chunks_owned = chunks.to_vec();
+        let catalog_ids_owned = catalog_block_ids.to_vec();
+        let backup_ids_owned = backup_block_ids.map(|s| s.to_vec());
+        let volume_indices_owned = volume_indices.to_vec();
+        let comp_cfg = self.pipeline.compression_config();
+        let enc_ctx = self.pipeline.encryption().to_owned_context()?;
 
-        for ((chunk_data, hash), logical_block_id) in chunks.iter().zip(catalog_block_ids) {
-            for (slot, volume_index) in volume_indices.iter().copied().enumerate() {
-                let chunk = UniqueChunk::new(chunk_data.clone(), *hash);
-                let compressor = self.pipeline.create_compressor();
-                let builder = self
-                    .pipeline
-                    .encryption()
-                    .create_block_builder_with_block_id(
-                        compressor,
-                        volume_index,
-                        *logical_block_id,
-                    )?;
-                catalog_blocks_by_volume[slot]
-                    .push(builder.pack_single_with_type(chunk, era_common::BlockType::Catalog)?);
-            }
-        }
-
-        let backup_blocks_by_volume = if let Some(ids) = backup_block_ids {
-            let mut backups_by_volume: Vec<Vec<EncryptedMacroBlock>> = volume_indices
+        tokio::task::spawn_blocking(move || -> Result<_> {
+            let mut catalog_blocks_by_volume: Vec<Vec<EncryptedMacroBlock>> = volume_indices_owned
                 .iter()
-                .map(|_| Vec::with_capacity(chunks.len()))
+                .map(|_| Vec::with_capacity(chunks_owned.len()))
                 .collect();
 
-            for ((chunk_data, hash), logical_block_id) in chunks.iter().zip(ids) {
-                for (slot, volume_index) in volume_indices.iter().copied().enumerate() {
+            for ((chunk_data, hash), logical_block_id) in
+                chunks_owned.iter().zip(catalog_ids_owned.iter())
+            {
+                for (slot, volume_index) in volume_indices_owned.iter().copied().enumerate() {
                     let chunk = UniqueChunk::new(chunk_data.clone(), *hash);
-                    let compressor = self.pipeline.create_compressor();
-                    let builder = self
-                        .pipeline
-                        .encryption()
-                        .create_block_builder_with_block_id(
-                            compressor,
-                            volume_index,
-                            *logical_block_id,
-                        )?;
-                    backups_by_volume[slot].push(
+                    let compressor = crate::write_pipeline::build_compressor(&comp_cfg);
+                    let builder =
+                        enc_ctx.block_builder(compressor, Some(volume_index), *logical_block_id)?;
+                    catalog_blocks_by_volume[slot].push(
                         builder.pack_single_with_type(chunk, era_common::BlockType::Catalog)?,
                     );
                 }
             }
-            Some(backups_by_volume)
-        } else {
-            None
-        };
 
-        Ok((catalog_blocks_by_volume, backup_blocks_by_volume))
+            let backup_blocks_by_volume = if let Some(ids) = backup_ids_owned {
+                let mut backups_by_volume: Vec<Vec<EncryptedMacroBlock>> = volume_indices_owned
+                    .iter()
+                    .map(|_| Vec::with_capacity(chunks_owned.len()))
+                    .collect();
+
+                for ((chunk_data, hash), logical_block_id) in chunks_owned.iter().zip(ids.iter()) {
+                    for (slot, volume_index) in volume_indices_owned.iter().copied().enumerate() {
+                        let chunk = UniqueChunk::new(chunk_data.clone(), *hash);
+                        let compressor = crate::write_pipeline::build_compressor(&comp_cfg);
+                        let builder = enc_ctx.block_builder(
+                            compressor,
+                            Some(volume_index),
+                            *logical_block_id,
+                        )?;
+                        backups_by_volume[slot].push(
+                            builder.pack_single_with_type(chunk, era_common::BlockType::Catalog)?,
+                        );
+                    }
+                }
+                Some(backups_by_volume)
+            } else {
+                None
+            };
+
+            Ok((catalog_blocks_by_volume, backup_blocks_by_volume))
+        })
+        .await
+        .map_err(|e| EraError::AsyncError(format!("Catalog encrypt task failed: {e}")))?
     }
 
     /// Get the archive ID
@@ -2026,7 +2031,7 @@ impl ArchiveWriter {
             let excluded = self.collect_own_volume_paths();
             let entries = collect_files_async(path.to_path_buf()).await?;
             for entry_path in entries {
-                if let Ok(canonical) = entry_path.canonicalize() {
+                if let Ok(canonical) = tokio::fs::canonicalize(&entry_path).await {
                     if excluded.contains(&canonical) {
                         debug!("Skipping self-referential file: {}", entry_path.display());
                         continue;
@@ -2615,8 +2620,15 @@ impl ArchiveWriter {
             .map_err(|_| EraError::Other("Catalog block ID exceeds u32::MAX".into()))?;
 
         let mut index_builder = self.pipeline.index().take_index_builder();
-        let index_total_size = if let Some(builder) = index_builder.as_mut() {
-            builder.estimated_finalized_disk_size()?
+        let index_total_size = if let Some(mut builder) = index_builder.take() {
+            let (returned_builder, size_res) = tokio::task::spawn_blocking(move || {
+                let res = builder.estimated_finalized_disk_size();
+                (builder, res)
+            })
+            .await
+            .map_err(|e| EraError::AsyncError(format!("Index size estimate task failed: {e}")))?;
+            index_builder = Some(returned_builder);
+            size_res?
         } else {
             0
         };
@@ -2648,7 +2660,8 @@ impl ArchiveWriter {
                 &catalog_block_ids,
                 backup_block_ids.as_deref(),
                 &volume_indices,
-            )?;
+            )
+            .await?;
 
         let backup_catalog_size = match &backup_blocks_by_volume {
             Some(sets) => Self::block_set_disk_size(&sets[0])?,
@@ -2764,12 +2777,14 @@ impl ArchiveWriter {
 
         if rotated {
             volume_indices = self.current_volume_indices()?;
-            (catalog_blocks_by_volume, backup_blocks_by_volume) = self.build_catalog_block_sets(
-                &chunks,
-                &catalog_block_ids,
-                backup_block_ids.as_deref(),
-                &volume_indices,
-            )?;
+            (catalog_blocks_by_volume, backup_blocks_by_volume) = self
+                .build_catalog_block_sets(
+                    &chunks,
+                    &catalog_block_ids,
+                    backup_block_ids.as_deref(),
+                    &volume_indices,
+                )
+                .await?;
         }
 
         let volume_committed_ends = if rotated {
@@ -5134,9 +5149,13 @@ pub mod generic {
         }
 
         async fn ingest_chunk_slice(&mut self, slice: &[u8], offset: u64) -> Result<ChunkRef> {
-            let hash = era_crypto::hash(slice);
+            let chunk_bytes = Bytes::copy_from_slice(slice);
+            let hash_input = chunk_bytes.clone();
+            let hash = tokio::task::spawn_blocking(move || era_crypto::hash(&hash_input))
+                .await
+                .map_err(|e| EraError::AsyncError(format!("Chunk hash task failed: {e}")))?;
             if !self.contains_or_pending(&hash)? {
-                let chunk = UniqueChunk::new(Bytes::copy_from_slice(slice), hash);
+                let chunk = UniqueChunk::new(chunk_bytes, hash);
                 self.add_to_pending(chunk).await?;
             }
             let chunk_len = u32::try_from(slice.len())
@@ -5188,12 +5207,22 @@ pub mod generic {
                 let hashes: Vec<_> = chunks.iter().map(|c| c.hash).collect();
 
                 // Create session-based builder for this block
-                self.encryption
-                    .set_volume_index(self.volume_writer.volume_sequence() as u32);
-                let compressor = self.create_compressor();
-                let block_builder = self.encryption.create_block_builder(compressor)?;
+                let volume_index = self.volume_writer.volume_sequence() as u32;
+                self.encryption.set_volume_index(volume_index);
+                let block_id = self.encryption.next_block_id()?;
+                let enc_ctx = self.encryption.to_owned_context()?;
+                let comp_cfg = self.compression_config.clone();
 
-                let encrypted_block = block_builder.pack_chunks(chunks)?;
+                let encrypted_block = tokio::task::spawn_blocking(
+                    move || -> Result<era_common::EncryptedMacroBlock> {
+                        let compressor = crate::write_pipeline::build_compressor(&comp_cfg);
+                        let block_builder =
+                            enc_ctx.block_builder(compressor, Some(volume_index), block_id)?;
+                        block_builder.pack_chunks(chunks)
+                    },
+                )
+                .await
+                .map_err(|e| EraError::AsyncError(format!("Generic pack task failed: {e}")))??;
                 let location = self
                     .volume_writer
                     .write_canonical_block(&encrypted_block, era_common::BlockType::Data)

@@ -11,13 +11,23 @@ use era_common::{
     BlockHeader, BlockLocation, BlockType, ChunkHash, CompressionAlgorithm, CompressionConfig,
     EraError, ErasureBlockInfo, Result, UniqueChunk,
 };
-use era_packing::{BlockMeta, Stripe};
+use era_packing::{BlockMeta, PreparedMacroBlock, Stripe};
 use era_storage::StorageBackend;
+use std::sync::Arc;
 
+use crate::checkpoint::EncodedCheckpoint;
 use crate::encryption_context::EncryptionContext;
 use crate::erasure_stage::ErasureStage;
 use crate::index_stage::IndexStage;
 use crate::volume_stage::VolumeStage;
+
+pub(crate) fn build_compressor(cfg: &CompressionConfig) -> Box<dyn Compressor> {
+    match cfg.algorithm {
+        CompressionAlgorithm::None => Box::new(NoCompressor),
+        CompressionAlgorithm::Zstd => Box::new(ZstdCompressor::new(cfg.level)),
+        CompressionAlgorithm::LZ4 => Box::new(era_codec::LZ4Compressor::new(cfg.level)),
+    }
+}
 
 /// Write pipeline for coordinating the archive write path.
 ///
@@ -57,7 +67,10 @@ pub struct WritePipeline<B: StorageBackend> {
     compression_config: CompressionConfig,
     /// Cached erasure coder: (data_shards, parity_shards, coder)
     /// Reused across stripes with matching RS parameters
-    cached_erasure_coder: Option<(usize, usize, ErasureCoder)>,
+    cached_erasure_coder: Option<(usize, usize, Arc<ErasureCoder>)>,
+    /// Pre-encoded checkpoint captured during `precheck_durable_checkpoint_space`
+    /// so `commit_durable_checkpoint` writes without double serialization/compression.
+    prepared_checkpoint: Option<EncodedCheckpoint>,
     /// Logical block locations written by this pipeline.
     written_blocks: Vec<BlockLocation>,
     /// Chunk hashes recorded in `self.index` awaiting pending-set cleanup in `ArchiveWriter`.
@@ -87,6 +100,7 @@ impl<B: StorageBackend> WritePipeline<B> {
             index,
             compression_config,
             cached_erasure_coder: None,
+            prepared_checkpoint: None,
             written_blocks: Vec::new(),
             indexed_hashes: Vec::new(),
         }
@@ -103,12 +117,19 @@ impl<B: StorageBackend> WritePipeline<B> {
     /// * `chunks` - The chunks to process
     pub async fn process_chunks(&mut self, chunks: Vec<UniqueChunk>) -> Result<()> {
         let hashes: Vec<ChunkHash> = chunks.iter().map(|c| c.hash).collect();
-
-        let compressor = self.create_compressor();
-        let builder = self.encryption.create_block_builder(compressor)?;
-        let prepared = builder.prepare_chunks(&chunks)?;
+        let block_id = self.encryption.next_block_id()?;
+        let enc_ctx = self.encryption.to_owned_context()?;
+        let comp_cfg = self.compression_config.clone();
 
         if self.erasure.is_enabled() {
+            let prepared = tokio::task::spawn_blocking(move || -> Result<PreparedMacroBlock> {
+                let compressor = build_compressor(&comp_cfg);
+                let builder = enc_ctx.block_builder(compressor, Some(0), block_id)?;
+                builder.prepare_chunks(&chunks)
+            })
+            .await
+            .map_err(|e| EraError::AsyncError(format!("Chunk prepare task failed: {e}")))??;
+
             let block_meta = BlockMeta {
                 chunk_hashes: hashes,
                 chunk_entries: Vec::new(),
@@ -118,14 +139,28 @@ impl<B: StorageBackend> WritePipeline<B> {
                 self.flush_stripe_internal(stripe).await?;
             }
         } else {
-            let sealed_size = u64::try_from(prepared.sealed_len())
-                .map_err(|_| EraError::InvalidConfig("sealed block length exceeds u64".into()))?;
-            let total_size = sealed_size
-                .checked_add(BlockHeader::SIZE as u64)
-                .ok_or_else(|| EraError::InvalidConfig("canonical block size overflow".into()))?;
+            let (encrypted_block, total_size) = tokio::task::spawn_blocking(
+                move || -> Result<(era_common::EncryptedMacroBlock, u64)> {
+                    let compressor = build_compressor(&comp_cfg);
+                    let builder = enc_ctx.block_builder(compressor, Some(0), block_id)?;
+                    let prepared = builder.prepare_chunks(&chunks)?;
+                    let sealed_size = u64::try_from(prepared.sealed_len()).map_err(|_| {
+                        EraError::InvalidConfig("sealed block length exceeds u64".into())
+                    })?;
+                    let total_size = sealed_size
+                        .checked_add(BlockHeader::SIZE as u64)
+                        .ok_or_else(|| {
+                            EraError::InvalidConfig("canonical block size overflow".into())
+                        })?;
+                    // Canonical non-EC Data keeps its legacy volume-0 AEAD context.
+                    let encrypted_block = builder.seal_prepared(&prepared, 0)?;
+                    Ok((encrypted_block, total_size))
+                },
+            )
+            .await
+            .map_err(|e| EraError::AsyncError(format!("Chunk prepare/seal task failed: {e}")))??;
+
             let (slot, _) = self.volume.select_canonical_volume(total_size).await?;
-            // Canonical non-EC Data keeps its legacy volume-0 AEAD context.
-            let encrypted_block = builder.seal_prepared(&prepared, 0)?;
 
             let (mut location, _volume_id) = self
                 .volume
@@ -170,11 +205,27 @@ impl<B: StorageBackend> WritePipeline<B> {
         let data_shards_count = usize::from(config.data_shards);
         let parity_shards_count = usize::from(config.parity_shards);
 
-        while data_blocks.len() < data_shards_count {
-            let builder = self
-                .encryption
-                .create_block_builder(self.create_compressor())?;
-            data_blocks.push(builder.prepare_chunks(&[])?);
+        if data_blocks.len() < data_shards_count {
+            let pad_count = data_shards_count - data_blocks.len();
+            let pad_ids: Vec<u64> = (0..pad_count)
+                .map(|_| self.encryption.next_block_id())
+                .collect::<Result<_>>()?;
+            let enc_ctx = self.encryption.to_owned_context()?;
+            let comp_cfg = self.compression_config.clone();
+            let padded = tokio::task::spawn_blocking(move || -> Result<Vec<PreparedMacroBlock>> {
+                let mut out = Vec::with_capacity(pad_ids.len());
+                for pad_id in pad_ids {
+                    let builder =
+                        enc_ctx.block_builder(build_compressor(&comp_cfg), Some(0), pad_id)?;
+                    out.push(builder.prepare_chunks(&[])?);
+                }
+                Ok(out)
+            })
+            .await
+            .map_err(|e| {
+                EraError::AsyncError(format!("Stripe padding prepare task failed: {e}"))
+            })??;
+            data_blocks.extend(padded);
         }
         let mut shard_lengths = data_blocks
             .iter()
@@ -196,25 +247,7 @@ impl<B: StorageBackend> WritePipeline<B> {
             .await?;
         let stripe_lengths = &shard_lengths[..data_shards_count];
 
-        let sealed_blocks = {
-            let builder = self.encryption.create_block_builder_with_block_id(
-                Box::new(NoCompressor),
-                0,
-                data_blocks[0].block_id().sequence(),
-            )?;
-            data_blocks
-                .into_iter()
-                .zip(volume_sequences)
-                .map(|(block, sequence)| builder.seal_prepared(&block, u32::from(sequence)))
-                .collect::<Result<Vec<_>>>()?
-        };
-        let shard_inputs: Vec<_> = sealed_blocks
-            .iter()
-            .map(|block| block.data.to_vec())
-            .collect();
-
         // Compute parity shards (with cached erasure coder)
-        // Check if cached coder matches current parameters
         let needs_new_coder = match &self.cached_erasure_coder {
             Some((cached_data, cached_parity, _)) => {
                 *cached_data != data_shards_count || *cached_parity != parity_shards_count
@@ -223,17 +256,41 @@ impl<B: StorageBackend> WritePipeline<B> {
         };
 
         if needs_new_coder {
-            let new_coder =
-                ErasureCoder::new(ErasureConfig::new(data_shards_count, parity_shards_count)?)?;
+            let new_coder = Arc::new(ErasureCoder::new(ErasureConfig::new(
+                data_shards_count,
+                parity_shards_count,
+            )?)?);
             self.cached_erasure_coder = Some((data_shards_count, parity_shards_count, new_coder));
         }
 
-        let coder = &self
-            .cached_erasure_coder
-            .as_ref()
-            .ok_or_else(|| era_common::EraError::Other("Erasure coder not initialized".into()))?
-            .2;
-        let all_shards = coder.encode_shards(&shard_inputs)?;
+        let coder = Arc::clone(
+            &self
+                .cached_erasure_coder
+                .as_ref()
+                .ok_or_else(|| era_common::EraError::Other("Erasure coder not initialized".into()))?
+                .2,
+        );
+        let enc_ctx = self.encryption.to_owned_context()?;
+        let starting_block_seq = data_blocks[0].block_id().sequence();
+
+        let (sealed_blocks, all_shards) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let builder =
+                enc_ctx.block_builder(Box::new(NoCompressor), Some(0), starting_block_seq)?;
+            let sealed_blocks = data_blocks
+                .into_iter()
+                .zip(volume_sequences)
+                .map(|(block, sequence)| builder.seal_prepared(&block, u32::from(sequence)))
+                .collect::<Result<Vec<_>>>()?;
+            let shard_inputs: Vec<_> = sealed_blocks
+                .iter()
+                .map(|block| block.data.to_vec())
+                .collect();
+            let all_shards = coder.encode_shards(&shard_inputs)?;
+            Ok((sealed_blocks, all_shards))
+        })
+        .await
+        .map_err(|e| EraError::AsyncError(format!("Stripe seal/RS task failed: {e}")))??;
+
         let parity_shards = &all_shards[data_shards_count..];
 
         // Write data blocks and collect location info
@@ -329,16 +386,8 @@ impl<B: StorageBackend> WritePipeline<B> {
     /// Create a fresh compressor based on configuration.
     ///
     /// This is called for each pack operation since compressors may have internal state.
-    pub fn create_compressor(&self) -> Box<dyn Compressor> {
-        match self.compression_config.algorithm {
-            CompressionAlgorithm::None => Box::new(NoCompressor),
-            CompressionAlgorithm::Zstd => {
-                Box::new(ZstdCompressor::new(self.compression_config.level))
-            }
-            CompressionAlgorithm::LZ4 => {
-                Box::new(era_codec::LZ4Compressor::new(self.compression_config.level))
-            }
-        }
+    pub fn compression_config(&self) -> CompressionConfig {
+        self.compression_config.clone()
     }
 
     /// Check if erasure coding is enabled.
@@ -346,24 +395,32 @@ impl<B: StorageBackend> WritePipeline<B> {
         self.erasure.is_enabled()
     }
 
-    /// Sync the checkpoint to stable storage.
-    ///
-    /// This should be called at safe points during archiving to enable crash recovery.
-    ///
-    /// For async-first checkpoint persistence with atomic volume writes, use
-    /// `commit_to_volume()` instead. Both methods are valid depending on the
-    /// orchestration context and whether synchronous or asynchronous flushing is needed.
     /// Ensure volume slot 0 has enough capacity for the durable checkpoint block before
-    /// capturing data-only committed ends, rotating volumes if needed.
+    /// capturing data-only committed ends, rotating volumes if needed, and cache the
+    /// encoded payload so `commit_durable_checkpoint` commits in a single pass.
     pub async fn precheck_durable_checkpoint_space(&mut self) -> Result<bool> {
         let Some(mgr) = self.index.checkpoint_manager() else {
+            self.prepared_checkpoint = None;
             return Ok(false);
         };
-        let required = mgr.serialized_disk_size()?;
+        let encoded = mgr.prepare_encoded_checkpoint().await?;
+        let required = encoded.disk_size();
+        self.prepared_checkpoint = Some(encoded);
         self.volume.ensure_slot_multi_block_space(0, required).await
     }
 
     pub async fn commit_durable_checkpoint(&mut self) -> Result<()> {
+        let prepared = self.prepared_checkpoint.take();
+        let encoded = {
+            let Some(mgr) = self.index.checkpoint_manager() else {
+                return Ok(());
+            };
+            match prepared {
+                Some(enc) if enc.matches_manager(mgr) => enc,
+                _ => mgr.prepare_encoded_checkpoint().await?,
+            }
+        };
+
         let Some(mgr) = self.index.checkpoint_manager_mut() else {
             return Ok(());
         };
@@ -381,7 +438,7 @@ impl<B: StorageBackend> WritePipeline<B> {
         let epoch_id = self.encryption.epoch_id();
 
         let block_id = self.encryption.next_metadata_block_id()?;
-        mgr.commit_to_volume(
+        mgr.commit_encoded_to_volume(
             writer,
             session,
             volume_key,
@@ -389,6 +446,7 @@ impl<B: StorageBackend> WritePipeline<B> {
             archive_id,
             epoch_id,
             block_id,
+            encoded,
         )
         .await?;
 
@@ -670,6 +728,57 @@ mod tests {
 
         assert_eq!(pipeline.written_block_locations().len(), 2);
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn r5_h21_precheck_caches_encoded_checkpoint_for_commit_and_invalidates_on_mutation(
+    ) -> Result<()> {
+        let temp_dir = TempDir::new()?;
+        let backend = LocalStorageBackend::new(temp_dir.path());
+        let base_path = temp_dir.path().join("r5_h21_cache");
+
+        let config = VolumePoolConfig::new(&base_path, 1);
+        let header = create_test_header();
+        let pool = VolumePool::create(backend, config, header).await?;
+
+        let encryption = create_test_encryption();
+        let erasure = ErasureStage::disabled();
+        let volume = VolumeStage::new(pool);
+        let mgr = crate::checkpoint::CheckpointManager::new(&base_path);
+        let index = IndexStage::new(Arc::new(MemoryChunkIndex::new()), Some(mgr));
+        let mut pipeline = WritePipeline::new(
+            encryption,
+            erasure,
+            volume,
+            index,
+            CompressionConfig::default(),
+        );
+
+        assert!(pipeline.prepared_checkpoint.is_none());
+        pipeline.precheck_durable_checkpoint_space().await?;
+        assert!(pipeline.prepared_checkpoint.is_some());
+
+        // Mutating checkpoint between precheck and commit bumps revision so commit re-encodes
+        // cleanly with the updated chunk instead of writing the stale cached checkpoint.
+        let extra_hash = ChunkHash::from_bytes([0xEE; 32]);
+        let extra_loc = BlockLocation::single(era_common::VolumeId::new(), 11, 16384, 128);
+        pipeline
+            .index_mut()
+            .checkpoint_manager_mut()
+            .unwrap()
+            .record_chunk(extra_hash, extra_loc)?;
+        assert!(
+            !pipeline
+                .prepared_checkpoint
+                .as_ref()
+                .unwrap()
+                .matches_manager(pipeline.index().checkpoint_manager().unwrap()),
+            "R5-H21: cached encoded checkpoint must invalidate on checkpoint mutation"
+        );
+
+        pipeline.commit_durable_checkpoint().await?;
+        assert!(pipeline.prepared_checkpoint.is_none());
         Ok(())
     }
 }

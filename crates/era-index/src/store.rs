@@ -12,6 +12,7 @@
 //! - **Cleanup**: `destroy()` removes the temp Redb file.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use bloomfilter::Bloom;
 use redb::{Database, ReadOnlyDatabase, ReadableDatabase, ReadableTable, ReadableTableMetadata};
@@ -70,9 +71,10 @@ fn deserialize_entry_aligned(expected_key: &[u8; 32], bytes: &[u8]) -> Result<In
     deserialize_entry_with_buf(expected_key, bytes, &mut buf)
 }
 
-enum StoreDb {
-    ReadWrite(Database),
-    ReadOnly(ReadOnlyDatabase),
+#[derive(Clone)]
+pub(crate) enum StoreDb {
+    ReadWrite(Arc<Database>),
+    ReadOnly(Arc<ReadOnlyDatabase>),
 }
 
 impl StoreDb {
@@ -134,7 +136,7 @@ impl IndexStore {
 
         let items = bloom_capacity.max(1024);
         Ok(Self {
-            db: Some(StoreDb::ReadWrite(db)),
+            db: Some(StoreDb::ReadWrite(Arc::new(db))),
             db_path: path.to_path_buf(),
             bloom: Bloom::new_for_fp_rate(items, BLOOM_FP_RATE)
                 .map_err(|e| EraError::IndexError(e.to_string()))?,
@@ -143,6 +145,12 @@ impl IndexStore {
             should_keep_on_drop: false,
             read_only: false,
         })
+    }
+
+    pub(crate) fn clone_db(&self) -> Result<StoreDb> {
+        self.db
+            .clone()
+            .ok_or_else(|| EraError::IndexError("IndexStore database is closed".into()))
     }
 
     fn begin_read(&self) -> Result<redb::ReadTransaction> {
@@ -241,7 +249,7 @@ impl IndexStore {
         drop(read_txn);
 
         Ok(Self {
-            db: Some(StoreDb::ReadOnly(db)),
+            db: Some(StoreDb::ReadOnly(Arc::new(db))),
             db_path: path.to_path_buf(),
             bloom,
             entry_count: len,
@@ -476,18 +484,15 @@ impl IndexStore {
     ///
     /// Small indexes do not need the staging filter's full pre-allocation, and
     /// oversized indexes cap bitmap bytes to fit inside the single-block MetaIndex budget.
-    pub(crate) fn build_right_sized_bloom(&self) -> Result<Bloom<ChunkHash>> {
-        let items = self.entry_count.max(1024);
-        let bitmap_bytes = Self::embedded_bloom_bitmap_bytes(self.entry_count);
-        if self.entry_count >= self.bloom_sized_for
-            && self.bloom.as_slice().len() <= crate::MAX_META_BLOOM_BITMAP_BYTES
-        {
-            return Ok(self.bloom.clone());
-        }
-
+    pub(crate) fn build_right_sized_bloom_from_db(
+        db: &StoreDb,
+        entry_count: usize,
+    ) -> Result<Bloom<ChunkHash>> {
+        let items = entry_count.max(1024);
+        let bitmap_bytes = Self::embedded_bloom_bitmap_bytes(entry_count);
         let mut bloom =
             Bloom::new(bitmap_bytes, items).map_err(|e| EraError::IndexError(e.to_string()))?;
-        let read_txn = self.begin_read()?;
+        let read_txn = db.begin_read()?;
         let table = read_txn
             .open_table(TABLE_CHUNKS)
             .map_err(|e| EraError::IndexError(e.to_string()))?;
@@ -499,6 +504,27 @@ impl IndexStore {
             bloom.set(&ChunkHash::from_bytes(*key.value()));
         }
         Ok(bloom)
+    }
+
+    pub(crate) fn cached_right_sized_bloom_clone(&self) -> Option<Bloom<ChunkHash>> {
+        if self.entry_count >= self.bloom_sized_for
+            && self.bloom.as_slice().len() <= crate::MAX_META_BLOOM_BITMAP_BYTES
+        {
+            Some(self.bloom.clone())
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn build_right_sized_bloom(&self) -> Result<Bloom<ChunkHash>> {
+        if let Some(cached) = self.cached_right_sized_bloom_clone() {
+            return Ok(cached);
+        }
+        let db = self
+            .db
+            .as_ref()
+            .ok_or_else(|| EraError::IndexError("IndexStore database is closed".into()))?;
+        Self::build_right_sized_bloom_from_db(db, self.entry_count)
     }
 
     /// Get entry count.
@@ -681,8 +707,8 @@ impl IndexStore {
     ///
     /// Returns `(pages, next_cursor)` where `next_cursor` is `Some(last_emitted_hash)` if
     /// more entries remain in the table, or `None` when the scan reached EOF.
-    pub(crate) fn read_sorted_page_batch(
-        &self,
+    pub(crate) fn read_sorted_page_batch_from_db(
+        db: &StoreDb,
         start_after: Option<ChunkHash>,
         max_pages: usize,
     ) -> Result<(Vec<crate::IndexPage>, Option<ChunkHash>)> {
@@ -690,7 +716,7 @@ impl IndexStore {
             return Ok((Vec::new(), start_after));
         }
 
-        let read_txn = self.begin_read()?;
+        let read_txn = db.begin_read()?;
         let table = read_txn
             .open_table(TABLE_CHUNKS)
             .map_err(|e| EraError::IndexError(e.to_string()))?;
@@ -725,6 +751,19 @@ impl IndexStore {
                 .map_err(|e| EraError::IndexError(e.to_string()))?;
             Self::collect_page_batch(iter, max_pages)
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn read_sorted_page_batch(
+        &self,
+        start_after: Option<ChunkHash>,
+        max_pages: usize,
+    ) -> Result<(Vec<crate::IndexPage>, Option<ChunkHash>)> {
+        let db = self
+            .db
+            .as_ref()
+            .ok_or_else(|| EraError::IndexError("IndexStore database is closed".into()))?;
+        Self::read_sorted_page_batch_from_db(db, start_after, max_pages)
     }
 
     fn collect_page_batch<'a, I, K, V>(
