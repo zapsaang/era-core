@@ -673,6 +673,16 @@ impl ArchiveReader {
             self.embedded_index_recovery_failed = false;
             return Ok(());
         }
+        if self.manifest.is_none()
+            && self
+                .volume_readers
+                .iter()
+                .any(|r| r.footer().is_none() || r.size() > era_volume::DATA_REGION_START)
+        {
+            return Err(EraError::IntegrityError(
+                "Embedded index recovery requires an authenticated archive manifest".into(),
+            ));
+        }
 
         let expected_commitment = self.expected_index_commitment();
         let mut last_err: Option<EraError> = None;
@@ -1357,17 +1367,23 @@ impl ArchiveReader {
         let mut best_local_header_digests: HashMap<u16, [u8; 32]> = HashMap::new();
         let mut damaged_manifest_sequences: Vec<u16> = Vec::new();
         let mut volumes_without_manifest: Vec<usize> = Vec::new();
+        let mut manifest_seq_by_volume: Vec<(u16, u64)> = Vec::new();
+        let mut seen_manifests_by_seq: HashMap<u64, ArchiveManifest> = HashMap::new();
         let mut any_volume_has_manifest = false;
         let mut any_volume_has_finalized_metadata = false;
 
         for i in 0..self.volume_readers.len() {
             let Some(footer) = self.volume_readers[i].footer().cloned() else {
+                if self.volume_readers[i].size() > era_volume::DATA_REGION_START {
+                    any_volume_has_finalized_metadata = true;
+                }
                 continue;
             };
             if footer.has_manifest()
                 || footer.has_catalog_location()
                 || footer.has_index()
-                || (footer.block_count() > 0 && footer.last_checkpoint_offset() == 0)
+                || footer.block_count() > 0
+                || footer.last_checkpoint_offset() != 0
             {
                 any_volume_has_finalized_metadata = true;
             }
@@ -1508,6 +1524,18 @@ impl ArchiveReader {
                 ));
             }
 
+            if let Some(existing) = seen_manifests_by_seq.get(&manifest.finalize_sequence) {
+                if existing != &manifest {
+                    return Err(EraError::IntegrityError(format!(
+                        "Conflicting manifests with identical finalize_sequence {} on volume {volume_sequence}",
+                        manifest.finalize_sequence
+                    )));
+                }
+            } else {
+                seen_manifests_by_seq.insert(manifest.finalize_sequence, manifest.clone());
+            }
+            manifest_seq_by_volume.push((volume_sequence, manifest.finalize_sequence));
+
             if best_manifest
                 .as_ref()
                 .is_none_or(|best| manifest.finalize_sequence > best.finalize_sequence)
@@ -1545,6 +1573,11 @@ impl ArchiveReader {
                     self.expected_volume_count,
                 )));
             }
+            for (seq, seq_num) in manifest_seq_by_volume {
+                if seq_num < manifest.finalize_sequence {
+                    damaged_manifest_sequences.push(seq);
+                }
+            }
             self.verify_recovered_backup_headers(&best_header_digests, &best_local_header_digests)
                 .await?;
             if !best_header_digests.is_empty() || !best_local_header_digests.is_empty() {
@@ -1554,43 +1587,10 @@ impl ArchiveReader {
                 )
                 .await?;
             }
-            let erasure_config = self
-                .volume_readers
-                .first()
-                .and_then(|r| r.header().config().erasure);
-            let active_width = match erasure_config {
-                None => 1usize,
-                Some(ec) => {
-                    let stripe_width = usize::from(ec.data_shards) + usize::from(ec.parity_shards);
-                    let target = self
-                        .volume_readers
-                        .first()
-                        .map_or(0, |r| r.header().config().distribution.target_volumes);
-                    let gen_width = if target == 0 { stripe_width } else { target }.max(1);
-                    let rem = self.expected_volume_count % gen_width;
-                    if rem == 0 {
-                        gen_width.min(self.expected_volume_count)
-                    } else {
-                        rem
-                    }
-                }
-            };
-            let retired_cutoff = self.expected_volume_count.saturating_sub(active_width);
             for idx in volumes_without_manifest {
                 let reader = &self.volume_readers[idx];
-                let Some(footer) = reader.footer() else {
-                    continue;
-                };
-                let seq = reader.header().volume_sequence();
-                let is_retired_volume = !footer.has_catalog_location()
-                    && !footer.has_index()
-                    && usize::from(seq) < retired_cutoff
-                    && manifest
-                        .volume_committed_ends
-                        .get(usize::from(seq))
-                        .is_none_or(|&committed_end| footer.data_end_offset() == committed_end);
-                if !is_retired_volume {
-                    damaged_manifest_sequences.push(seq);
+                if !self.is_legitimately_retired_volume(reader, Some(&manifest)) {
+                    damaged_manifest_sequences.push(reader.header().volume_sequence());
                 }
             }
             let finalize_sequence = manifest.finalize_sequence;
@@ -1604,15 +1604,83 @@ impl ArchiveReader {
                 "Loaded manifest: finalize_sequence={}, volume_committed_ends={:?}",
                 finalize_sequence, volume_committed_ends
             );
-        } else if any_volume_has_manifest || any_volume_has_finalized_metadata {
-            return Err(EraError::IntegrityError(
-                "Finalized v8.2 archive is missing an authenticated manifest".into(),
-            ));
         } else {
-            debug!("No footer found in any volume (unfinalized archive)");
+            let mut scan_found_manifest_or_index = false;
+            if !any_volume_has_finalized_metadata {
+                for reader in &self.volume_readers {
+                    if reader.size() > era_volume::DATA_REGION_START
+                        && (!reader
+                            .scan_for_typed_blocks(BlockType::Manifest)
+                            .await
+                            .unwrap_or_default()
+                            .is_empty()
+                            || !reader
+                                .scan_for_typed_blocks(BlockType::IndexManifest)
+                                .await
+                                .unwrap_or_default()
+                                .is_empty())
+                    {
+                        scan_found_manifest_or_index = true;
+                        break;
+                    }
+                }
+            }
+            if any_volume_has_manifest
+                || any_volume_has_finalized_metadata
+                || scan_found_manifest_or_index
+            {
+                return Err(EraError::IntegrityError(
+                    "Finalized v8.2 archive is missing an authenticated manifest".into(),
+                ));
+            }
+            debug!("No authenticated manifest found (unfinalized or legacy archive)");
         }
 
         Ok(())
+    }
+
+    fn is_legitimately_retired_volume(
+        &self,
+        reader: &VolumeReader<era_storage::LocalStorageReader>,
+        manifest: Option<&ArchiveManifest>,
+    ) -> bool {
+        let Some(footer) = reader.footer() else {
+            return false;
+        };
+        let erasure_config = self
+            .volume_readers
+            .first()
+            .and_then(|r| r.header().config().erasure);
+        let active_width = match erasure_config {
+            None => 1usize,
+            Some(ec) => {
+                let stripe_width = usize::from(ec.data_shards) + usize::from(ec.parity_shards);
+                let target = self
+                    .volume_readers
+                    .first()
+                    .map_or(0, |r| r.header().config().distribution.target_volumes);
+                let gen_width = if target == 0 { stripe_width } else { target }.max(1);
+                let rem = self.expected_volume_count % gen_width;
+                if rem == 0 {
+                    gen_width.min(self.expected_volume_count)
+                } else {
+                    rem
+                }
+            }
+        };
+        let retired_cutoff = self.expected_volume_count.saturating_sub(active_width);
+        let seq = reader.header().volume_sequence();
+        !footer.has_catalog_location()
+            && !footer.has_index()
+            && !footer.has_manifest()
+            && usize::from(seq) < retired_cutoff
+            && footer.backup_header_offset() >= era_volume::DATA_REGION_START
+            && reader.header().config().volume.max_size > 0
+            && manifest.is_some_and(|m| {
+                m.volume_committed_ends
+                    .get(usize::from(seq))
+                    .is_some_and(|&committed_end| footer.data_end_offset() == committed_end)
+            })
     }
 
     /// R2-08: decrypt the local manifest block, retrying once with the reserved backup
@@ -3121,7 +3189,20 @@ impl ArchiveReader {
             let Some(footer) = reader.footer() else {
                 continue;
             };
-            if !footer.has_catalog_location() || reader.block_count() == 0 {
+            if !footer.has_catalog_location() {
+                if !self.is_legitimately_retired_volume(reader, self.manifest.as_ref())
+                    && (self.catalog_loaded_from_primary.is_some()
+                        || self.catalog_recovered_from_backup
+                        || self.manifest.is_some())
+                {
+                    let seq = reader.header().volume_sequence();
+                    stats.warnings.push(format!(
+                        "Volume {seq}: primary Catalog pointer missing; primary Catalog still requires repair"
+                    ));
+                }
+                continue;
+            }
+            if reader.block_count() == 0 && self.manifest.is_none() {
                 continue;
             }
             let primary = CatalogBlockLocator {
@@ -3263,11 +3344,13 @@ impl ArchiveReader {
     /// bit-rotted backup footer would never surface in `verify()`.
     async fn verify_redundant_footers(&self, stats: &mut VerifyStats) {
         for reader in &self.volume_readers {
-            // Erasure-coded volumes may legitimately have no footer at all.
+            let seq = reader.header().volume_sequence();
             if reader.footer().is_none() {
+                stats.warnings.push(format!(
+                    "Volume {seq}: missing or unreadable footer copies; footer redundancy requires repair"
+                ));
                 continue;
             }
-            let seq = reader.header().volume_sequence();
             let size = reader.size();
             let primary = Self::read_footer_bytes(
                 reader,
@@ -3307,13 +3390,24 @@ impl ArchiveReader {
 
     async fn verify_embedded_indices(&self, stats: &mut VerifyStats) {
         let expected_commitment = self.expected_index_commitment();
+        let expects_embedded_index = expected_commitment.is_some_and(|commitment| {
+            commitment != [0u8; 32] && commitment != era_crypto::compute_index_commitment(&[])
+        });
         let mut checked_any = false;
         let mut valid_count = 0usize;
         for reader in &self.volume_readers {
+            let seq = reader.header().volume_sequence();
             let Some(footer) = reader.footer() else {
                 continue;
             };
             if !footer.has_index() {
+                if expects_embedded_index
+                    && !self.is_legitimately_retired_volume(reader, self.manifest.as_ref())
+                {
+                    stats.warnings.push(format!(
+                        "Volume {seq}: embedded index pointer missing; embedded index still requires repair"
+                    ));
+                }
                 continue;
             }
             checked_any = true;
@@ -3327,7 +3421,6 @@ impl ArchiveReader {
             )
             .await
             {
-                let seq = reader.header().volume_sequence();
                 stats.warnings.push(format!(
                     "Volume {seq}: embedded index damaged or commitment mismatch ({err}); embedded index still requires repair"
                 ));
@@ -3335,9 +3428,6 @@ impl ArchiveReader {
                 valid_count += 1;
             }
         }
-        let expects_embedded_index = expected_commitment.is_some_and(|commitment| {
-            commitment != [0u8; 32] && commitment != era_crypto::compute_index_commitment(&[])
-        });
         if (checked_any && valid_count == 0)
             || (!checked_any && (self.embedded_index_recovery_failed || expects_embedded_index))
         {

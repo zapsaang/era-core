@@ -994,6 +994,104 @@ async fn write_checkpoint_with_chunk_cap<W: StorageWriter>(
     Ok(location.physical_offset)
 }
 
+/// AEAD-verify a checkpoint block (and any multi-chunk continuation chain starting at
+/// `committed_end` up to `checkpoint_offset`) and return its exact aligned end offset
+/// (`checkpoint_offset + BlockHeader::SIZE + root_enc_len`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn authenticated_checkpoint_end<R: era_storage::StorageReader>(
+    volume_reader: &era_volume::VolumeReader<R>,
+    session: &KeySession,
+    volume_key: &VolumeKey,
+    nonce_context: [u8; 16],
+    archive_id: [u8; 16],
+    epoch_id: u32,
+    committed_end: u64,
+    checkpoint_offset: u64,
+    checkpoint_block_id: u32,
+) -> Result<u64> {
+    let (data_region_start, data_region_end) = volume_reader.data_region();
+    if checkpoint_offset < committed_end
+        || checkpoint_offset < data_region_start
+        || checkpoint_offset >= data_region_end
+    {
+        return Err(EraError::IntegrityError(format!(
+            "Checkpoint offset {checkpoint_offset} out of authenticated bounds [{committed_end}..{data_region_end})"
+        )));
+    }
+    let location = BlockLocation::single(
+        era_common::VolumeId::new(),
+        checkpoint_block_id,
+        checkpoint_offset,
+        0,
+    );
+    let (block_type, root_block) = volume_reader.read_typed_block(&location).await?;
+    if block_type != BlockType::Checkpoint {
+        return Err(EraError::IntegrityError(format!(
+            "Expected Checkpoint block at {checkpoint_offset}, found {block_type:?}"
+        )));
+    }
+    let decoded = try_decrypt_checkpoint_block(
+        volume_reader,
+        session,
+        volume_key,
+        &nonce_context,
+        &archive_id,
+        epoch_id,
+        u64::from(checkpoint_block_id),
+        &root_block.data,
+    )?
+    .ok_or_else(|| {
+        EraError::IntegrityError(format!(
+            "Checkpoint block {checkpoint_block_id} at {checkpoint_offset} failed AEAD verification"
+        ))
+    })?;
+
+    match &decoded {
+        DecryptedCheckpoint::Complete(_) | DecryptedCheckpoint::InlineRaw { .. } => {
+            if checkpoint_offset != committed_end {
+                return Err(EraError::IntegrityError(format!(
+                    "Inline checkpoint offset {checkpoint_offset} leaves unauthenticated gap after committed_end {committed_end}"
+                )));
+            }
+        }
+        DecryptedCheckpoint::ChunkedManifest { chunks, .. } => {
+            let mut cursor = committed_end;
+            for &(offset, size, _) in chunks {
+                if offset != cursor {
+                    return Err(EraError::IntegrityError(format!(
+                        "Checkpoint continuation offset {offset} mismatches expected contiguous cursor {cursor}"
+                    )));
+                }
+                cursor = offset
+                    .checked_add(era_common::BlockHeader::SIZE as u64 + u64::from(size))
+                    .ok_or_else(|| {
+                        EraError::IntegrityError("Checkpoint continuation offset overflow".into())
+                    })?;
+            }
+            if cursor != checkpoint_offset {
+                return Err(EraError::IntegrityError(format!(
+                    "Checkpoint continuation chain ends at {cursor} != root offset {checkpoint_offset}"
+                )));
+            }
+        }
+    }
+
+    let _ = resolve_decrypted_checkpoint(
+        volume_reader,
+        session,
+        volume_key,
+        &nonce_context,
+        &archive_id,
+        epoch_id,
+        decoded,
+    )
+    .await?;
+
+    checkpoint_offset
+        .checked_add(era_common::BlockHeader::SIZE as u64 + u64::from(root_block.compressed_size))
+        .ok_or_else(|| EraError::IntegrityError("Checkpoint end offset overflow".into()))
+}
+
 /// Read a checkpoint from the volume
 ///
 /// Given the checkpoint's physical offset (from footer or previous checkpoint),
@@ -1433,6 +1531,12 @@ async fn resolve_decrypted_checkpoint<R: era_storage::StorageReader>(
                     return Err(EraError::InvalidFormat(format!(
                         "Expected Checkpoint continuation block, found {:?}",
                         btype
+                    )));
+                }
+                if enc_block.compressed_size != size {
+                    return Err(EraError::IntegrityError(format!(
+                        "Checkpoint continuation size {} mismatches manifest entry {}",
+                        enc_block.compressed_size, size
                     )));
                 }
                 let block_id = era_common::BlockId::new(cont_bid);
@@ -1980,18 +2084,25 @@ mod tests {
         let chunk_cap = 256usize;
         let mut chunks_map = HashMap::new();
         let vol_id = era_common::VolumeId::new();
+        chunks_map.insert(
+            ChunkHash::from_bytes([0x42; 32]),
+            BlockLocation::single(vol_id, 0, 4224, 128),
+        );
         let mut boundary_cp = None;
-        for i in 0u64..32 {
-            let mut h = [0u8; 32];
-            h[0..8].copy_from_slice(&i.to_le_bytes());
-            h[8..16].copy_from_slice(&(i.wrapping_mul(0xD1B5_4A32_D192_ED03)).to_le_bytes());
-            h[16..24].copy_from_slice(&(i.wrapping_mul(0x94D0_49BB_1331_11EB)).to_le_bytes());
-            h[24..32].copy_from_slice(&(i ^ 0xA5A5_5A5A_F0F0_0F0F).to_le_bytes());
-            chunks_map.insert(
-                ChunkHash::from_bytes(h),
-                BlockLocation::single(vol_id, 0, 4224 + i * 128, 128),
-            );
-            let candidate = Checkpoint::new(0, 8192, 4096, 1, i + 1, chunks_map.clone());
+        let mut pad = String::new();
+        let mut prng = 0x9E37_79B9_7F4A_7C15u64;
+        for _ in 0..512 {
+            prng ^= prng << 13;
+            prng ^= prng >> 7;
+            prng ^= prng << 17;
+            pad.push(char::from(b'a' + (prng % 26) as u8));
+            let mut candidate = Checkpoint::new(0, 8192, 4096, 1, 1, chunks_map.clone());
+            candidate.in_progress_file = Some(super::InProgressFile {
+                path: pad.clone(),
+                total_size: 4096,
+                bytes_processed: 4096,
+                chunks_written: 1,
+            });
             let (_, encoded) = super::encode_checkpoint_envelope(&candidate).unwrap();
             if encoded.len() > chunk_cap - CHECKPOINT_ENVELOPE_HEADER_LEN
                 && encoded.len() <= chunk_cap

@@ -550,28 +550,49 @@ impl ArchiveReader {
                     ))
                 })?;
 
-            if !manifest.volume_committed_ends.is_empty() {
-                let committed_end = manifest
-                    .volume_committed_ends
-                    .get(usize::from(target_seq))
-                    .copied()
-                    .ok_or_else(|| {
-                        EraError::IntegrityError(format!(
-                            "Manifest missing committed_end for volume {target_seq}"
-                        ))
-                    })?;
-                if committed_end < era_volume::DATA_REGION_START
-                    || target_index_start < committed_end
-                {
-                    return Err(EraError::IntegrityError(format!(
-                        "Volume {target_seq} embedded index start {target_index_start} overlaps committed data end {committed_end}"
-                    )));
-                }
+            let committed_end = manifest
+                .volume_committed_ends
+                .get(usize::from(target_seq))
+                .copied()
+                .ok_or_else(|| {
+                    EraError::IntegrityError(format!(
+                        "Manifest missing committed_end for volume {target_seq}"
+                    ))
+                })?;
+            if committed_end < era_volume::DATA_REGION_START || target_index_start < committed_end {
+                return Err(EraError::IntegrityError(format!(
+                    "Volume {target_seq} embedded index start {target_index_start} overlaps committed data end {committed_end}"
+                )));
             }
+
+            let ckpt_off = target_footer.last_checkpoint_offset();
+            let auth_pre_catalog_end = if ckpt_off >= committed_end {
+                crate::checkpoint::authenticated_checkpoint_end(
+                    target_reader,
+                    &self.session,
+                    &self.volume_key,
+                    self.nonce_context,
+                    self.archive_id,
+                    self.epoch_id,
+                    committed_end,
+                    ckpt_off,
+                    target_footer.last_checkpoint_block_id(),
+                )
+                .await?
+            } else {
+                committed_end
+            };
+
             if source_footer.has_catalog_location() || target_footer.has_catalog_location() {
                 if !target_footer.has_catalog_location() {
                     return Err(EraError::IntegrityError(format!(
                         "Volume {target_seq} embedded index repair target footer is missing catalog location"
+                    )));
+                }
+                if target_footer.catalog_offset() != auth_pre_catalog_end {
+                    return Err(EraError::IntegrityError(format!(
+                        "Volume {target_seq} catalog_offset {} mismatches authenticated pre-catalog end {auth_pre_catalog_end}",
+                        target_footer.catalog_offset()
                     )));
                 }
                 let copy_multiplier: u64 = if target_reader.header().config().erasure.is_some() {
@@ -625,6 +646,11 @@ impl ArchiveReader {
                         }
                     }
                 }
+                if auth_catalog_span == 0 {
+                    return Err(EraError::IntegrityError(format!(
+                        "Volume {target_seq} embedded index repair has no authenticated catalog span"
+                    )));
+                }
                 let full_catalog_end = chain_end.max(
                     target_footer
                         .catalog_offset()
@@ -633,11 +659,23 @@ impl ArchiveReader {
                             EraError::IntegrityError("Target backup catalog end overflow".into())
                         })?,
                 );
-                if target_index_start < full_catalog_end {
+                let expected_index_start = target_footer
+                    .catalog_offset()
+                    .checked_add(auth_catalog_span)
+                    .ok_or_else(|| {
+                        EraError::IntegrityError("Expected index start overflow".into())
+                    })?;
+                if target_index_start < full_catalog_end
+                    || target_index_start != expected_index_start
+                {
                     return Err(EraError::IntegrityError(format!(
-                        "Volume {target_seq} embedded index start {target_index_start} overlaps full catalog end {full_catalog_end}"
+                        "Volume {target_seq} embedded index start {target_index_start} does not match anchored catalog end {expected_index_start} (chain end {full_catalog_end})"
                     )));
                 }
+            } else if target_index_start != auth_pre_catalog_end {
+                return Err(EraError::IntegrityError(format!(
+                    "Volume {target_seq} embedded index start {target_index_start} does not match authenticated pre-catalog end {auth_pre_catalog_end}"
+                )));
             }
 
             let mut target_page_offsets = Vec::with_capacity(page_block_spans.len());
