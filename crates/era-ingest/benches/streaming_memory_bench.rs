@@ -7,7 +7,7 @@
 //! Run with: cargo bench --bench streaming_memory_bench
 
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
-use era_ingest::{ChunkerConfig, StreamingChunker, StreamingChunkerZeroCopy};
+use era_ingest::{ChunkerConfig, StreamingChunker};
 use std::hint::black_box;
 use std::io::Cursor;
 use std::time::Duration;
@@ -49,33 +49,6 @@ fn bench_streaming_chunker_memory_overhead(c: &mut Criterion) {
                         let config = ChunkerConfig::default();
                         let reader = Cursor::new(data.clone());
                         let mut chunker = StreamingChunker::new(reader, config);
-
-                        let mut chunk_count = 0;
-                        let mut total_bytes = 0;
-
-                        while let Ok(Some(chunk)) = chunker.next_chunk().await {
-                            chunk_count += 1;
-                            total_bytes += chunk.data.len();
-                            black_box(&chunk);
-                        }
-
-                        black_box((chunk_count, total_bytes))
-                    })
-                })
-            },
-        );
-
-        // Benchmark ZERO-COPY implementation (ring buffer)
-        group.bench_with_input(
-            BenchmarkId::new("streaming_zerocopy", format!("{}MB", size_mb)),
-            &data,
-            |b, data| {
-                b.iter(|| {
-                    let rt = tokio::runtime::Runtime::new().unwrap();
-                    rt.block_on(async {
-                        let config = ChunkerConfig::default();
-                        let reader = Cursor::new(data.clone());
-                        let mut chunker = StreamingChunkerZeroCopy::new(reader, config);
 
                         let mut chunk_count = 0;
                         let mut total_bytes = 0;

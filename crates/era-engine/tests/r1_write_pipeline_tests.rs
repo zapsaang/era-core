@@ -291,7 +291,7 @@ async fn r1_09_r3_015_create_mode_resume_reuses_keys_and_preserves_committed_blo
 
     let mut written_chunks = HashMap::new();
     written_chunks.insert(file1_hash, loc0.clone());
-    let mut mgr = CheckpointManager::load_or_create(&archive_path).unwrap();
+    let mut mgr = CheckpointManager::new(&archive_path);
     *mgr.checkpoint_mut() = Checkpoint::new(
         0,
         vol_writer.current_size(),

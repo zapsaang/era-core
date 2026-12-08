@@ -1,8 +1,8 @@
 use async_trait::async_trait;
 use bytes::Bytes;
-use era_common::{ArchiveConfig, ArchiveId, BlockId, EncryptedMacroBlock, Result};
+use era_common::{ArchiveConfig, ArchiveId, BlockId, BlockType, EncryptedMacroBlock, Result};
 use era_storage::{LocalStorageBackend, StorageBackend, StorageMetadata};
-use era_volume::{MultiVolumeConfig, MultiVolumeWriter, SuperHeader, VolumeReader};
+use era_volume::{SuperHeader, VolumePool, VolumePoolConfig, VolumeReader};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -128,7 +128,7 @@ async fn test_atomicity_failure_recovery() {
     // Very small volume size
     let max_volume_size = 64 * 1024; // 64 KB
 
-    let config = MultiVolumeConfig::new(base_name, max_volume_size).unwrap();
+    let config = VolumePoolConfig::new(base_name, 1).with_max_size(max_volume_size);
 
     let header = SuperHeader::new(
         ArchiveId::new(),
@@ -149,7 +149,7 @@ async fn test_atomicity_failure_recovery() {
     )
     .unwrap();
 
-    let mut multi_writer = MultiVolumeWriter::create(&backend, config.clone(), header)
+    let mut pool = VolumePool::create(backend.clone(), config, header)
         .await
         .unwrap();
 
@@ -172,7 +172,7 @@ async fn test_atomicity_failure_recovery() {
         let mut b = block.clone();
         b.block_id = BlockId::new(i);
 
-        match multi_writer.write_block(&backend, &b).await {
+        match pool.write_canonical_block(&b, BlockType::Data).await {
             Ok(_) => {
                 last_successful_block = i;
             }
@@ -200,13 +200,13 @@ async fn test_atomicity_failure_recovery() {
         chunk_count: 1,
     };
 
-    let result = multi_writer.write_block(&backend, &b_retry).await;
+    let result = pool.write_canonical_block(&b_retry, BlockType::Data).await;
     assert!(
         result.is_ok(),
         "Retry should succeed after fixing backend issue"
     );
 
-    multi_writer.finalize().await.unwrap();
+    pool.finalize().await.unwrap();
 
     // 3. Verify sequences
     let vol1_path = temp_dir.path().join("failure_test.era.001");

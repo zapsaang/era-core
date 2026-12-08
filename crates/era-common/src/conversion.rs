@@ -149,7 +149,6 @@ impl From<VolumeConfig> for proto::VolumeConfig {
         Self {
             max_size: config.max_size,
             enable_padding: config.enable_padding,
-            naming_template: config.naming_template,
         }
     }
 }
@@ -161,7 +160,6 @@ impl TryFrom<proto::VolumeConfig> for VolumeConfig {
         let parsed = Self {
             max_size: proto.max_size,
             enable_padding: proto.enable_padding,
-            naming_template: proto.naming_template,
         };
         parsed
             .validate()
@@ -751,21 +749,21 @@ mod tests {
     fn archive_config_rejects_unknown_enum_discriminants_instead_of_downgrading() {
         let valid_proto = proto::ArchiveConfig::from(ArchiveConfig::default());
 
-        let mut bad_enc = valid_proto.clone();
+        let mut bad_enc = valid_proto;
         bad_enc.encryption.as_mut().unwrap().algorithm = 99;
         assert!(
             ArchiveConfig::try_from(bad_enc).is_err(),
             "unknown encryption algorithm must not silently downgrade to None"
         );
 
-        let mut bad_comp = valid_proto.clone();
+        let mut bad_comp = valid_proto;
         bad_comp.compression.as_mut().unwrap().algorithm = 99;
         assert!(
             ArchiveConfig::try_from(bad_comp).is_err(),
             "unknown compression algorithm must not silently downgrade to None"
         );
 
-        let mut bad_dist = valid_proto.clone();
+        let mut bad_dist = valid_proto;
         bad_dist.distribution.as_mut().unwrap().strategy = 99;
         assert!(
             ArchiveConfig::try_from(bad_dist).is_err(),
@@ -820,11 +818,11 @@ mod tests {
     fn archive_config_rejects_invalid_block_and_chunking_bounds() {
         let valid_proto = proto::ArchiveConfig::from(ArchiveConfig::default());
 
-        let mut zero_block = valid_proto.clone();
+        let mut zero_block = valid_proto;
         zero_block.block.as_mut().unwrap().target_size = 0;
         assert!(ArchiveConfig::try_from(zero_block).is_err());
 
-        let mut inverted_chunk = valid_proto.clone();
+        let mut inverted_chunk = valid_proto;
         let ch = inverted_chunk.chunking.as_mut().unwrap();
         ch.min_size = 65536;
         ch.avg_size = 4096;
@@ -839,7 +837,7 @@ mod tests {
     fn proto_conversion_rejects_invalid_encryption_volume_and_chunk_index_bounds() {
         let valid_proto = proto::ArchiveConfig::from(ArchiveConfig::default());
 
-        let mut none_enc = valid_proto.clone();
+        let mut none_enc = valid_proto;
         none_enc.encryption.as_mut().unwrap().algorithm =
             proto::encryption_config::Algorithm::None.into();
         assert!(
@@ -847,14 +845,14 @@ mod tests {
             "proto EncryptionAlgorithm::None must be rejected"
         );
 
-        let mut zero_kdf = valid_proto.clone();
+        let mut zero_kdf = valid_proto;
         zero_kdf.encryption.as_mut().unwrap().kdf_memory_cost = 0;
         assert!(
             ArchiveConfig::try_from(zero_kdf).is_err(),
             "proto kdf_memory_cost = 0 must be rejected"
         );
 
-        let mut excessive_kdf = valid_proto.clone();
+        let mut excessive_kdf = valid_proto;
         excessive_kdf.encryption.as_mut().unwrap().kdf_time_cost = u32::MAX;
         assert!(
             ArchiveConfig::try_from(excessive_kdf).is_err(),

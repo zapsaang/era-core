@@ -81,20 +81,6 @@ pub struct RecoveryStatus {
     pub bytes_written: u64,
 }
 
-/// Check if a volume has a checkpoint by reading its footer.
-///
-/// Reads only the 128-byte footer from the end of the file instead of
-/// opening a full `VolumeReader` (which parses the 4096-byte header and
-/// allocates reader state). This is the same lightweight pattern used by
-/// `CheckpointManager::exists()`.
-async fn volume_has_checkpoint(archive_path: &Path) -> Result<bool> {
-    Ok(
-        crate::checkpoint::CheckpointManager::find_checkpoint_volume(archive_path)
-            .await?
-            .is_some(),
-    )
-}
-
 /// Recovery manager for handling interrupted archive creation
 ///
 /// Unauthenticated inspection (`new()`) discovers whether a checkpoint exists on
@@ -201,9 +187,7 @@ impl RecoveryManager {
     pub async fn new(archive_path: &Path) -> Result<Self> {
         let vol0_path = era_volume::volume_path(archive_path, 0);
         let archive_path = vol0_path.as_path();
-        let has_ckpt = async_regular_file_exists(archive_path).await?
-            && volume_has_checkpoint(archive_path).await?;
-        let checkpoint_volume = if has_ckpt {
+        let checkpoint_volume = if async_regular_file_exists(archive_path).await? {
             CheckpointManager::find_checkpoint_volume(archive_path)
                 .await?
                 .map(|(path, _)| path)
@@ -371,7 +355,7 @@ impl RecoveryManager {
                 "Cleaning up checkpoint pointers for {:?}",
                 self.archive_path.display()
             );
-            CheckpointManager::load_or_create(&self.archive_path)?.delete()?;
+            CheckpointManager::new(&self.archive_path).delete()?;
         }
         Ok(())
     }
@@ -657,7 +641,7 @@ impl RecoverableWriter {
                     );
                     let archive_path_owned = archive_path.to_path_buf();
                     tokio::task::spawn_blocking(move || -> Result<()> {
-                        let old = CheckpointManager::load_or_create(&archive_path_owned)?;
+                        let old = CheckpointManager::new(&archive_path_owned);
                         old.delete()
                     })
                     .await

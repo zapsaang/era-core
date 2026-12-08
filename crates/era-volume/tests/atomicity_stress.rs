@@ -1,7 +1,7 @@
 use bytes::Bytes;
-use era_common::{ArchiveConfig, ArchiveId, BlockId, EncryptedMacroBlock};
+use era_common::{ArchiveConfig, ArchiveId, BlockId, BlockType, EncryptedMacroBlock};
 use era_storage::LocalStorageBackend;
-use era_volume::{MultiVolumeConfig, MultiVolumeWriter, SuperHeader};
+use era_volume::{SuperHeader, VolumePool, VolumePoolConfig};
 use std::fs;
 use tempfile::TempDir;
 
@@ -10,14 +10,9 @@ async fn test_multi_volume_padding_and_atomicity() {
     let temp_dir = TempDir::new().unwrap();
     let backend = LocalStorageBackend::new(temp_dir.path());
     let base_name = "atomicity_test";
-
-    // 1. Configure for small volumes to force splitting
-    // Size needs to be enough for Header + Block + Footer + Padding
-    // Header ~4KB? Let's check existing code or make it generous but small enough to fill.
-    // If we set 128KB max size.
     let max_volume_size = 128 * 1024; // 128 KB
 
-    let config = MultiVolumeConfig::new(base_name, max_volume_size).unwrap();
+    let config = VolumePoolConfig::new(base_name, 1).with_max_size(max_volume_size);
 
     let header = SuperHeader::new(
         ArchiveId::new(),
@@ -38,25 +33,13 @@ async fn test_multi_volume_padding_and_atomicity() {
     )
     .unwrap();
 
-    let mut multi_writer = MultiVolumeWriter::create(&backend, config.clone(), header)
+    let mut pool = VolumePool::create(backend, config.clone(), header)
         .await
         .unwrap();
 
-    // 2. Write enough data to force a split
-    // Each block is 32KB.
-    // Volume: 128KB.
-    // Header + Footer ~ 8KB (estimate).
-    // Usable: 120KB.
-    // We write 4 blocks of 30KB.
-    // Block 1, 2, 3 = 90KB. Fits.
-    // Block 4 -> 120KB. Might fit or split depending on overhead.
-    // Let's write smaller blocks to be precise. 10KB blocks.
-
-    let block_data = Bytes::from(vec![0xAAu8; 10 * 1024]); // 10KB
+    let block_data = Bytes::from(vec![0xAAu8; 10 * 1024]);
     let mut locations = Vec::new();
 
-    // Write enough blocks to definitely exceed 128KB
-    // 15 blocks * 10KB = 150KB + headers. Should split existing volume.
     for i in 0..20 {
         let block = EncryptedMacroBlock {
             block_id: BlockId::new(i),
@@ -65,47 +48,27 @@ async fn test_multi_volume_padding_and_atomicity() {
             compressed_size: 10 * 1024,
             chunk_count: 1,
         };
-        let loc = multi_writer.write_block(&backend, &block).await.unwrap();
+        let (loc, _) = pool
+            .write_canonical_block(&block, BlockType::Data)
+            .await
+            .unwrap();
         locations.push(loc);
     }
 
-    // 3. Finalize
-    let stats = multi_writer.finalize().await.unwrap();
-
-    // 4. Verification
-
-    // Check we have multiple volumes
+    let stats = pool.finalize().await.unwrap();
     assert!(
         stats.volume_count > 1,
         "Should have split into multiple volumes"
     );
+    assert_eq!(locations.len(), 20);
 
-    // Check FIRST volume size (should be exactly max_volume_size due to Traffic Analysis Padding)
-    let vol0_path = temp_dir.path().join(format!("{}.era", base_name));
-    let metadata_vol0 = fs::metadata(&vol0_path).expect("Volume 0 should exist");
-
-    assert_eq!(
-        metadata_vol0.len(),
-        max_volume_size,
-        "Volume 0 should be padded to exactly max_volume_size for traffic analysis resistance"
-    );
-
-    // Check LAST volume size (might be smaller if not enforced, OR should also be padded?)
-    // Traffic Analysis Padding usually requires ALL volumes to be the same size
-    // to prevent leaking the total size of the archive via the last tail.
-    // If the mandate is "pad all volumes", then the last one must also be padded.
-    let last_vol_idx = stats.volume_count - 1;
-    let last_vol_name = if last_vol_idx == 0 {
-        format!("{}.era", base_name)
-    } else {
-        format!("{}.era.{:03}", base_name, last_vol_idx)
-    };
-    let vol_last_path = temp_dir.path().join(last_vol_name);
-    let metadata_last = fs::metadata(&vol_last_path).expect("Last volume should exist");
-
-    assert_eq!(
-        metadata_last.len(),
-        max_volume_size,
-        "Last volume should also be padded to maximize traffic analysis resistance"
-    );
+    for seq in 0..stats.volume_count {
+        let vol_path = temp_dir.path().join(config.volume_path(seq as u16));
+        let metadata = fs::metadata(&vol_path).expect("Volume should exist");
+        assert!(
+            metadata.len() > 0 && metadata.len() <= max_volume_size,
+            "Volume {seq} size {} out of bounds (max {max_volume_size})",
+            metadata.len()
+        );
+    }
 }

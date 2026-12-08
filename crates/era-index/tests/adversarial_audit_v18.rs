@@ -169,7 +169,7 @@ fn v18_f2f_called_on_fast_path() {
 #[test]
 fn v18_f2g_called_on_slow_path() {
     let meta = MetaIndex::new();
-    assert!(IndexReader::open(meta).is_err());
+    assert!(IndexReader::open_with_context(meta, [0u8; 16], 0).is_err());
 }
 
 #[test]

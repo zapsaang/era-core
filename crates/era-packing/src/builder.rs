@@ -10,8 +10,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Builder for creating MacroBlocks from chunks
 pub struct MacroBlockBuilder {
-    /// Target block size (default 4MB)
-    target_size: usize,
     /// Compressor to use
     compressor: Box<dyn Compressor>,
     /// Encryption key
@@ -45,7 +43,6 @@ impl MacroBlockBuilder {
         compressor: Box<dyn Compressor>,
     ) -> Self {
         Self {
-            target_size: 4 * 1024 * 1024, // 4MB
             compressor,
             key,
             nonce_context,
@@ -54,12 +51,6 @@ impl MacroBlockBuilder {
             volume_index,
             next_block_id: AtomicU64::new(0),
         }
-    }
-
-    /// Set the target block size
-    pub fn with_target_size(mut self, size: usize) -> Self {
-        self.target_size = size;
-        self
     }
 
     /// Pack a single chunk into a MacroBlock
@@ -291,29 +282,6 @@ mod tests {
         assert_eq!(block.chunk_count, 1);
         // Compressed size should be much smaller for uniform data
         assert!(block.compressed_size < block.original_size);
-    }
-
-    #[test]
-    fn test_with_target_size() {
-        let key = test_key();
-        let compressor = Box::new(ZstdCompressor::default());
-        let builder = MacroBlockBuilder::new(
-            key,
-            TEST_NONCE_CONTEXT,
-            TEST_ARCHIVE_ID,
-            TEST_EPOCH_ID,
-            TEST_VOLUME_INDEX,
-            compressor,
-        )
-        .with_target_size(1024 * 1024); // 1MB
-
-        let chunk = UniqueChunk::new(
-            Bytes::from(vec![1u8; 100]),
-            ChunkHash::from_bytes([1u8; 32]),
-        );
-
-        let block = builder.pack_single(chunk).unwrap();
-        assert!(!block.data.is_empty());
     }
 
     #[test]

@@ -99,8 +99,6 @@ pub struct SessionBlockBuilder<'a> {
     session: &'a KeySession,
     /// The volume key for this volume
     volume_key: &'a VolumeKey,
-    /// Target block size (default 4MB)
-    target_size: usize,
     /// Compressor to use
     compressor: Box<dyn Compressor>,
     /// Nonce context (must be unique per archive, e.g., salt)
@@ -132,7 +130,6 @@ impl<'a> SessionBlockBuilder<'a> {
         Self {
             session,
             volume_key,
-            target_size: 4 * 1024 * 1024, // 4MB
             compressor,
             nonce_context,
             archive_id,
@@ -140,12 +137,6 @@ impl<'a> SessionBlockBuilder<'a> {
             volume_index,
             next_block_id: Cell::new(0),
         }
-    }
-
-    /// Set the target block size.
-    pub fn with_target_size(mut self, size: usize) -> Self {
-        self.target_size = size;
-        self
     }
 
     /// Set the starting block ID (for resuming from checkpoint).

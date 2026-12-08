@@ -316,8 +316,6 @@ pub struct VolumeConfig {
     pub max_size: u64,
     /// Enable random padding for side-channel protection
     pub enable_padding: bool,
-    /// Volume naming template
-    pub naming_template: String,
 }
 
 impl Default for VolumeConfig {
@@ -325,7 +323,6 @@ impl Default for VolumeConfig {
         Self {
             max_size: 1024 * 1024 * 1024, // 1GB
             enable_padding: true,
-            naming_template: "{archive_id}.vol{seq:03}.era".to_string(),
         }
     }
 }

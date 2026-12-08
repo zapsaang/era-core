@@ -69,7 +69,7 @@ async fn r1_08_5cc8340_stale_vol0_discovers_rotated_checkpoint_and_delete_clears
     )
     .await
     .unwrap();
-    let mut mgr0 = CheckpointManager::load_or_create(&vol0_path).unwrap();
+    let mut mgr0 = CheckpointManager::new(&vol0_path);
     *mgr0.checkpoint_mut() = Checkpoint::new(0, 4224, 1024, 1, 10, HashMap::new());
     mgr0.commit_to_volume(
         &mut w0,
@@ -92,7 +92,7 @@ async fn r1_08_5cc8340_stale_vol0_discovers_rotated_checkpoint_and_delete_clears
     )
     .await
     .unwrap();
-    let mut mgr1 = CheckpointManager::load_or_create(&vol1_path).unwrap();
+    let mut mgr1 = CheckpointManager::new(&vol1_path);
     *mgr1.checkpoint_mut() = Checkpoint::new(1, 4224, 8192, 5, 77, HashMap::new());
     mgr1.commit_to_volume(
         &mut w1,
@@ -171,7 +171,7 @@ async fn r1_08_r3_012_large_checkpoint_over_16mib_roundtrips() {
     )
     .await
     .unwrap();
-    let mut mgr = CheckpointManager::load_or_create(&full_path).unwrap();
+    let mut mgr = CheckpointManager::new(&full_path);
     *mgr.checkpoint_mut() = cp;
     let ckpt_offset = mgr
         .commit_to_volume(
@@ -251,7 +251,7 @@ async fn r1_08_r3_016_legacy_zero_block_id_and_zero_len_header_flood() {
     )
     .await
     .unwrap();
-    let mut mgr = CheckpointManager::load_or_create(&full_path).unwrap();
+    let mut mgr = CheckpointManager::new(&full_path);
     *mgr.checkpoint_mut() = Checkpoint::new(0, DATA_REGION_START, 512, 2, 9, HashMap::new());
     let ckpt_offset = mgr
         .commit_to_volume(
@@ -331,7 +331,7 @@ async fn r1_08_r3_016_legacy_zero_block_id_and_zero_len_header_flood() {
         .write_canonical_block(&pad_block, BlockType::Data)
         .await
         .unwrap();
-    let mut mgr2 = CheckpointManager::load_or_create(&zero_hdr_full).unwrap();
+    let mut mgr2 = CheckpointManager::new(&zero_hdr_full);
     *mgr2.checkpoint_mut() = Checkpoint::new(0, DATA_REGION_START + 64, 512, 2, 11, HashMap::new());
     let ckpt2_offset = mgr2
         .commit_to_volume(
@@ -452,7 +452,7 @@ async fn r1_08_r3_013_recovery_manager_open_loads_authenticated_checkpoint() {
     let mut writer = VolumeWriter::create(&backend, file_name, header)
         .await
         .unwrap();
-    let mut mgr = CheckpointManager::load_or_create(&full_path).unwrap();
+    let mut mgr = CheckpointManager::new(&full_path);
     mgr.mark_file_completed("done.bin").unwrap();
     mgr.update_stats(4096, 1);
     mgr.commit_to_volume(

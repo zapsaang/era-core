@@ -1253,13 +1253,11 @@ pub async fn repair_archive_with_providers(
                 break;
             }
         }
-        let stripe_lengths = crate::erasure_scan::reconcile_stripe_prefixes(
+        let stripe_lengths = crate::erasure_scan::reconcile_and_validate_prefixes(
             &prefix_copies,
             erasure_config.data_shards as usize,
-        );
-        if let Some(ref lengths) = stripe_lengths {
-            crate::erasure_scan::validate_stripe_lengths(lengths, MAX_SHARD_SIZE as u32)?;
-        }
+            MAX_SHARD_SIZE as u32,
+        )?;
 
         for shard_idx in 0..total_shards {
             let prefix_offset = offset;
@@ -1287,13 +1285,11 @@ pub async fn repair_archive_with_providers(
 
             // Determine authoritative shard length from reconciled stripe prefix for data shards
             let is_data_shard = shard_idx < erasure_config.data_shards as usize;
-            let authoritative_len: Option<u32> = if is_data_shard {
-                stripe_lengths
-                    .as_ref()
-                    .and_then(|sl| sl.get(shard_idx).copied())
-            } else {
-                None
-            };
+            let authoritative_len = crate::erasure_scan::authoritative_shard_len(
+                stripe_lengths.as_deref(),
+                shard_idx,
+                erasure_config.data_shards as usize,
+            );
 
             let header_bytes = match volume_reader
                 .read_raw(offset + header_prefix_len as u64, ShardHeader::SIZE)
@@ -1336,15 +1332,24 @@ pub async fn repair_archive_with_providers(
             } else if let Some(ref h) = shard_header {
                 // Parity shard (or data shard without consensus prefix): sanity-check length.
                 if h.length == 0 || h.length as u64 > MAX_SHARD_SIZE {
-                    if parity_bound > 0 && u64::from(parity_bound) <= MAX_SHARD_SIZE {
+                    if let Some((header_offset, _, next_offset)) =
+                        crate::erasure_scan::bounded_shard_fallback(
+                            offset,
+                            header_prefix_len,
+                            parity_bound,
+                            erasure_data_end,
+                            MAX_SHARD_SIZE as u32,
+                        )
+                    {
                         corrupted_indices.push(shard_idx);
                         stats.corrupted_shards_found += 1;
-                        let payload_end = shard_header_offset
-                            .checked_add(ShardHeader::SIZE as u64)
-                            .and_then(|o| o.checked_add(u64::from(parity_bound)));
-                        if payload_end.is_some_and(|end| end <= erasure_data_end) {
-                            shard_offsets[shard_idx] = Some(shard_header_offset);
-                        }
+                        shard_offsets[shard_idx] = Some(header_offset);
+                        max_len = max_len.max(parity_bound as usize);
+                        offset = next_offset;
+                        continue;
+                    } else if parity_bound > 0 && u64::from(parity_bound) <= MAX_SHARD_SIZE {
+                        corrupted_indices.push(shard_idx);
+                        stats.corrupted_shards_found += 1;
                         max_len = max_len.max(parity_bound as usize);
                         offset += header_prefix_len as u64
                             + ShardHeader::SIZE as u64
@@ -2308,47 +2313,24 @@ async fn repair_archive_matrix_with_providers(
         let mut any_frame_seen = false;
 
         // Pre-pass: collect all readable prefix copies for multi-copy reconciliation.
-        // We use header lengths for navigation so a corrupted prefix cannot cause drift.
-        let mut prefix_copies: Vec<Bytes> = Vec::with_capacity(total_shards);
-        let mut temp_offsets: Vec<u64> = volume_offsets.clone();
-        for shard_idx in 0..total_shards {
-            let vol_idx = geometry.volume_sequence(shard_idx, block_sequence)?;
-            let reader_idx_opt = geometry.reader_index(vol_idx);
-            if let Some(reader_idx) = reader_idx_opt {
-                let reader = &volume_readers[reader_idx];
-                let shard_offset = temp_offsets[reader_idx];
-                if shard_offset >= data_ends[reader_idx] {
-                    continue;
-                }
-                let Some((prefix_bytes, shard_header)) = read_matrix_shard_header(
-                    reader,
-                    shard_offset,
-                    data_ends[reader_idx],
-                    header_prefix_len,
-                )
-                .await
-                else {
-                    temp_offsets[reader_idx] = data_ends[reader_idx];
-                    continue;
-                };
-                if shard_header.length == 0 || u64::from(shard_header.length) > MAX_SHARD_SIZE {
-                    temp_offsets[reader_idx] = data_ends[reader_idx];
-                    continue;
-                }
-                prefix_copies.push(prefix_bytes);
-                temp_offsets[reader_idx] = shard_offset
-                    .saturating_add(header_prefix_len as u64)
-                    .saturating_add(ShardHeader::SIZE as u64)
-                    .saturating_add(u64::from(shard_header.length));
-            }
-        }
-        let stripe_lengths = crate::erasure_scan::reconcile_stripe_prefixes(
+        // We use header lengths (falling back to validated prefix steps on single-volume
+        // ShardHeader corruption) so a corrupted prefix/header cannot cause drift.
+        let prefix_copies = crate::erasure_scan::collect_matrix_stripe_prefixes(
+            &geometry,
+            &volume_readers,
+            &volume_offsets,
+            &data_ends,
+            block_sequence,
+            total_shards,
+            erasure_config.data_shards as usize,
+            MAX_SHARD_SIZE as u32,
+        )
+        .await?;
+        let stripe_lengths = crate::erasure_scan::reconcile_and_validate_prefixes(
             &prefix_copies,
             erasure_config.data_shards as usize,
-        );
-        if let Some(ref lengths) = stripe_lengths {
-            crate::erasure_scan::validate_stripe_lengths(lengths, MAX_SHARD_SIZE as u32)?;
-        }
+            MAX_SHARD_SIZE as u32,
+        )?;
 
         // Scan all shards across volumes using matrix distribution
         for (shard_idx, prefix_slot) in shard_prefix_info.iter_mut().enumerate().take(total_shards)
@@ -2361,13 +2343,11 @@ async fn repair_archive_matrix_with_providers(
                 let shard_offset = volume_offsets[reader_idx];
 
                 let is_data_shard = shard_idx < erasure_config.data_shards as usize;
-                let authoritative_len: Option<u32> = if is_data_shard {
-                    stripe_lengths
-                        .as_ref()
-                        .and_then(|sl| sl.get(shard_idx).copied())
-                } else {
-                    None
-                };
+                let authoritative_len = crate::erasure_scan::authoritative_shard_len(
+                    stripe_lengths.as_deref(),
+                    shard_idx,
+                    erasure_config.data_shards as usize,
+                );
                 let parity_bound =
                     crate::erasure_scan::parity_bound_from_lengths(stripe_lengths.as_deref())
                         .unwrap_or(0);
@@ -2382,14 +2362,15 @@ async fn repair_archive_matrix_with_providers(
                 else {
                     corrupted_indices.push(shard_idx);
                     stats.corrupted_shards_found += 1;
-                    let header_offset = shard_offset.saturating_add(header_prefix_len as u64);
-                    let payload_offset = header_offset.saturating_add(ShardHeader::SIZE as u64);
                     let expected_len = authoritative_len.unwrap_or(parity_bound);
-                    if expected_len > 0
-                        && u64::from(expected_len) <= MAX_SHARD_SIZE
-                        && payload_offset
-                            .checked_add(u64::from(expected_len))
-                            .is_some_and(|end| end <= data_ends[reader_idx])
+                    if let Some((header_offset, _, next_offset)) =
+                        crate::erasure_scan::bounded_shard_fallback(
+                            shard_offset,
+                            header_prefix_len,
+                            expected_len,
+                            data_ends[reader_idx],
+                            MAX_SHARD_SIZE as u32,
+                        )
                     {
                         any_frame_seen = true;
                         shard_locations.push((shard_idx, reader_idx, header_offset));
@@ -2399,8 +2380,7 @@ async fn repair_archive_matrix_with_providers(
                             }
                         }
                         max_len = max_len.max(expected_len as usize);
-                        volume_offsets[reader_idx] =
-                            payload_offset.saturating_add(u64::from(expected_len));
+                        volume_offsets[reader_idx] = next_offset;
                     } else {
                         volume_offsets[reader_idx] = data_ends[reader_idx];
                     }
@@ -2425,16 +2405,26 @@ async fn repair_archive_matrix_with_providers(
                     let h = &shard_header;
                     // Parity shard: use header length, sanity-bounded by max stripe length
                     if h.length == 0 || h.length as u64 > MAX_SHARD_SIZE {
-                        if parity_bound > 0 && u64::from(parity_bound) <= MAX_SHARD_SIZE {
+                        if let Some((fb_header_offset, _, next_offset)) =
+                            crate::erasure_scan::bounded_shard_fallback(
+                                shard_offset,
+                                header_prefix_len,
+                                parity_bound,
+                                data_ends[reader_idx],
+                                MAX_SHARD_SIZE as u32,
+                            )
+                        {
                             corrupted_indices.push(shard_idx);
                             stats.corrupted_shards_found += 1;
-                            if u64::from(parity_bound) <= data_ends[reader_idx] - payload_offset {
-                                shard_locations.push((shard_idx, reader_idx, header_offset));
-                            }
+                            shard_locations.push((shard_idx, reader_idx, fb_header_offset));
                             max_len = max_len.max(parity_bound as usize);
-                            volume_offsets[reader_idx] = payload_offset
-                                .saturating_add(u64::from(parity_bound))
-                                .min(data_ends[reader_idx]);
+                            volume_offsets[reader_idx] = next_offset;
+                            continue;
+                        } else if parity_bound > 0 && u64::from(parity_bound) <= MAX_SHARD_SIZE {
+                            corrupted_indices.push(shard_idx);
+                            stats.corrupted_shards_found += 1;
+                            max_len = max_len.max(parity_bound as usize);
+                            volume_offsets[reader_idx] = data_ends[reader_idx];
                             continue;
                         }
                         if !options.continue_on_error {

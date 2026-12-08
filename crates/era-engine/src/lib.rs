@@ -26,7 +26,6 @@
 //! The chunk index is internal. For production workloads with
 //! incremental backups, use era_index::v2 APIs directly.
 
-pub mod async_pipeline;
 pub mod auth;
 mod block_iter;
 mod checkpoint;
@@ -36,7 +35,6 @@ mod encryption_context;
 mod erasure_scan;
 mod erasure_stage;
 mod index_stage;
-pub mod metrics_collector;
 mod packing_stage;
 mod reader;
 mod recovery;
@@ -50,9 +48,6 @@ mod volume_stage;
 mod write_pipeline;
 mod writer;
 
-pub use async_pipeline::{
-    ChunkPipeline, PipelineConfig, PipelineReceiver, PipelineSender, ProcessedChunk,
-};
 pub use block_iter::{
     BlockIterStats, BlockIterator, DecodedBlock, ErasureBlockIterator,
     MultiVolumeSessionBlockIterator, SessionBlockIterator, SessionErasureBlockIterator,

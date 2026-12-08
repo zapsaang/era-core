@@ -1,7 +1,7 @@
 use bytes::Bytes;
-use era_common::{ArchiveConfig, ArchiveId, BlockId, EncryptedMacroBlock};
+use era_common::{ArchiveConfig, ArchiveId, BlockId, BlockType, EncryptedMacroBlock};
 use era_storage::LocalStorageBackend;
-use era_volume::{MultiVolumeConfig, MultiVolumeWriter, RecipientSlot, SuperHeader};
+use era_volume::{RecipientSlot, SuperHeader, VolumePool, VolumePoolConfig, VolumeReader};
 use std::time::Instant;
 use tempfile::tempdir;
 
@@ -13,7 +13,7 @@ async fn test_rotation_latency_under_load() {
     // Set a very small volume size to force frequent rotations
     // 64KB volume size
     let max_vol_size = 64 * 1024;
-    let config = MultiVolumeConfig::new(&base_path, max_vol_size).unwrap();
+    let config = VolumePoolConfig::new(&base_path, 1).with_max_size(max_vol_size);
     let backend = LocalStorageBackend::new(dir.path());
 
     // Construct SuperHeader
@@ -40,18 +40,14 @@ async fn test_rotation_latency_under_load() {
     )
     .unwrap();
 
-    let mut writer = MultiVolumeWriter::create(&backend, config, template_header)
+    let mut pool = VolumePool::create(backend.clone(), config.clone(), template_header)
         .await
         .expect("Failed to create writer");
 
     let block_size = ((era_volume::MIN_VOLUME_SIZE / 32) as usize).max(4096);
     let dummy_data = Bytes::from(vec![0u8; block_size]);
 
-    println!("Benchmarking rotation latency...");
-
     let mut max_latency_us = 0;
-    let mut total_latency_us = 0;
-
     let mut locations = Vec::with_capacity(100);
     for i in 0..100 {
         let block = EncryptedMacroBlock {
@@ -63,8 +59,8 @@ async fn test_rotation_latency_under_load() {
         };
 
         let start = Instant::now();
-        let loc = writer
-            .write_block(&backend, &block)
+        let (loc, _) = pool
+            .write_canonical_block(&block, BlockType::Data)
             .await
             .expect("Failed to append block");
         let duration = start.elapsed();
@@ -72,29 +68,33 @@ async fn test_rotation_latency_under_load() {
 
         let latency_us = duration.as_micros();
         max_latency_us = max_latency_us.max(latency_us);
-        total_latency_us += latency_us;
     }
 
-    let stats = writer.finalize().await.expect("Failed to finalize");
+    let stats = pool.finalize().await.expect("Failed to finalize");
     assert!(
         stats.volume_count > 1,
         "100x4KB blocks in 64KB volumes must span multiple volumes"
     );
 
-    let first_vol = era_volume::volume_path(&base_path, 0);
-    let reader = era_volume::MultiVolumeReader::open(&backend, &first_vol)
-        .await
-        .expect("Failed to open multi-volume reader");
+    let mut readers = Vec::with_capacity(stats.volume_count);
+    for seq in 0..stats.volume_count {
+        let vol_path = config.volume_path(seq as u16);
+        let reader = VolumeReader::open(&backend, &vol_path)
+            .await
+            .expect("Failed to open volume reader");
+        readers.push(reader);
+    }
     for loc in &locations {
+        let reader = readers
+            .iter()
+            .find(|r| r.header().volume_id() == loc.volume_id)
+            .expect("matching volume reader for block location");
         let read_back = reader
             .read_block(loc)
             .await
             .expect("Failed to read written block after rotation");
         assert_eq!(read_back.data.as_ref(), dummy_data.as_ref());
     }
-
-    println!("Max Latency: {} us", max_latency_us);
-    println!("Avg Latency: {} us", total_latency_us / 100);
 
     // Bounded latency guard generous enough for shared CI runners
     assert!(

@@ -247,6 +247,10 @@ impl CheckpointManager {
     }
 
     /// Create a new checkpoint manager (does NOT create sidecar file)
+    #[deprecated(
+        since = "2.2.0",
+        note = "Sidecar HMAC checkpoints were removed; use CheckpointManager::new() and commit_to_volume()"
+    )]
     pub fn with_hmac_key(archive_path: impl AsRef<Path>, _hmac_key: [u8; 32]) -> Self {
         // HMAC key is ignored in new implementation (checkpoints are encrypted blocks)
         Self {
@@ -261,6 +265,10 @@ impl CheckpointManager {
     /// **MIGRATION WARNING:** Old sidecar checkpoints are NOT loaded.
     /// This returns a fresh checkpoint. Full checkpoint recovery requires
     /// `read_checkpoint()` with crypto params (VolumeReader + KeySession).
+    #[deprecated(
+        since = "2.2.0",
+        note = "Does not load checkpoints from volume; use CheckpointManager::new() and read_checkpoint()"
+    )]
     pub fn load_or_create(archive_path: impl AsRef<Path>) -> Result<Self> {
         Ok(Self {
             checkpoint: Checkpoint::new(0, 0, 0, 0, 0, HashMap::new()),
@@ -270,6 +278,11 @@ impl CheckpointManager {
     }
 
     /// Load or create with HMAC key (backward compatibility)
+    #[deprecated(
+        since = "2.2.0",
+        note = "Does not load checkpoints from volume; use CheckpointManager::new() and read_checkpoint()"
+    )]
+    #[allow(deprecated)]
     pub fn load_or_create_with_key(
         archive_path: impl AsRef<Path>,
         _hmac_key: Option<[u8; 32]>,
@@ -717,6 +730,10 @@ impl CheckpointManager {
     ///
     /// **DEPRECATED:** This method is deprecated and does nothing in v2.2+.
     /// Use `commit_to_volume()` instead to write checkpoints as typed blocks.
+    #[deprecated(
+        since = "2.2.0",
+        note = "No-op stub; use commit_to_volume() for durable checkpoint persistence"
+    )]
     pub fn commit(&self) -> Result<()> {
         tracing::warn!(
             "CheckpointManager::commit() is deprecated - checkpoints are now written via commit_to_volume()"
@@ -735,6 +752,10 @@ impl CheckpointManager {
     /// **DEPRECATED:** This is a no-op. The backward-compat API cannot perform
     /// volume-based persistence without `VolumeWriter`/`KeySession`/`VolumeKey`.
     /// Real persistence is via `commit_to_volume()`.
+    #[deprecated(
+        since = "2.2.0",
+        note = "No-op stub; use commit_to_volume() for durable checkpoint persistence"
+    )]
     pub fn sync(&mut self) -> Result<()> {
         // No-op: volume I/O requires crypto context not available here
         Ok(())
@@ -827,6 +848,10 @@ impl CheckpointManager {
     ///
     /// **DEPRECATED:** Checkpoints are now written via commit_to_volume().
     /// This method exists for backward compatibility with tests.
+    #[deprecated(
+        since = "2.2.0",
+        note = "No-op stub; use commit_to_volume() for durable checkpoint persistence"
+    )]
     pub fn save(&self) -> Result<()> {
         tracing::warn!("CheckpointManager::save() is deprecated - use commit_to_volume() instead");
         Ok(())
@@ -1973,6 +1998,7 @@ mod tests {
         assert_eq!(checkpoint.total_files_processed, 11);
     }
 
+    #[allow(deprecated)]
     #[tokio::test]
     async fn test_checkpoint_manager_api() {
         let manager = CheckpointManager::with_hmac_key("/tmp/test.era", [0u8; 32]);

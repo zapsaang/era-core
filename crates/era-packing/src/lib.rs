@@ -47,7 +47,10 @@ pub use block_codec::{
 pub use builder::MacroBlockBuilder;
 pub use erasure_builder::ErasureBlockBuilder;
 pub use erasure_unpacker::ErasureBlockUnpacker;
-pub use packed_chunk::{pack_files, unpack_file, PackedChunk, PackedEntry, PackedHeader};
+pub use packed_chunk::{
+    pack_files, unpack_file, PackedChunk, PackedEntry, PackedHeader, PACKED_ENTRY_SIZE,
+    PACKED_HEADER_SIZE,
+};
 pub use resilient_aead::{AeadRecoveryResult, ResilientBlockUnpacker};
 pub use session_builder::{PreparedMacroBlock, SessionBlockBuilder, SessionBlockUnpacker};
 pub use session_erasure_builder::{SessionErasureBlockBuilder, SessionErasureBlockUnpacker};

@@ -228,18 +228,14 @@ impl ErasureCoder {
                 max_len, MAX_RS_SHARD_SIZE
             )));
         }
-        // Round up to multiple of 2 (required by reed-solomon-simd)
+        // Round up to multiple of 2 (required by reed-solomon-simd).
+        // Compile-time guarantee: even MAX_RS_SHARD_SIZE implies aligned <= MAX_RS_SHARD_SIZE.
+        const _: () = assert!(MAX_RS_SHARD_SIZE.is_multiple_of(2));
         let shard_size = if max_len == 0 {
             2
         } else {
             max_len.saturating_add(1) & !1
         };
-        if shard_size > MAX_RS_SHARD_SIZE {
-            return Err(EraError::ErasureError(format!(
-                "Aligned shard length {} exceeds maximum {}",
-                shard_size, MAX_RS_SHARD_SIZE
-            )));
-        }
 
         // 2. Prepare data shards (pad to consistent size)
         let mut data_shards = Vec::with_capacity(self.config.data_shards);

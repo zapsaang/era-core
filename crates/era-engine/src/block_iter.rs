@@ -1382,59 +1382,37 @@ impl<'a, R: era_storage::StorageReader> BlockIterator for SessionErasureBlockIte
         // Pre-pass: collect all readable prefix copies for multi-copy reconciliation.
         // We use header lengths (falling back to validated prefix steps on single-volume
         // ShardHeader corruption) so a corrupted prefix/header cannot cause drift.
-        let mut prefix_copies: Vec<Bytes> = Vec::with_capacity(stripe_size);
-        let mut temp_offsets: Vec<u64> = self.current_offsets.clone();
-        for shard_idx in 0..stripe_size {
-            let vol_idx = match self
-                .geometry
-                .volume_sequence(shard_idx, self.current_stripe_index as u64)
-            {
-                Ok(v) => v,
-                Err(e) => {
-                    self.geometry.finish();
-                    self.stats.blocks_failed += 1;
-                    return Some(Err(e));
-                }
-            };
-
-            let reader_idx_opt = self.geometry.reader_index(vol_idx);
-            if let Some(idx) = reader_idx_opt {
-                let reader = &self.volume_readers[idx];
-
-                if temp_offsets[idx] >= self.data_ends[idx] {
-                    continue;
-                }
-
-                let shard_start = temp_offsets[idx];
-                if let Some((prefix_bytes, next_offset)) = crate::erasure_scan::probe_prefix_step(
-                    reader,
-                    shard_start,
-                    self.data_ends[idx],
-                    shard_idx,
-                    (self.geometry.generation_width() == 1).then_some(stripe_size),
-                    data_shards,
-                    MAX_SHARD_SIZE,
-                )
-                .await
-                {
-                    prefix_copies.push(prefix_bytes);
-                    temp_offsets[idx] = next_offset;
-                } else {
-                    temp_offsets[idx] = self.data_ends[idx];
-                    continue;
-                }
+        let prefix_copies = match crate::erasure_scan::collect_matrix_stripe_prefixes(
+            &self.geometry,
+            self.volume_readers,
+            &self.current_offsets,
+            &self.data_ends,
+            self.current_stripe_index as u64,
+            stripe_size,
+            data_shards,
+            MAX_SHARD_SIZE,
+        )
+        .await
+        {
+            Ok(copies) => copies,
+            Err(e) => {
+                self.geometry.finish();
+                self.stats.blocks_failed += 1;
+                return Some(Err(e));
             }
-        }
-        let stripe_lengths =
-            crate::erasure_scan::reconcile_stripe_prefixes(&prefix_copies, data_shards);
-        if let Some(ref lengths) = stripe_lengths {
-            if let Err(err) = crate::erasure_scan::validate_stripe_lengths(lengths, MAX_SHARD_SIZE)
-            {
+        };
+        let stripe_lengths = match crate::erasure_scan::reconcile_and_validate_prefixes(
+            &prefix_copies,
+            data_shards,
+            MAX_SHARD_SIZE,
+        ) {
+            Ok(lengths) => lengths,
+            Err(err) => {
                 self.geometry.finish();
                 self.stats.blocks_failed += 1;
                 return Some(Err(err));
             }
-        }
+        };
 
         for shard_idx in 0..stripe_size {
             let vol_idx = match self
@@ -1459,13 +1437,11 @@ impl<'a, R: era_storage::StorageReader> BlockIterator for SessionErasureBlockIte
 
                 let shard_start = self.current_offsets[idx];
                 let is_data_shard = shard_idx < data_shards;
-                let authoritative_len: Option<u32> = if is_data_shard {
-                    stripe_lengths
-                        .as_ref()
-                        .and_then(|sl| sl.get(shard_idx).copied())
-                } else {
-                    None
-                };
+                let authoritative_len = crate::erasure_scan::authoritative_shard_len(
+                    stripe_lengths.as_deref(),
+                    shard_idx,
+                    data_shards,
+                );
 
                 let parity_bound =
                     crate::erasure_scan::parity_bound_from_lengths(stripe_lengths.as_deref());
@@ -1481,22 +1457,20 @@ impl<'a, R: era_storage::StorageReader> BlockIterator for SessionErasureBlockIte
                     self.stats.corrupted_shards += 1;
                     corrupted_header_or_io += 1;
                     let fallback_len = authoritative_len.or(parity_bound).unwrap_or(0);
-                    let payload_offset = shard_start
-                        .saturating_add(header_prefix_len_u64)
-                        .saturating_add(ShardHeader::SIZE as u64);
-                    if fallback_len > 0
-                        && fallback_len <= MAX_SHARD_SIZE
-                        && u64::from(fallback_len)
-                            <= self.data_ends[idx].saturating_sub(payload_offset)
-                    {
+                    if let Some((_, _, next_offset)) = crate::erasure_scan::bounded_shard_fallback(
+                        shard_start,
+                        header_prefix_len,
+                        fallback_len,
+                        self.data_ends[idx],
+                        MAX_SHARD_SIZE,
+                    ) {
                         if is_data_shard {
                             if let Some(slot) = data_lengths.get_mut(shard_idx) {
                                 *slot = Some(fallback_len);
                             }
                         }
                         max_len = max_len.max(fallback_len as usize);
-                        self.current_offsets[idx] =
-                            payload_offset.saturating_add(u64::from(fallback_len));
+                        self.current_offsets[idx] = next_offset;
                     } else {
                         self.current_offsets[idx] = self.data_ends[idx];
                     }

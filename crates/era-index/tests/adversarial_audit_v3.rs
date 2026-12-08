@@ -70,7 +70,7 @@ fn test_h2_reader_recovery_not_zero_copy() {
     let bloom = bloomfilter::Bloom::<ChunkHash>::new_for_fp_rate(128, 0.01).unwrap();
     meta.set_bloom_filter(era_index::serialize_bloom(&bloom).unwrap())
         .unwrap();
-    let reader = era_index::IndexReader::open(meta).unwrap();
+    let reader = era_index::IndexReader::open_with_context(meta, [0u8; 16], 0).unwrap();
     assert_eq!(reader.meta_page_count(), 0);
 }
 

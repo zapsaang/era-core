@@ -48,12 +48,6 @@ impl ErasureBlockBuilder {
         })
     }
 
-    /// Set the target block size
-    pub fn with_target_size(mut self, size: usize) -> Self {
-        self.inner = self.inner.with_target_size(size);
-        self
-    }
-
     /// Pack a single chunk into an erasure-coded block
     pub fn pack_single(&self, chunk: UniqueChunk) -> Result<ErasureShardedBlock> {
         // First, create the encrypted block

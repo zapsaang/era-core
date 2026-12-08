@@ -9,7 +9,7 @@
 //! infallible config constructors and the streaming chunkers never panic, and
 //! fallible entry points surface `EraError` instead.
 
-use era_ingest::{Chunker, ChunkerConfig, FileReader, StreamingChunker, StreamingChunkerZeroCopy};
+use era_ingest::{Chunker, ChunkerConfig, FileReader, StreamingChunker};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 /// Ordering-invalid configuration built through the public fields (no panic yet).
@@ -83,25 +83,6 @@ async fn streaming_chunker_invalid_config_returns_err() {
     assert!(
         result.is_err(),
         "StreamingChunker::next_chunk must return Err for an invalid config, got {result:?}"
-    );
-}
-
-#[tokio::test]
-async fn streaming_chunker_zero_copy_invalid_config_returns_err() {
-    let data = vec![0x5Au8; 8192];
-    let handle = tokio::spawn(async move {
-        let mut chunker =
-            StreamingChunkerZeroCopy::new(std::io::Cursor::new(data), inverted_config());
-        chunker.next_chunk().await.map(|chunk| chunk.is_some())
-    });
-
-    let joined = handle
-        .await
-        .expect("StreamingChunkerZeroCopy must not panic on an invalid config");
-    let result = joined;
-    assert!(
-        result.is_err(),
-        "StreamingChunkerZeroCopy::next_chunk must return Err for an invalid config, got {result:?}"
     );
 }
 

@@ -187,6 +187,89 @@ pub(crate) fn validate_stripe_lengths(lengths: &[u32], max_shard_size: u32) -> R
     Ok(())
 }
 
+pub(crate) fn reconcile_and_validate_prefixes(
+    prefix_copies: &[Bytes],
+    data_shards: usize,
+    max_shard_size: u32,
+) -> Result<Option<Vec<u32>>> {
+    let stripe_lengths = reconcile_stripe_prefixes(prefix_copies, data_shards);
+    if let Some(ref lengths) = stripe_lengths {
+        validate_stripe_lengths(lengths, max_shard_size)?;
+    }
+    Ok(stripe_lengths)
+}
+
+pub(crate) fn authoritative_shard_len(
+    stripe_lengths: Option<&[u32]>,
+    shard_idx: usize,
+    data_shards: usize,
+) -> Option<u32> {
+    (shard_idx < data_shards)
+        .then(|| stripe_lengths.and_then(|lengths| lengths.get(shard_idx).copied()))
+        .flatten()
+}
+
+pub(crate) fn bounded_shard_fallback(
+    shard_start: u64,
+    prefix_len: usize,
+    fallback_len: u32,
+    data_end: u64,
+    max_shard_size: u32,
+) -> Option<(u64, u64, u64)> {
+    if fallback_len == 0 || fallback_len > max_shard_size {
+        return None;
+    }
+    let prefix_u64 = u64::try_from(prefix_len).ok()?;
+    let header_offset = shard_start.checked_add(prefix_u64)?;
+    let payload_offset = header_offset.checked_add(ShardHeader::SIZE as u64)?;
+    let next_offset = payload_offset.checked_add(u64::from(fallback_len))?;
+    (next_offset <= data_end).then_some((header_offset, payload_offset, next_offset))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn collect_matrix_stripe_prefixes<R: era_storage::StorageReader>(
+    geometry: &MatrixScanGeometry,
+    volume_readers: &[VolumeReader<R>],
+    current_offsets: &[u64],
+    data_ends: &[u64],
+    global_stripe: u64,
+    total_shards: usize,
+    data_shards: usize,
+    max_shard_size: u32,
+) -> Result<Vec<Bytes>> {
+    let mut prefix_copies = Vec::with_capacity(total_shards);
+    let mut temp_offsets = current_offsets.to_vec();
+    let adjacent_total_shards = (geometry.generation_width() == 1).then_some(total_shards);
+    for shard_idx in 0..total_shards {
+        let vol_idx = geometry.volume_sequence(shard_idx, global_stripe)?;
+        let Some(idx) = geometry.reader_index(vol_idx) else {
+            continue;
+        };
+        let reader = &volume_readers[idx];
+        let shard_start = temp_offsets[idx];
+        if shard_start >= data_ends[idx] {
+            continue;
+        }
+        if let Some((prefix_bytes, next_offset)) = probe_prefix_step(
+            reader,
+            shard_start,
+            data_ends[idx],
+            shard_idx,
+            adjacent_total_shards,
+            data_shards,
+            max_shard_size,
+        )
+        .await
+        {
+            prefix_copies.push(prefix_bytes);
+            temp_offsets[idx] = next_offset;
+        } else {
+            temp_offsets[idx] = data_ends[idx];
+        }
+    }
+    Ok(prefix_copies)
+}
+
 pub(crate) async fn probe_prefix_step<R: era_storage::StorageReader>(
     reader: &VolumeReader<R>,
     offset: u64,
@@ -628,6 +711,38 @@ mod tests {
             erasure_data_end(&reader),
             era_volume::DATA_REGION_START + 16,
             "unfinalized volume erasure_data_end must still clamp at last_checkpoint_offset"
+        );
+    }
+
+    #[test]
+    fn test_reconcile_and_validate_prefixes_rejects_oversized_reconciled_length() {
+        let oversized = Bytes::from(vec![0xff, 0xff, 0xff, 0x0f, 10, 0, 0, 0]);
+        let err = reconcile_and_validate_prefixes(&[oversized.clone(), oversized], 2, 1024)
+            .expect_err("reconciled oversized shard length must fail validation");
+        assert!(matches!(err, EraError::ShardTooLarge { .. }));
+    }
+
+    #[test]
+    fn test_authoritative_shard_len_only_applies_to_data_shards() {
+        let lengths = [128u32, 256u32];
+        assert_eq!(authoritative_shard_len(Some(&lengths), 0, 2), Some(128));
+        assert_eq!(authoritative_shard_len(Some(&lengths), 1, 2), Some(256));
+        assert_eq!(authoritative_shard_len(Some(&lengths), 2, 2), None);
+        assert_eq!(authoritative_shard_len(None, 0, 2), None);
+    }
+
+    #[test]
+    fn test_bounded_shard_fallback_checks_zero_max_and_data_end() {
+        let header_size = ShardHeader::SIZE as u64;
+        assert_eq!(
+            bounded_shard_fallback(100, 8, 64, 100 + 8 + header_size + 64, 1024),
+            Some((108, 108 + header_size, 108 + header_size + 64))
+        );
+        assert_eq!(bounded_shard_fallback(100, 8, 0, 1000, 1024), None);
+        assert_eq!(bounded_shard_fallback(100, 8, 1025, 2000, 1024), None);
+        assert_eq!(
+            bounded_shard_fallback(100, 8, 65, 100 + 8 + header_size + 64, 1024),
+            None
         );
     }
 }

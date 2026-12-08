@@ -110,9 +110,6 @@ anyhow = "1.0.102"
 # Time handling
 time = { version = "0.3.47", features = ["serde", "formatting", "parsing"] }
 
-# Metrics and observability
-metrics = "0.24.3"
-
 # Configuration
 toml = "1.0.6"
 

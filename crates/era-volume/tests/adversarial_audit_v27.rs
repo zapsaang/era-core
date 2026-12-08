@@ -28,10 +28,9 @@ use era_common::{
 };
 use era_storage::{LocalStorageBackend, StorageBackend, StorageReader};
 use era_volume::{
-    AccessPolicy, EncryptedVolumeKey, Footer, KeyWrapAlgorithm, MultiVolumeConfig,
-    MultiVolumeReader, MultiVolumeWriter, RecipientSlot, RecipientType, SuperHeader, VolumePool,
-    VolumePoolConfig, VolumeReader, VolumeWriter, BACKUP_FOOTER_GAP, DATA_REGION_START,
-    FOOTER_SIZE, HEADER_SIZE, HEADER_VERSION, MAX_RECIPIENTS, MAX_SHARD_SIZE,
+    AccessPolicy, EncryptedVolumeKey, Footer, KeyWrapAlgorithm, RecipientSlot, RecipientType,
+    SuperHeader, VolumePool, VolumePoolConfig, VolumeReader, VolumeWriter, BACKUP_FOOTER_GAP,
+    DATA_REGION_START, FOOTER_SIZE, HEADER_SIZE, HEADER_VERSION, MAX_RECIPIENTS, MAX_SHARD_SIZE,
 };
 use std::path::Path;
 use tempfile::TempDir;
@@ -130,9 +129,8 @@ fn test_v27_02_footer_version_zero_rejected() {
 // V27-03: remaining_space uses HEADER_SIZE constant
 // ═══════════════════════════════════════════════════════════════════════════
 
-/// V27-03: MultiVolumeWriter::remaining_space() reserves FOOTER_SIZE + HEADER_SIZE
-/// (not a magic 4096). Verify that would_fit correctly accounts for the full
-/// reservation by writing blocks up to the limit.
+/// V27-03: VolumePool::finalize reserves BACKUP_HEADER_FOOTER_RESERVED around data.
+/// Verify blocks that leave headroom for backup header + footer succeed cleanly.
 #[tokio::test]
 async fn test_v27_03_remaining_space_uses_header_size_constant() {
     let temp_dir = TempDir::new().unwrap();
@@ -142,27 +140,21 @@ async fn test_v27_03_remaining_space_uses_header_size_constant() {
     let reserved = FOOTER_SIZE as u64 + HEADER_SIZE as u64; // 4224
     let data_start = DATA_REGION_START; // 4224
 
-    // Volume must have at least data_start + reserved + 1 byte to hold any data
-    let volume_size = data_start + reserved + 1024;
-    let config =
-        MultiVolumeConfig::new(temp_dir.path().join("test").to_str().unwrap(), volume_size)
-            .unwrap();
+    let volume_size = data_start + reserved + 16 * 1024;
+    let config = VolumePoolConfig::new(temp_dir.path().join("test"), 1).with_max_size(volume_size);
 
-    let mut writer = MultiVolumeWriter::create(&backend, config, header)
-        .await
-        .unwrap();
+    let mut pool = VolumePool::create(backend, config, header).await.unwrap();
 
-    // A block that uses nearly all available space should succeed
-    let available = volume_size - data_start - reserved - era_common::BlockHeader::SIZE as u64;
+    let available = volume_size - data_start - reserved - era_common::BlockHeader::SIZE as u64 - 64;
     let block = test_block(0, available as usize);
-    let result = writer.write_block(&backend, &block).await;
+    let result = pool.write_canonical_block(&block, BlockType::Data).await;
     assert!(
         result.is_ok(),
         "Block fitting within remaining space should succeed: {:?}",
         result.err()
     );
 
-    writer.finalize().await.unwrap();
+    pool.finalize().await.unwrap();
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -231,37 +223,26 @@ fn test_v27_05_shard_header_uses_try_from() {
 // V27-06: canonical block_size uses u32::try_from
 // ═══════════════════════════════════════════════════════════════════════════
 
-/// V27-06: MultiVolumeWriter::write_canonical_block() uses u32::try_from(block.data.len())
-/// at multi_volume.rs:134. Verify that blocks within u32 range pass the check.
 #[tokio::test]
 async fn test_v27_06_canonical_block_size_uses_try_from() {
     let temp_dir = TempDir::new().unwrap();
     let backend = LocalStorageBackend::new(temp_dir.path());
 
     let header = test_header();
-    // Use a large enough volume to hold our test block
-    let config = MultiVolumeConfig::new(
-        temp_dir.path().join("test").to_str().unwrap(),
-        100 * 1024 * 1024, // 100MB
-    )
-    .unwrap();
+    let config =
+        VolumePoolConfig::new(temp_dir.path().join("test"), 1).with_max_size(100 * 1024 * 1024);
 
-    let mut writer = MultiVolumeWriter::create(&backend, config, header)
-        .await
-        .unwrap();
+    let mut pool = VolumePool::create(backend, config, header).await.unwrap();
 
-    // Normal-sized block should pass u32::try_from check
     let block = test_block(0, 4096);
-    let result = writer
-        .write_canonical_block(&backend, &block, BlockType::Data)
-        .await;
+    let result = pool.write_canonical_block(&block, BlockType::Data).await;
     assert!(
         result.is_ok(),
         "Normal block should pass u32::try_from: {:?}",
         result.err()
     );
 
-    writer.finalize().await.unwrap();
+    pool.finalize().await.unwrap();
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -390,8 +371,6 @@ async fn test_v27_09_volumes_with_header_resize_after_rotation() {
 // V27-10: MultiVolumeReader::header() is deterministic
 // ═══════════════════════════════════════════════════════════════════════════
 
-/// V27-10: MultiVolumeReader::header() finds volume_sequence==0 deterministically
-/// at multi_volume.rs:330 instead of relying on HashMap iteration order.
 #[tokio::test]
 async fn test_v27_10_multi_volume_header_is_deterministic() {
     let temp_dir = TempDir::new().unwrap();
@@ -399,38 +378,34 @@ async fn test_v27_10_multi_volume_header_is_deterministic() {
 
     let header = test_header();
     let archive_id = header.archive_id();
-    let config = MultiVolumeConfig::new(
-        temp_dir.path().join("det").to_str().unwrap(),
-        50 * 1024, // 50KB volumes to get multiple
-    )
-    .unwrap();
+    let config = VolumePoolConfig::new(temp_dir.path().join("det"), 1).with_max_size(50 * 1024);
 
-    let mut writer = MultiVolumeWriter::create(&backend, config, header)
+    let mut pool = VolumePool::create(backend.clone(), config, header)
         .await
         .unwrap();
 
     let block_len = ((era_volume::MIN_VOLUME_SIZE / 8) as usize).max(4096);
-    // Write enough data to exceed MIN_VOLUME_SIZE and span multiple volumes
     for i in 0..20 {
         let block = test_block(i, block_len);
-        writer.write_block(&backend, &block).await.unwrap();
+        pool.write_canonical_block(&block, BlockType::Data)
+            .await
+            .unwrap();
     }
-    let stats = writer.finalize().await.unwrap();
+    let stats = pool.finalize().await.unwrap();
 
     assert!(
         stats.volume_count > 1,
-        "20x2KB blocks on 50KB volumes must span multiple volumes (got {})",
+        "20x4KB blocks on 50KB volumes must span multiple volumes (got {})",
         stats.volume_count
     );
     let first_vol = temp_dir.path().join("det.era");
-    let reader = MultiVolumeReader::open(&backend, &first_vol).await.unwrap();
-    let hdr = reader.header().expect("header() must return Some");
+    let reader = VolumeReader::open(&backend, &first_vol).await.unwrap();
+    let hdr = reader.header();
 
-    // V27-10: Must always return the volume_sequence==0 header
     assert_eq!(
         hdr.volume_sequence(),
         0,
-        "header() must return volume_sequence==0 deterministically"
+        "volume 0 reader must return volume_sequence==0 deterministically"
     );
     assert_eq!(hdr.archive_id().0, archive_id.0);
 }
@@ -648,43 +623,17 @@ fn test_v27_13b_max_recipients_enforced() {
 // V27-14: volume_path consistency
 // ═══════════════════════════════════════════════════════════════════════════
 
-/// V27-14: MultiVolumeConfig and VolumePoolConfig produce identical volume_path()
-/// results for the same base path and sequence number.
 #[test]
 fn test_v27_14_volume_path_consistency() {
-    let base = "/tmp/archive";
-
-    let mv_config = MultiVolumeConfig::new(base, 1024 * 1024).unwrap();
+    let base = Path::new("/tmp/archive");
     let vp_config = VolumePoolConfig::new(base, 3);
 
-    // Sequence 0: both should produce the same .era path
-    let mv_path_0 = mv_config.volume_path(0);
-    let vp_path_0 = vp_config.volume_path(0);
+    assert_eq!(era_volume::volume_path(base, 0), vp_config.volume_path(0));
+    assert_eq!(era_volume::volume_path(base, 1), vp_config.volume_path(1));
     assert_eq!(
-        mv_path_0, vp_path_0,
-        "MultiVolumeConfig and VolumePoolConfig must produce same path for seq 0"
+        era_volume::volume_path(base, 255),
+        vp_config.volume_path(255)
     );
-
-    // Sequence 1: both should produce .era.001
-    let mv_path_1 = mv_config.volume_path(1);
-    let vp_path_1 = vp_config.volume_path(1);
-    assert_eq!(
-        mv_path_1, vp_path_1,
-        "MultiVolumeConfig and VolumePoolConfig must produce same path for seq 1"
-    );
-
-    // Sequence 255
-    let mv_path_255 = mv_config.volume_path(255);
-    let vp_path_255 = vp_config.volume_path(255);
-    assert_eq!(
-        mv_path_255, vp_path_255,
-        "MultiVolumeConfig and VolumePoolConfig must produce same path for seq 255"
-    );
-
-    // Verify the actual format
-    assert!(mv_path_0.to_str().unwrap().ends_with(".era"));
-    assert!(mv_path_1.to_str().unwrap().ends_with("era.001"));
-    assert!(mv_path_255.to_str().unwrap().ends_with("era.255"));
 }
 
 // ═══════════════════════════════════════════════════════════════════════════

@@ -32,7 +32,6 @@ pub const MAX_SCAN_RESULTS: usize = 1_000_000;
 mod distribution;
 mod footer;
 mod header;
-mod multi_volume;
 mod reader;
 mod volume_pool;
 mod writer;
@@ -49,13 +48,15 @@ pub use header::{
     AccessPolicy, EncryptedVolumeKey, KeyWrapAlgorithm, RecipientSlot, RecipientType, SuperHeader,
     DATA_REGION_START, HEADER_SIZE, HEADER_VERSION, MAGIC, MAX_RECIPIENTS,
 };
-pub use multi_volume::{
-    MultiVolumeConfig, MultiVolumeReader, MultiVolumeStats, MultiVolumeWriter,
-    DEFAULT_MAX_VOLUME_SIZE, MIN_VOLUME_SIZE,
-};
 pub use reader::VolumeReader;
 pub use volume_pool::{ExistingAppendVolume, VolumePool, VolumePoolConfig, VolumePoolStats};
 pub use writer::{VolumeWriter, BACKUP_HEADER_FOOTER_RESERVED};
+
+/// Default maximum volume size (4 GB).
+pub const DEFAULT_MAX_VOLUME_SIZE: u64 = 4 * 1024 * 1024 * 1024;
+
+/// Minimum volume size (must fit header + footer + at least one small block).
+pub const MIN_VOLUME_SIZE: u64 = HEADER_SIZE as u64 + FOOTER_SIZE as u64 + 16 * 1024;
 
 use era_common::Result;
 use std::path::{Path, PathBuf};

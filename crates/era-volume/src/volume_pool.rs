@@ -2001,52 +2001,6 @@ impl<B: StorageBackend> VolumePool<B> {
         self.sequences.get(self.active_canonical_slot).copied()
     }
 
-    /// Add a new volume to the pool.
-    ///
-    /// This is called when all existing volumes are full and more space is needed.
-    /// The new volume will use the next available sequence number.
-    ///
-    /// # Errors
-    /// Returns `InvalidConfig` if the sequence number or total volume count exceeds `u16`,
-    /// or if the volume path has no filename.
-    /// Returns `Serialization` if the header cannot be encoded.
-    /// Returns I/O errors from creating the volume on the storage backend.
-    pub async fn add_volume(&mut self, backend: &B) -> Result<usize> {
-        let existing_total = self.retired_volumes.len() + self.writers.len();
-        let new_total = checked_manifest_volume_count(existing_total + 1)?;
-        let new_sequence = u16::try_from(existing_total).map_err(|_| {
-            era_common::EraError::InvalidConfig("too many volumes for u16 sequence".into())
-        })?;
-
-        let mut header = self.template_header.clone();
-        // CV32-01: Each volume must have a unique volume_id for identification in the reader's HashMap.
-        // Without this, add_volume() would reuse the template's volume_id, causing collisions.
-        header.set_volume_id(VolumeId::new());
-        header.set_volume_sequence(new_sequence);
-        header.set_total_volumes(new_total);
-
-        let volume_path = self.config.volume_path(new_sequence);
-        let volume_filename = extract_filename(&volume_path)?;
-
-        let writer = if !self.append_start_positions.is_empty() {
-            VolumeWriter::create_staged(backend, Path::new(volume_filename), header).await?
-        } else {
-            VolumeWriter::create(backend, Path::new(volume_filename), header).await?
-        };
-
-        let slot = self.writers.len();
-        self.writers.push(writer);
-        self.sequences.push(new_sequence);
-        self.stats.volume_count += 1;
-
-        debug_assert_eq!(
-            self.writers.len(),
-            self.sequences.len(),
-            "writers/sequences length mismatch after add_volume"
-        );
-        Ok(slot)
-    }
-
     /// Check if the pool needs more volumes to write additional data.
     /// Returns `false` if data fits in an existing volume.
     /// Returns `true` if data needs a new volume but could fit.
@@ -3309,5 +3263,51 @@ mod tests {
             leftovers.is_empty(),
             "VolumePool::create must not create orphan files before failing: {leftovers:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn test_volume_pool_non_ec_rotation_and_cross_volume_read() {
+        let temp_dir = TempDir::new().unwrap();
+        let backend = LocalStorageBackend::new(temp_dir.path());
+        let base_path = temp_dir.path().join("rotated_pool");
+        let config = VolumePoolConfig::new(&base_path, 1).with_max_size(80_000);
+        let header = create_test_header();
+
+        let mut pool = VolumePool::create(backend.clone(), config.clone(), header)
+            .await
+            .unwrap();
+        assert_eq!(pool.volume_count(), 1);
+        assert_eq!(pool.sequences, vec![0]);
+
+        let mut locations = Vec::new();
+        for i in 0..3u64 {
+            let block = era_common::EncryptedMacroBlock {
+                block_id: BlockId::new(i),
+                data: Bytes::from(vec![0xA0 + i as u8; 42_000]),
+                original_size: 42_000,
+                compressed_size: 42_000,
+                chunk_count: 1,
+            };
+            let (loc, _) = pool
+                .write_canonical_block(&block, BlockType::Data)
+                .await
+                .unwrap();
+            locations.push(loc);
+        }
+        let stats = pool.finalize().await.unwrap();
+        assert_eq!(stats.volume_count, 3);
+
+        let unique_volumes: std::collections::HashSet<_> =
+            locations.iter().map(|l| l.volume_id).collect();
+        assert_eq!(unique_volumes.len(), 3);
+
+        for (seq, loc) in locations.iter().enumerate() {
+            let reader = crate::VolumeReader::open(&backend, &config.volume_path(seq as u16))
+                .await
+                .unwrap();
+            assert_eq!(reader.header().total_volumes(), 3);
+            let read_back = reader.read_block(loc).await.unwrap();
+            assert_eq!(read_back.data.len(), 42_000);
+        }
     }
 }

@@ -22,14 +22,13 @@ use std::io::{self, Cursor, Read, Write};
 
 const PACKED_MAGIC: &[u8; 4] = b"PACK";
 const PACKED_VERSION: u8 = 1;
-const PACKED_HEADER_SIZE: usize = 17;
-const PACKED_ENTRY_SIZE: usize = 48;
+pub const PACKED_HEADER_SIZE: usize = 17;
+pub const PACKED_ENTRY_SIZE: usize = 48;
 const MAX_PACKED_ENTRIES: usize = 65_536;
 const MAX_PACKED_DATA_SIZE: usize = 256 * 1024 * 1024;
 
 /// Packed chunk header (17 bytes on wire, canonical little-endian).
 #[derive(Debug, Clone, Copy)]
-#[repr(C, packed)]
 pub struct PackedHeader {
     pub magic: [u8; 4],
     pub version: u8,
@@ -105,7 +104,6 @@ impl PackedHeader {
 
 /// Single file entry inside a packed chunk (48 bytes on wire, canonical little-endian).
 #[derive(Debug, Clone, Copy)]
-#[repr(C, packed)]
 pub struct PackedEntry {
     /// Offset in the data section
     pub offset: u64,
@@ -231,11 +229,11 @@ impl PackedChunk {
 
     /// Serialize the entire packed chunk
     pub fn serialize(&self) -> io::Result<Vec<u8>> {
-        let header_size = std::mem::size_of::<PackedHeader>();
+        let header_size = PACKED_HEADER_SIZE;
         let entries_size = self
             .entries
             .len()
-            .checked_mul(std::mem::size_of::<PackedEntry>())
+            .checked_mul(PACKED_ENTRY_SIZE)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "entries size overflow"))?;
         let total_size = header_size
             .checked_add(entries_size)
@@ -263,7 +261,7 @@ impl PackedChunk {
         let mut cursor = Cursor::new(data);
 
         // Read header
-        let mut header_bytes = [0u8; std::mem::size_of::<PackedHeader>()];
+        let mut header_bytes = [0u8; PACKED_HEADER_SIZE];
         cursor.read_exact(&mut header_bytes)?;
         let header = PackedHeader::from_bytes(&header_bytes)?;
 
@@ -284,7 +282,7 @@ impl PackedChunk {
             ));
         }
         let entries_size = entry_count_usize
-            .checked_mul(std::mem::size_of::<PackedEntry>())
+            .checked_mul(PACKED_ENTRY_SIZE)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "entries_size overflow"))?;
         let total_data_usize = usize::try_from(total_data_size).map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidData, "total_data_size exceeds usize")
@@ -315,7 +313,7 @@ impl PackedChunk {
         let mut entries = Vec::with_capacity(entry_count_usize);
         let mut expected_offset = 0u64;
         for _ in 0..entry_count_usize {
-            let mut entry_bytes = [0u8; std::mem::size_of::<PackedEntry>()];
+            let mut entry_bytes = [0u8; PACKED_ENTRY_SIZE];
             cursor.read_exact(&mut entry_bytes)?;
             let entry = PackedEntry::from_bytes(&entry_bytes)?;
             if entry.offset != expected_offset {

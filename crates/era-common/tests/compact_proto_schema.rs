@@ -2,18 +2,6 @@ use era_common::{proto, ArchiveConfig, EraError, MatrixDistributionConfig};
 use prost::Message;
 
 #[test]
-fn compact_proto_exposes_explicit_threshold_field() {
-    let header = proto::CompactSuperHeader {
-        access_policy: proto::AccessPolicy::Threshold.into(),
-        threshold: 2,
-        ..Default::default()
-    };
-
-    assert_eq!(header.access_policy, proto::AccessPolicy::Threshold as i32);
-    assert_eq!(header.threshold, 2);
-}
-
-#[test]
 fn compact_proto_exposes_hybrid_kem_recipient_type_value() {
     // Lock the numeric value of the HybridKem recipient type so future
     // schema changes cannot accidentally renumber existing variants.

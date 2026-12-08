@@ -397,110 +397,83 @@ mod tests {
         assert_ne!(bad_shard.expected_crc, good_crc);
     }
 
+    fn make_test_session_and_vk() -> (era_crypto::KeySession, era_crypto::VolumeKey) {
+        let salt = era_crypto::Salt::generate();
+        let params = era_crypto::KdfParams {
+            memory_cost: 1024,
+            time_cost: 1,
+            parallelism: 1,
+        };
+        let session = era_crypto::KeySession::new(b"pw", &salt, &params).unwrap();
+        let vk = session.generate_and_wrap_volume_key().unwrap().0;
+        (session, vk)
+    }
+
     #[test]
-    fn test_identify_corrupted_shards_crc_flag() {
-        // Shards with crc_valid: false should be identified as corrupted
-        let data = Bytes::from(vec![0x42u8; 256]);
-        let crc = era_common::compute_shard_crc(&data);
+    fn test_identify_corrupted_shards_crc_and_reverify_and_empty_and_uniform() {
+        let (session, vk) = make_test_session_and_vk();
+        let session_unpacker = crate::SessionBlockUnpacker::new(
+            &session,
+            &vk,
+            [0x55u8; 16],
+            [0x11u8; 16],
+            1,
+            Box::new(era_codec::NoCompressor),
+        );
+        let unpacker = ResilientBlockUnpacker::new(&session_unpacker);
+
+        let valid_data = Bytes::from((0..256).map(|i| (i & 0xFF) as u8).collect::<Vec<u8>>());
+        let valid_crc = era_common::compute_shard_crc(&valid_data);
+        let short_data = Bytes::from((0..16).map(|i| (i + 1) as u8).collect::<Vec<u8>>());
+        let short_crc = era_common::compute_shard_crc(&short_data);
+        let mut mutated = valid_data.to_vec();
+        mutated[128] ^= 0xFF;
+        let uniform_data = Bytes::from(vec![0x00u8; 128]);
+        let uniform_crc = era_common::compute_shard_crc(&uniform_data);
 
         let shards = vec![
             VerifiedShard {
                 index: 0,
-                data: data.clone(),
-                expected_crc: crc,
+                data: valid_data.clone(),
+                expected_crc: valid_crc,
                 crc_valid: true,
             },
             VerifiedShard {
                 index: 1,
-                data: data.clone(),
+                data: valid_data.clone(),
                 expected_crc: 0xBAD,
                 crc_valid: false,
             },
             VerifiedShard {
                 index: 2,
-                data: data.clone(),
-                expected_crc: crc,
+                data: Bytes::from(mutated),
+                expected_crc: valid_crc,
                 crc_valid: true,
             },
             VerifiedShard {
                 index: 3,
-                data: data.clone(),
-                expected_crc: 0xDEAD,
-                crc_valid: false,
+                data: Bytes::new(),
+                expected_crc: era_common::compute_shard_crc(&[]),
+                crc_valid: true,
+            },
+            VerifiedShard {
+                index: 4,
+                data: short_data,
+                expected_crc: short_crc,
+                crc_valid: true,
+            },
+            VerifiedShard {
+                index: 5,
+                data: uniform_data,
+                expected_crc: uniform_crc,
+                crc_valid: true,
             },
         ];
 
-        // We can't call identify_corrupted_shards_verified directly (it's on ResilientBlockUnpacker),
-        // but we can verify the logic by checking the CRC re-verification path
-        let mut corrupted = Vec::new();
-        for shard in &shards {
-            if !shard.crc_valid {
-                corrupted.push(shard.index);
-            }
-        }
-        assert_eq!(corrupted, vec![1, 3]);
-    }
-
-    #[test]
-    fn test_identify_corrupted_shards_recompute_mismatch() {
-        // Shard marked crc_valid: true but data was modified after CRC check (in-memory corruption)
-        let original_data = Bytes::from(vec![0x42u8; 256]);
-        let original_crc = era_common::compute_shard_crc(&original_data);
-
-        // Simulate in-memory corruption: data changed but crc_valid still true
-        let mut corrupted_data = vec![0x42u8; 256];
-        corrupted_data[128] ^= 0xFF;
-        let corrupted_bytes = Bytes::from(corrupted_data);
-
-        let shard = VerifiedShard {
-            index: 0,
-            data: corrupted_bytes.clone(),
-            expected_crc: original_crc,
-            crc_valid: true, // Was valid at read time, but data changed since
-        };
-
-        // Re-verify CRC should catch this
-        let actual_crc = era_common::compute_shard_crc(&shard.data);
-        assert_ne!(actual_crc, shard.expected_crc);
-    }
-
-    #[test]
-    fn test_identify_corrupted_shards_too_short() {
-        // Empty shards are structurally invalid, whereas valid non-empty shards (< 32 bytes)
-        // must not be treated as automatically corrupted.
-        let empty = Bytes::new();
-        let valid_short = Bytes::from(vec![0x42u8; 16]);
-        let shard_empty = VerifiedShard {
-            index: 0,
-            expected_crc: era_common::compute_shard_crc(&empty),
-            crc_valid: true,
-            data: empty,
-        };
-        let shard_short = VerifiedShard {
-            index: 1,
-            expected_crc: era_common::compute_shard_crc(&valid_short),
-            crc_valid: true,
-            data: valid_short,
-        };
-        assert!(shard_empty.data.is_empty());
-        assert!(!shard_short.data.is_empty());
-    }
-
-    #[test]
-    fn test_identify_corrupted_shards_all_same_byte() {
-        // All-zero or all-same-byte shards indicate erased/uninitialized storage
-        let zero_data = Bytes::from(vec![0x00u8; 128]);
-        let crc = era_common::compute_shard_crc(&zero_data);
-
-        let shard = VerifiedShard {
-            index: 0,
-            data: zero_data.clone(),
-            expected_crc: crc,
-            crc_valid: true,
-        };
-
-        let all_same = shard.data.iter().all(|&b| b == shard.data[0]);
-        assert!(all_same && shard.data.len() > 64);
+        let corrupted = unpacker
+            .identify_corrupted_shards_verified(&shards)
+            .unwrap();
+        assert_eq!(corrupted, vec![1, 2, 3, 5]);
     }
 
     #[test]

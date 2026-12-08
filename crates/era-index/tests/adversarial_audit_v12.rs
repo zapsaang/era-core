@@ -200,7 +200,7 @@ fn v12_f7a_read_sorted_works_with_many_entries() {
 #[test]
 fn v12_f8b_cold_recovery_missing_size_guard() {
     let empty_meta = MetaIndex::new();
-    assert!(IndexReader::open(empty_meta).is_err());
+    assert!(IndexReader::open_with_context(empty_meta, [0u8; 16], 0).is_err());
     assert!(BloomFilterData::from_bytes(&[0u8; 4]).is_err());
 }
 

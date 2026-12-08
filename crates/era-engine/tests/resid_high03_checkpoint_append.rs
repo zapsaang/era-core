@@ -271,7 +271,7 @@ async fn checkpoint_delete_preserves_manifest_and_does_not_corrupt_truncated_arc
     assert!(footer_before.has_manifest());
 
     // Case A: deleting checkpoint on a finalized archive must preserve manifest provenance.
-    let mgr = CheckpointManager::load_or_create(&archive_path).unwrap();
+    let mgr = CheckpointManager::new(&archive_path);
     mgr.delete().unwrap();
 
     let raw = fs::read(&archive_path).unwrap();
@@ -325,10 +325,7 @@ async fn checkpoint_delete_preserves_manifest_and_does_not_corrupt_truncated_arc
     let before_trunc = fs::read(&trunc_path).unwrap();
     let tail_before = before_trunc[before_trunc.len() - FOOTER_SIZE..].to_vec();
 
-    CheckpointManager::load_or_create(&trunc_path)
-        .unwrap()
-        .delete()
-        .unwrap();
+    CheckpointManager::new(&trunc_path).delete().unwrap();
 
     let after_trunc = fs::read(&trunc_path).unwrap();
     assert_eq!(

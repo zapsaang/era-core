@@ -97,12 +97,6 @@ impl<'a> SessionErasureBlockBuilder<'a> {
         })
     }
 
-    /// Set the target block size.
-    pub fn with_target_size(mut self, size: usize) -> Self {
-        self.inner = self.inner.with_target_size(size);
-        self
-    }
-
     /// Set the starting block ID (for resuming from checkpoint).
     pub fn with_starting_block_id(mut self, id: u64) -> Self {
         self.inner = self.inner.with_starting_block_id(id);

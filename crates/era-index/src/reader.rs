@@ -416,11 +416,7 @@ async fn read_page_scan_batch<R: StorageReader>(
 }
 
 impl IndexReader {
-    /// Open an index from a directory
-    pub fn open(meta: MetaIndex) -> Result<Self> {
-        Self::open_with_context(meta, [0u8; 16], 0)
-    }
-
+    /// Open an index from a `MetaIndex` bound to the owning `(archive_id, epoch_id)`.
     pub fn open_with_context(meta: MetaIndex, archive_id: [u8; 16], epoch_id: u32) -> Result<Self> {
         // V19-F1 fix: Validate MetaIndex structural invariants before trusting it
         validate_meta_index(&meta)?;

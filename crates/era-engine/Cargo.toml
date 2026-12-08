@@ -35,7 +35,6 @@ blake3 = { workspace = true }
 subtle = { workspace = true }
 rand = { workspace = true }
 parking_lot = { workspace = true }
-metrics = { workspace = true }
 rkyv = { workspace = true }
 bytecheck = { workspace = true }
 zeroize = { workspace = true }
