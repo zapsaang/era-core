@@ -987,7 +987,7 @@ pub async fn repair_archive_with_providers(
     let backend = LocalStorageBackend::new(parent_dir);
     let volume_path = path.file_name().unwrap_or_default();
 
-    let volume_reader = VolumeReader::open(&backend, Path::new(volume_path)).await?;
+    let mut volume_reader = VolumeReader::open(&backend, Path::new(volume_path)).await?;
 
     let mut header = volume_reader.header().clone();
     let mut erasure_config = header.config().erasure;
@@ -1046,6 +1046,13 @@ pub async fn repair_archive_with_providers(
             .await;
         }
         let repairs = if needs_header {
+            if let Some(archive_reader) = archive
+                .volume_readers()
+                .first()
+                .filter(|r| r.header_recovered_from_backup())
+            {
+                volume_reader.adopt_authenticated_backup_header(archive_reader.header().clone());
+            }
             plan_volume_header_repairs(&volume_reader, path, &archive).await?
         } else {
             Vec::new()
@@ -2050,11 +2057,14 @@ async fn repair_archive_matrix_with_providers(
         expected_volume_count = expected_volume_count.max(archive.expected_volume_count());
         expected_volumes = expected_volume_count.max(1);
         missing_volume_indices = archive.missing_volume_indices().to_vec();
-        for (local_reader, archive_reader) in volume_readers
-            .iter_mut()
-            .zip(archive.volume_readers().iter())
-        {
-            if local_reader.header().volume_sequence() == archive_reader.header().volume_sequence()
+        for archive_reader in archive.volume_readers() {
+            if !archive_reader.header_recovered_from_backup() {
+                continue;
+            }
+            let seq = archive_reader.header().volume_sequence();
+            if let Some(local_reader) = volume_readers
+                .iter_mut()
+                .find(|r| r.header().volume_sequence() == seq)
             {
                 local_reader.adopt_authenticated_backup_header(archive_reader.header().clone());
             }

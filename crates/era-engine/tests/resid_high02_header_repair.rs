@@ -388,10 +388,10 @@ async fn resid_high02_corrupted_backup_header_is_detected_by_verify_and_restored
 }
 
 #[tokio::test]
-async fn resid_high02_non_ec_header_plus_data_damage_restores_primary_header_before_reporting_data_error(
-) {
+async fn resid_high02_non_ec_header_plus_data_damage_fails_cleanly_before_partial_write() {
     let temp_dir = TempDir::new().unwrap();
     let archive_path = temp_dir.path().join("non-ec-partial-repair.era");
+    let bak_path = temp_dir.path().join("non-ec-partial-repair.era.bak");
     let files = fixture_files(2);
     create_archive(
         &archive_path,
@@ -425,7 +425,7 @@ async fn resid_high02_non_ec_header_plus_data_damage_restores_primary_header_bef
         file.write_all(&b).unwrap();
         file.sync_all().unwrap();
     }
-    let original_header = corrupt_primary_header(&archive_path);
+    let _original_header = corrupt_primary_header(&archive_path);
     let damaged_snapshot = fs::read(&archive_path).unwrap();
 
     // Dry-run must fail without modifying the file.
@@ -442,14 +442,14 @@ async fn resid_high02_non_ec_header_plus_data_damage_restores_primary_header_bef
     .expect_err("non-EC archive with data damage must still report error");
     assert!(matches!(dry_err, era_common::EraError::IntegrityError(_)));
     assert_eq!(fs::read(&archive_path).unwrap(), damaged_snapshot);
+    assert!(!bak_path.exists());
 
-    // Non-dry-run must restore the authenticated primary header before reporting the data error.
+    // R5-L09: non-dry-run on an unrecoverable non-EC archive must fail cleanly before
+    // creating .era.bak or rewriting metadata.
     let err = repair_archive(&archive_path, PASSWORD, RepairOptions::default())
         .await
         .expect_err("non-EC archive with data damage must still report data error");
     assert!(matches!(err, era_common::EraError::IntegrityError(_)));
-    assert_primary_header_restored(&archive_path, &original_header);
-    assert!(!open_volume(&archive_path, 0)
-        .await
-        .header_recovered_from_backup());
+    assert_eq!(fs::read(&archive_path).unwrap(), damaged_snapshot);
+    assert!(!bak_path.exists());
 }
