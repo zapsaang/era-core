@@ -333,6 +333,88 @@ pub const MAX_MEMORY_ENTRIES: usize = crate::ENTRIES_PER_PAGE * 10_000;
 /// Maximum pages allowed in from_pages() to prevent OOM (V6-F3)
 pub const MAX_PAGES: usize = 10_000;
 
+struct PageDecryptCtx<'a> {
+    session: &'a KeySession,
+    volume_key: &'a VolumeKey,
+    nonce_ctx: &'a [u8; 16],
+    archive_id: &'a [u8; 16],
+    epoch_id: u32,
+    volume_seq: u32,
+    bounds: &'a [(BlockId, ChunkHash, ChunkHash)],
+}
+
+fn try_match_index_page(
+    ctx: &PageDecryptCtx<'_>,
+    page_idx: usize,
+    payload: &bytes::Bytes,
+) -> Result<Option<(BlockId, IndexPage)>> {
+    let (target_bid, expected_min, expected_max) = ctx.bounds[page_idx];
+    let block_key =
+        ctx.session
+            .derive_block_key(ctx.volume_key, target_bid.sequence(), ctx.nonce_ctx)?;
+    let derived_key = block_key.to_derived_key()?;
+
+    if let Ok(decrypted_data) = era_crypto::decrypt_with_context_for_type(
+        &derived_key,
+        ctx.nonce_ctx,
+        ctx.archive_id,
+        ctx.epoch_id,
+        ctx.volume_seq,
+        BlockType::IndexPage,
+        target_bid,
+        payload,
+    ) {
+        if let Ok(page) = deserialize_index_page(&decrypted_data) {
+            if *page.min_hash() == expected_min && *page.max_hash() == expected_max {
+                return Ok(Some((target_bid, page)));
+            }
+        }
+    }
+    Ok(None)
+}
+
+async fn read_page_scan_batch<R: StorageReader>(
+    volume_reader: &VolumeReader<R>,
+    chunk_locs: &[BlockLocation],
+    base_idx: usize,
+) -> Vec<(usize, u64, bytes::Bytes)> {
+    let mut batch_blocks = Vec::with_capacity(chunk_locs.len());
+    for (local_idx, location) in chunk_locs.iter().enumerate() {
+        let encrypted_block = match volume_reader.read_typed_block(location).await {
+            Ok((BlockType::IndexPage, eb)) => eb,
+            Ok((other, _)) => {
+                tracing::warn!(
+                    "Expected IndexPage during scan at offset {}, found {:?}",
+                    location.physical_offset,
+                    other
+                );
+                continue;
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "Failed to read IndexPage block at offset {}: {}",
+                    location.physical_offset,
+                    e
+                );
+                continue;
+            }
+        };
+        if encrypted_block.data.len() > MAX_INDEX_PAGE_SIZE + 64 {
+            tracing::warn!(
+                "Skipping oversized encrypted IndexPage block: {} bytes",
+                encrypted_block.data.len()
+            );
+            continue;
+        }
+        batch_blocks.push((
+            base_idx + local_idx,
+            location.physical_offset,
+            encrypted_block.data,
+        ));
+    }
+    batch_blocks
+}
+
 impl IndexReader {
     /// Open an index from a directory
     pub fn open(meta: MetaIndex) -> Result<Self> {
@@ -1021,20 +1103,8 @@ impl IndexReader {
                     "Cold recovery timed out during page recovery".into(),
                 ));
             }
-            let mut batch_blocks: Vec<(usize, u64, bytes::Bytes)> =
-                Vec::with_capacity(chunk_locs.len());
-            for (local_idx, location) in chunk_locs.iter().enumerate() {
-                let global_idx = batch_idx * PAGE_SCAN_BATCH + local_idx;
-                let (_, encrypted_block) = volume_reader.read_typed_block(location).await?;
-                if encrypted_block.data.len() > MAX_INDEX_PAGE_SIZE + 64 {
-                    tracing::warn!(
-                        "Skipping oversized encrypted IndexPage block: {} bytes",
-                        encrypted_block.data.len()
-                    );
-                    continue;
-                }
-                batch_blocks.push((global_idx, location.physical_offset, encrypted_block.data));
-            }
+            let batch_blocks =
+                read_page_scan_batch(volume_reader, chunk_locs, batch_idx * PAGE_SCAN_BATCH).await;
 
             if batch_blocks.is_empty() || block_id_to_page_idx.is_empty() {
                 continue;
@@ -1048,8 +1118,16 @@ impl IndexReader {
             type PageScanBatchResult = (BTreeMap<BlockId, usize>, Vec<(BlockId, IndexPage)>);
             let (returned_map, recovered_batch) =
                 tokio::task::spawn_blocking(move || -> Result<PageScanBatchResult> {
-                    let mut candidate_block_ids: Vec<BlockId> =
-                        Vec::with_capacity(worker_map.len().min(16) + 2);
+                    let ctx = PageDecryptCtx {
+                        session: &worker_session,
+                        volume_key: &worker_vk,
+                        nonce_ctx: &nonce_ctx_copy,
+                        archive_id: &archive_id_copy,
+                        epoch_id,
+                        volume_seq,
+                        bounds: &bounds_snapshot,
+                    };
+                    let mut candidate_block_ids: Vec<BlockId> = Vec::new();
                     let mut matched_pages = Vec::with_capacity(batch_blocks.len());
 
                     for (scan_idx, phys_offset, payload) in batch_blocks {
@@ -1061,69 +1139,50 @@ impl IndexReader {
                         if worker_map.is_empty() {
                             break;
                         }
-
                         candidate_block_ids.clear();
-                        if let Some(&(meta_bid, _, _)) = bounds_snapshot.get(scan_idx) {
-                            if worker_map.contains_key(&meta_bid) {
-                                candidate_block_ids.push(meta_bid);
+
+                        let hint_meta = bounds_snapshot.get(scan_idx).map(|&(b, _, _)| b);
+                        let mut matched_entry: Option<(BlockId, IndexPage)> = None;
+                        if let Some(meta_bid) = hint_meta {
+                            if let Some(&page_idx) = worker_map.get(&meta_bid) {
+                                matched_entry = try_match_index_page(&ctx, page_idx, &payload)?;
                             }
                         }
+
                         let positional_hint = BlockId::new(scan_idx as u64);
-                        if !candidate_block_ids.contains(&positional_hint)
-                            && worker_map.contains_key(&positional_hint)
-                        {
-                            candidate_block_ids.push(positional_hint);
-                        }
-                        for &bid in worker_map.keys() {
-                            if !candidate_block_ids.contains(&bid) {
-                                candidate_block_ids.push(bid);
+                        if matched_entry.is_none() && Some(positional_hint) != hint_meta {
+                            if let Some(&page_idx) = worker_map.get(&positional_hint) {
+                                matched_entry = try_match_index_page(&ctx, page_idx, &payload)?;
                             }
                         }
 
-                        let mut matched = false;
-                        for candidate_bid in &candidate_block_ids {
-                            if Instant::now() >= effective_deadline {
-                                return Err(EraError::IndexError(
-                                    "Cold recovery timed out during candidate scan".into(),
-                                ));
-                            }
-                            let Some(&page_idx) = worker_map.get(candidate_bid) else {
-                                continue;
-                            };
-                            let (target_bid, expected_min, expected_max) =
-                                bounds_snapshot[page_idx];
-
-                            let block_key = worker_session.derive_block_key(
-                                &worker_vk,
-                                target_bid.sequence(),
-                                &nonce_ctx_copy,
-                            )?;
-                            let derived_key = block_key.to_derived_key()?;
-
-                            if let Ok(decrypted_data) = era_crypto::decrypt_with_context_for_type(
-                                &derived_key,
-                                &nonce_ctx_copy,
-                                &archive_id_copy,
-                                epoch_id,
-                                volume_seq,
-                                BlockType::IndexPage,
-                                target_bid,
-                                &payload,
-                            ) {
-                                if let Ok(page) = deserialize_index_page(&decrypted_data) {
-                                    if *page.min_hash() == expected_min
-                                        && *page.max_hash() == expected_max
+                        if matched_entry.is_none() {
+                            candidate_block_ids.extend(
+                                worker_map.keys().copied().filter(|&bid| {
+                                    Some(bid) != hint_meta && bid != positional_hint
+                                }),
+                            );
+                            for &bid in &candidate_block_ids {
+                                if Instant::now() >= effective_deadline {
+                                    return Err(EraError::IndexError(
+                                        "Cold recovery timed out during candidate scan".into(),
+                                    ));
+                                }
+                                if let Some(&page_idx) = worker_map.get(&bid) {
+                                    if let Some(found) =
+                                        try_match_index_page(&ctx, page_idx, &payload)?
                                     {
-                                        worker_map.remove(candidate_bid);
-                                        matched_pages.push((target_bid, page));
-                                        matched = true;
+                                        matched_entry = Some(found);
                                         break;
                                     }
                                 }
                             }
                         }
 
-                        if !matched {
+                        if let Some((bid, page)) = matched_entry {
+                            worker_map.remove(&bid);
+                            matched_pages.push((bid, page));
+                        } else {
                             tracing::warn!(
                                 "Failed to match IndexPage block at offset {}",
                                 phys_offset
@@ -1933,5 +1992,226 @@ mod tests {
         .await
         .expect("R4-H07: metadata-namespace scan recovery must hit O(1) hint within budget");
         assert_eq!(recovered.total_entry_count(), NUM_PAGES as usize);
+    }
+
+    #[tokio::test]
+    async fn r5_h18_recover_pages_via_scan_does_not_cubic_stall_on_many_pages() {
+        use era_common::{ArchiveConfig, ArchiveId, EncryptedMacroBlock};
+        use era_crypto::{KeySession, Salt};
+        use era_storage::MemoryStorageBackend;
+        use era_volume::{
+            AccessPolicy, EncryptedVolumeKey, KeyWrapAlgorithm, RecipientSlot, RecipientType,
+            SuperHeader, VolumeReader, VolumeWriter,
+        };
+
+        const METADATA_BASE: u64 = 1u64 << 31;
+        const NUM_PAGES: u64 = 2_000;
+
+        let salt = Salt::generate();
+        let session = KeySession::new(b"pw", &salt, &era_crypto::KdfParams::fast()).unwrap();
+        let volume_key = session.generate_and_wrap_volume_key().unwrap().0;
+        let nonce_context = *salt.as_bytes();
+        let mut idx_nonce = nonce_context;
+        idx_nonce[0..4].copy_from_slice(b"IDX\x01");
+        let archive_id = ArchiveId::new();
+        let archive_id_bytes = *archive_id.0.as_bytes();
+
+        let header = SuperHeader::new(
+            archive_id,
+            vec![RecipientSlot::new(
+                RecipientType::Argon2idPassword,
+                Some([0u8; 8]),
+                vec![0u8; 16],
+                vec![0u8; 32],
+            )],
+            ArchiveConfig::default(),
+            nonce_context,
+            EncryptedVolumeKey::new(
+                KeyWrapAlgorithm::XChaCha20Poly1305,
+                [0u8; 24],
+                vec![0u8; 48],
+            ),
+            AccessPolicy::AnyOfN,
+        )
+        .unwrap();
+
+        let backend = MemoryStorageBackend::new();
+        let vol_name = std::path::Path::new("r5_h18_cubic.era");
+        let mut writer = VolumeWriter::create(&backend, vol_name, header)
+            .await
+            .unwrap();
+
+        let mut meta = MetaIndex::new();
+        let mut bloom: Bloom<ChunkHash> = Bloom::new_for_fp_rate(NUM_PAGES as usize, 0.01).unwrap();
+        let mut page_locs = Vec::with_capacity(NUM_PAGES as usize);
+
+        for i in 0..NUM_PAGES {
+            let h = test_hash(i);
+            bloom.set(&h);
+            let entry = IndexEntry::new(h, VolumeId::new(), BlockId::new(i), 0, 1024).unwrap();
+            let page = IndexPage::try_new(vec![entry]).unwrap();
+            let page_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&page).unwrap();
+            let bid = BlockId::new(METADATA_BASE + i);
+            let pkey = session
+                .derive_block_key(&volume_key, bid.sequence(), &idx_nonce)
+                .unwrap()
+                .to_derived_key()
+                .unwrap();
+            let enc_page = era_crypto::encrypt_with_context_for_type(
+                &pkey,
+                &idx_nonce,
+                &archive_id_bytes,
+                0,
+                0,
+                BlockType::IndexPage,
+                bid,
+                &page_bytes,
+            )
+            .unwrap();
+            let loc = writer
+                .write_canonical_block(
+                    &EncryptedMacroBlock {
+                        block_id: bid,
+                        data: enc_page,
+                        original_size: page_bytes.len() as u32,
+                        compressed_size: page_bytes.len() as u32,
+                        chunk_count: 1,
+                    },
+                    BlockType::IndexPage,
+                )
+                .await
+                .unwrap();
+            page_locs.push(loc);
+            meta.add_page(h, h, bid, 0, 0).unwrap();
+        }
+        meta.set_bloom_filter(crate::serialize_bloom(&bloom).unwrap())
+            .unwrap();
+        writer.finalize().await.unwrap();
+
+        let vreader = VolumeReader::open(&backend, vol_name).await.unwrap();
+        // With O(N^3) Vec::contains over 2,000 keys per page (~1.3e9 ops), 2s deadline expires in debug.
+        let recovered = IndexReader::recover_pages_via_scan(
+            &vreader,
+            &session,
+            &volume_key,
+            &idx_nonce,
+            &archive_id_bytes,
+            0,
+            &meta,
+            Some(page_locs),
+            Some(Instant::now() + Duration::from_secs(2)),
+        )
+        .await
+        .expect("R5-H18: recover_pages_via_scan must complete O(N) well under 2s for 2,000 pages");
+        assert_eq!(recovered.total_entry_count(), NUM_PAGES as usize);
+    }
+
+    #[tokio::test]
+    async fn r5_m13_recover_pages_via_scan_skips_unreadable_stale_page_location() {
+        use era_common::{ArchiveConfig, ArchiveId, EncryptedMacroBlock};
+        use era_crypto::{KeySession, Salt};
+        use era_storage::MemoryStorageBackend;
+        use era_volume::{
+            AccessPolicy, EncryptedVolumeKey, KeyWrapAlgorithm, RecipientSlot, RecipientType,
+            SuperHeader, VolumeReader, VolumeWriter,
+        };
+
+        let salt = Salt::generate();
+        let session = KeySession::new(b"pw", &salt, &era_crypto::KdfParams::fast()).unwrap();
+        let volume_key = session.generate_and_wrap_volume_key().unwrap().0;
+        let nonce_context = *salt.as_bytes();
+        let mut idx_nonce = nonce_context;
+        idx_nonce[0..4].copy_from_slice(b"IDX\x01");
+        let archive_id = ArchiveId::new();
+        let archive_id_bytes = *archive_id.0.as_bytes();
+
+        let header = SuperHeader::new(
+            archive_id,
+            vec![RecipientSlot::new(
+                RecipientType::Argon2idPassword,
+                Some([0u8; 8]),
+                vec![0u8; 16],
+                vec![0u8; 32],
+            )],
+            ArchiveConfig::default(),
+            nonce_context,
+            EncryptedVolumeKey::new(
+                KeyWrapAlgorithm::XChaCha20Poly1305,
+                [0u8; 24],
+                vec![0u8; 48],
+            ),
+            AccessPolicy::AnyOfN,
+        )
+        .unwrap();
+
+        let backend = MemoryStorageBackend::new();
+        let vol_name = std::path::Path::new("r5_m13_skip_bad.era");
+        let mut writer = VolumeWriter::create(&backend, vol_name, header)
+            .await
+            .unwrap();
+
+        // Stale non-IndexPage block at start (wrong BlockType / bogus offset)
+        let bad_loc = BlockLocation::single(VolumeId::new(), 0, 128, 32);
+
+        let h = test_hash(7);
+        let mut bloom: Bloom<ChunkHash> = Bloom::new_for_fp_rate(16, 0.01).unwrap();
+        bloom.set(&h);
+        let entry = IndexEntry::new(h, VolumeId::new(), BlockId::new(0), 0, 512).unwrap();
+        let page = IndexPage::try_new(vec![entry]).unwrap();
+        let page_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&page).unwrap();
+        let bid = BlockId::new(METADATA_BLOCK_ID_BASE);
+        let pkey = session
+            .derive_block_key(&volume_key, bid.sequence(), &idx_nonce)
+            .unwrap()
+            .to_derived_key()
+            .unwrap();
+        let enc_page = era_crypto::encrypt_with_context_for_type(
+            &pkey,
+            &idx_nonce,
+            &archive_id_bytes,
+            0,
+            0,
+            BlockType::IndexPage,
+            bid,
+            &page_bytes,
+        )
+        .unwrap();
+        let good_loc = writer
+            .write_canonical_block(
+                &EncryptedMacroBlock {
+                    block_id: bid,
+                    data: enc_page,
+                    original_size: page_bytes.len() as u32,
+                    compressed_size: page_bytes.len() as u32,
+                    chunk_count: 1,
+                },
+                BlockType::IndexPage,
+            )
+            .await
+            .unwrap();
+        writer.finalize().await.unwrap();
+
+        let mut meta = MetaIndex::new();
+        meta.add_page(h, h, bid, 0, 0).unwrap();
+        meta.set_bloom_filter(crate::serialize_bloom(&bloom).unwrap())
+            .unwrap();
+
+        let vreader = VolumeReader::open(&backend, vol_name).await.unwrap();
+        let recovered = IndexReader::recover_pages_via_scan(
+            &vreader,
+            &session,
+            &volume_key,
+            &idx_nonce,
+            &archive_id_bytes,
+            0,
+            &meta,
+            Some(vec![bad_loc, good_loc]),
+            Some(Instant::now() + Duration::from_secs(2)),
+        )
+        .await
+        .expect(
+            "R5-M13: preceding corrupted/unreadable IndexPage must be skipped rather than aborting",
+        );
+        assert_eq!(recovered.total_entry_count(), 1);
     }
 }

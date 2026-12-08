@@ -15,6 +15,59 @@ use std::hash::Hash;
 const MAX_BLOOM_DATA_SIZE: usize = 128 * 1024 * 1024;
 /// Upper bound on serialized rkyv wrapper length before copying into aligned buffer.
 const MAX_SERIALIZED_BLOOM_ENVELOPE: usize = MAX_BLOOM_DATA_SIZE + 1024;
+/// Size of `bloomfilter` v3 BitMap header: `[version: 1B][len_bytes: 8B LE][k_num: 4B LE][seed: 32B]`.
+const BLOOMFILTER_V3_HEADER_SIZE: usize = 45;
+const BLOOMFILTER_V3_VERSION: u8 = 1;
+/// Conservative upper bound on hash functions (`k_num`): even fp_rate = 1e-18 only uses ~60 hashes.
+const MAX_BLOOM_K_NUM: u32 = 64;
+
+fn validate_bloom_payload_header(data: &[u8]) -> Result<()> {
+    if data.is_empty() {
+        return Err(EraError::IndexError(
+            "BloomFilterData: data is empty".into(),
+        ));
+    }
+    if data.len() > MAX_BLOOM_DATA_SIZE {
+        return Err(EraError::IndexError(format!(
+            "BloomFilterData: data too large: {} bytes (max {})",
+            data.len(),
+            MAX_BLOOM_DATA_SIZE
+        )));
+    }
+    if data.len() <= BLOOMFILTER_V3_HEADER_SIZE {
+        return Err(EraError::IndexError(format!(
+            "BloomFilterData: payload length {} must exceed {}-byte bloom header (0-bit bitmap rejected)",
+            data.len(),
+            BLOOMFILTER_V3_HEADER_SIZE
+        )));
+    }
+    if data[0] != BLOOMFILTER_V3_VERSION {
+        return Err(EraError::IndexError(format!(
+            "BloomFilterData: unsupported internal bloom header version {}",
+            data[0]
+        )));
+    }
+    let len_bytes = u64::from_le_bytes([
+        data[1], data[2], data[3], data[4], data[5], data[6], data[7], data[8],
+    ]);
+    let actual_bitmap_bytes = data.len() - BLOOMFILTER_V3_HEADER_SIZE;
+    if len_bytes == 0 || usize::try_from(len_bytes) != Ok(actual_bitmap_bytes) {
+        return Err(EraError::IndexError(format!(
+            "BloomFilterData: declared bitmap byte length {} invalid for payload size {} (actual {})",
+            len_bytes,
+            data.len(),
+            actual_bitmap_bytes
+        )));
+    }
+    let k_num = u32::from_le_bytes([data[9], data[10], data[11], data[12]]);
+    if !(1..=MAX_BLOOM_K_NUM).contains(&k_num) {
+        return Err(EraError::IndexError(format!(
+            "BloomFilterData: k_num {} out of safe bounds [1, {}]",
+            k_num, MAX_BLOOM_K_NUM
+        )));
+    }
+    Ok(())
+}
 
 /// Serializable representation of a Bloom filter
 ///
@@ -94,8 +147,18 @@ impl BloomFilterData {
     /// Reconstructs the bloom filter from the stored opaque bytes.
     pub fn to_bloom<T: Hash>(&self) -> Result<Bloom<T>> {
         self.validate()?;
-        Bloom::from_bytes(self.data.clone())
-            .map_err(|e| EraError::IndexError(format!("BloomFilterData: to_bloom failed: {}", e)))
+        validate_bloom_payload_header(&self.data)?;
+        let bloom = Bloom::from_bytes(self.data.clone()).map_err(|e| {
+            EraError::IndexError(format!("BloomFilterData: to_bloom failed: {}", e))
+        })?;
+        let k_num = bloom.number_of_hash_functions();
+        if !(1..=MAX_BLOOM_K_NUM).contains(&k_num) {
+            return Err(EraError::IndexError(format!(
+                "BloomFilterData: decoded k_num {} out of safe bounds [1, {}]",
+                k_num, MAX_BLOOM_K_NUM
+            )));
+        }
+        Ok(bloom)
     }
 
     /// Serialize to bytes using rkyv.
@@ -254,5 +317,47 @@ mod tests {
                 err_msg
             );
         }
+    }
+
+    #[test]
+    fn r5_h17_bloom_rejects_zero_bits_and_excessive_k_num() {
+        let mut bloom: Bloom<ChunkHash> = Bloom::new_for_fp_rate(64, 0.01).unwrap();
+        bloom.set(&test_hash(1));
+        let valid = bloom.to_bytes();
+        // bloomfilter v3 BitMap header: [version:1B][len_bytes:8B LE][k_num:4B LE][seed:32B] = 45B
+        assert!(valid.len() > 45);
+        assert_eq!(
+            u64::from_le_bytes(valid[1..9].try_into().unwrap()) as usize,
+            valid.len() - 45
+        );
+        assert_eq!(
+            u32::from_le_bytes(valid[9..13].try_into().unwrap()),
+            bloom.number_of_hash_functions()
+        );
+
+        // Zero-bit bitmap payload (45 bytes: len_bytes=0 -> div-by-zero panic on Bloom::check).
+        let mut zero_bits = valid[..45].to_vec();
+        zero_bits[1..9].copy_from_slice(&0u64.to_le_bytes());
+        assert!(
+            BloomFilterData::new(zero_bits)
+                .and_then(|d| {
+                    let b = d.to_bloom::<ChunkHash>()?;
+                    let _ = b.check(&test_hash(1));
+                    Ok(())
+                })
+                .is_err(),
+            "zero-bit 45B bloomfilter payload must be rejected cleanly before Bloom::check panic"
+        );
+
+        // Excessive k_num = u32::MAX payload (46 bytes: 45B header + 1B bitmap -> 40s+ CPU DoS on check).
+        let mut huge_k = valid[..46].to_vec();
+        huge_k[1..9].copy_from_slice(&1u64.to_le_bytes());
+        huge_k[9..13].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(
+            BloomFilterData::new(huge_k)
+                .and_then(|d| d.to_bloom::<ChunkHash>())
+                .is_err(),
+            "excessive k_num (u32::MAX) 46B bloomfilter payload must be rejected before CPU DoS"
+        );
     }
 }
