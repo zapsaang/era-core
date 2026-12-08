@@ -13,7 +13,6 @@ use era_engine::{
 };
 use indicatif::{HumanBytes, HumanDuration, ProgressStyle};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 use tracing::{error, info, warn};
 use zeroize::Zeroizing;
@@ -22,22 +21,6 @@ use zeroize::Zeroizing;
 pub enum RepairOutcome {
     Complete,
     DryRunPending,
-}
-
-fn reject_symlink_path(path: &Path, label: &str) -> Result<()> {
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            anyhow::bail!(
-                "Refusing to write {label} through symbolic link '{}'",
-                path.display()
-            );
-        }
-        Ok(_) => Ok(()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(err) => {
-            Err(err).with_context(|| format!("Failed to inspect {label} path '{}'", path.display()))
-        }
-    }
 }
 
 fn validate_existing_volume_target(path: &Path, label: &str) -> Result<()> {
@@ -91,17 +74,17 @@ fn collect_raw_archive_volume_paths(
     paths
 }
 
-fn write_file_atomic_no_follow(
+fn stage_file_atomic_no_follow(
     target: &Path,
     contents: &[u8],
     unix_mode: Option<u32>,
     label: &str,
-) -> Result<()> {
+) -> Result<PathBuf> {
+    use std::ffi::OsString;
     use std::fs::OpenOptions;
     use std::io::Write;
 
-    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-    reject_symlink_path(target, label)?;
+    validate_existing_volume_target(target, label)?;
 
     let parent = target
         .parent()
@@ -109,24 +92,56 @@ fn write_file_atomic_no_follow(
         .unwrap_or_else(|| Path::new("."));
     let file_name = target
         .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
         .ok_or_else(|| anyhow::anyhow!("Invalid {label} path '{}'", target.display()))?;
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent.join(format!(".{file_name}.era-tmp.{}.{seq}", std::process::id()));
 
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        if let Some(mode) = unix_mode {
-            opts.mode(mode);
+    let mut open_err = None;
+    let mut staged = None;
+    for _ in 0..16 {
+        let rand_bytes = era_crypto::Salt::generate();
+        let rand_hex: String = rand_bytes.as_bytes()[..8]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let mut tmp_name = OsString::from(".");
+        tmp_name.push(file_name);
+        tmp_name.push(format!(".era-tmp.{}.{rand_hex}", std::process::id()));
+        let tmp_path = parent.join(tmp_name);
+
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            if let Some(mode) = unix_mode {
+                opts.mode(mode);
+            }
+        }
+
+        match opts.open(&tmp_path) {
+            Ok(file) => {
+                staged = Some((tmp_path, file));
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                open_err = Some(err);
+                continue;
+            }
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("Failed to stage {label} at {}", tmp_path.display()));
+            }
         }
     }
 
-    let mut file = opts
-        .open(&tmp_path)
-        .with_context(|| format!("Failed to stage {label} at {}", tmp_path.display()))?;
+    let (tmp_path, mut file) = staged.ok_or_else(|| {
+        let detail = open_err
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "temporary filename collision".to_string());
+        anyhow::anyhow!(
+            "Failed to stage {label} near {}: {detail}",
+            target.display()
+        )
+    })?;
 
     let write_res = (|| -> Result<()> {
         #[cfg(unix)]
@@ -148,9 +163,16 @@ fn write_file_atomic_no_follow(
         return Err(err);
     }
 
-    reject_symlink_path(target, label)?;
-    if let Err(err) = std::fs::rename(&tmp_path, target) {
-        let _ = std::fs::remove_file(&tmp_path);
+    Ok(tmp_path)
+}
+
+fn commit_staged_file(tmp_path: &Path, target: &Path, label: &str) -> Result<()> {
+    if let Err(err) = validate_existing_volume_target(target, label) {
+        let _ = std::fs::remove_file(tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(tmp_path, target) {
+        let _ = std::fs::remove_file(tmp_path);
         return Err(err)
             .with_context(|| format!("Failed to commit {label} to {}", target.display()));
     }
@@ -184,11 +206,7 @@ fn prompt_for_passwords() -> Result<Vec<Zeroizing<String>>> {
     Ok(passwords)
 }
 
-/// Get password with confirmation for new archives
-///
-/// This ensures users don't accidentally mistype their password when creating
-/// an archive. If password is provided via CLI, skip confirmation (for scripting).
-/// Collect creation passwords, confirming the first one when interactive.
+/// Collect creation passwords, confirming every password when entered interactively.
 fn get_passwords_with_confirmation(
     passwords: &[Zeroizing<String>],
     shares: Option<usize>,
@@ -198,18 +216,11 @@ fn get_passwords_with_confirmation(
     }
     if let Some(n) = shares {
         let mut result = Vec::with_capacity(n);
-        let p = Zeroizing::new(
-            Password::with_theme(&ColorfulTheme::default())
-                .with_prompt("Enter encryption password 1/".to_string() + &n.to_string())
-                .with_confirmation("Confirm password", "Passwords do not match")
-                .interact()
-                .context("Failed to read password")?,
-        );
-        result.push(p);
-        for i in 1..n {
+        for i in 0..n {
             let p = Zeroizing::new(
                 Password::with_theme(&ColorfulTheme::default())
                     .with_prompt(format!("Enter encryption password {}/{}", i + 1, n))
+                    .with_confirmation("Confirm password", "Passwords do not match")
                     .interact()
                     .context("Failed to read password")?,
             );
@@ -1100,6 +1111,29 @@ fn collect_create_inputs(
     })
 }
 
+async fn cleanup_failed_create_outputs(
+    staging_base: Option<PathBuf>,
+    output: &Path,
+    resolved_volume_count: Option<usize>,
+    preexisting_volumes: std::collections::HashSet<PathBuf>,
+) {
+    if let Some(staged) = staging_base {
+        let _ =
+            tokio::task::spawn_blocking(move || era_engine::cleanup_staged_archive_files(&staged))
+                .await;
+    } else {
+        let output_owned = output.to_path_buf();
+        let _ = tokio::task::spawn_blocking(move || {
+            cleanup_created_volume_files(
+                &output_owned,
+                resolved_volume_count,
+                &preexisting_volumes,
+            );
+        })
+        .await;
+    }
+}
+
 fn cleanup_created_volume_files(
     output: &Path,
     expected_volumes: Option<usize>,
@@ -1203,6 +1237,28 @@ pub async fn create(args: CreateArgs<'_>) -> Result<()> {
         shares,
     )?;
 
+    if threshold.is_none() && passwords.len() > 1 {
+        anyhow::bail!("Multiple --password values require --threshold and --shares");
+    }
+    if threshold.is_none() && hybrid_certificate_paths.len() > 1 {
+        anyhow::bail!("Multiple --hybrid-certificate values require --threshold and --shares");
+    }
+    if threshold.is_some() {
+        check_threshold_duplicates(passwords, &[])?;
+        if !passwords.is_empty()
+            || certificate_path.is_some()
+            || !hybrid_certificate_paths.is_empty()
+        {
+            validate_threshold_args(
+                threshold,
+                shares,
+                passwords.len(),
+                hybrid_certificate_paths.len(),
+                certificate_path.is_some(),
+            )?;
+        }
+    }
+
     // Load certificates
     let certificate = if let Some(path) = certificate_path {
         warn!(
@@ -1233,13 +1289,8 @@ pub async fn create(args: CreateArgs<'_>) -> Result<()> {
         hybrid_certificates.len(),
         certificate.is_some(),
     )?;
-    check_threshold_duplicates(&passwords, &hybrid_certificates)?;
-
-    if threshold.is_none() && passwords.len() > 1 {
-        anyhow::bail!("Multiple --password values require --threshold and --shares");
-    }
-    if threshold.is_none() && hybrid_certificates.len() > 1 {
-        anyhow::bail!("Multiple --hybrid-certificate values require --threshold and --shares");
+    if threshold.is_some() {
+        check_threshold_duplicates(&passwords, &hybrid_certificates)?;
     }
 
     // Handle Volume Count Override for Matrix
@@ -1342,12 +1393,13 @@ pub async fn create(args: CreateArgs<'_>) -> Result<()> {
     ) {
         Ok(b) => b,
         Err(err) => {
-            if let Some(staged) = staging_base {
-                let _ = tokio::task::spawn_blocking(move || {
-                    era_engine::cleanup_staged_archive_files(&staged)
-                })
-                .await;
-            }
+            cleanup_failed_create_outputs(
+                staging_base,
+                output,
+                resolved_volume_count,
+                preexisting_volumes,
+            )
+            .await;
             return Err(err);
         }
     };
@@ -1359,12 +1411,13 @@ pub async fn create(args: CreateArgs<'_>) -> Result<()> {
     let mut writer = match builder.build().await {
         Ok(w) => w,
         Err(e) => {
-            if let Some(staged) = staging_base {
-                let _ = tokio::task::spawn_blocking(move || {
-                    era_engine::cleanup_staged_archive_files(&staged)
-                })
-                .await;
-            }
+            cleanup_failed_create_outputs(
+                staging_base,
+                output,
+                resolved_volume_count,
+                preexisting_volumes,
+            )
+            .await;
             return Err(anyhow::anyhow!("Failed to create archive: {}", e));
         }
     };
@@ -1382,7 +1435,7 @@ pub async fn create(args: CreateArgs<'_>) -> Result<()> {
             .progress_chars("█▓▒░-"),
     );
 
-    let write_result: Result<_> = async {
+    let write_files_result: Result<()> = async {
         for (disk_path, stored_path) in files_to_process {
             pb.set_message(format!("{}", disk_path.display()));
             writer
@@ -1396,25 +1449,36 @@ pub async fn create(args: CreateArgs<'_>) -> Result<()> {
             "✓ Packing complete in {}",
             HumanDuration(start_time.elapsed())
         ));
-
-        writer
-            .finalize()
-            .await
-            .context("Failed to finalize archive")
+        Ok(())
     }
     .await;
 
-    let stats = match write_result {
+    if let Err(err) = write_files_result {
+        drop(writer);
+        cleanup_failed_create_outputs(
+            staging_base,
+            output,
+            resolved_volume_count,
+            preexisting_volumes,
+        )
+        .await;
+        return Err(err);
+    }
+
+    let stats = match writer
+        .finalize()
+        .await
+        .context("Failed to finalize archive")
+    {
         Ok(stats) => stats,
         Err(err) => {
-            if let Some(staged) = staging_base {
-                let _ = tokio::task::spawn_blocking(move || {
-                    era_engine::cleanup_staged_archive_files(&staged)
-                })
-                .await;
-            } else {
-                cleanup_created_volume_files(output, resolved_volume_count, &preexisting_volumes);
-            }
+            cleanup_failed_create_outputs(
+                staging_base,
+                output,
+                resolved_volume_count,
+                preexisting_volumes,
+            )
+            .await;
             return Err(err);
         }
     };
@@ -1556,6 +1620,64 @@ pub async fn list(
     Ok(())
 }
 
+struct AccessControlSummary {
+    policy_summary: String,
+    total_recipients: usize,
+    recipient_summary: String,
+    hybrid_count: usize,
+    password_count: usize,
+    legacy_x25519_count: usize,
+}
+
+fn format_access_control_summary(
+    recipients: &[era_engine::RecipientSlot],
+    access_policy: era_engine::AccessPolicy,
+) -> AccessControlSummary {
+    let mut hybrid_count = 0usize;
+    let mut password_count = 0usize;
+    let mut legacy_x25519_count = 0usize;
+    let mut fido2_count = 0usize;
+    let mut other_count = 0usize;
+    for slot in recipients {
+        match slot.r_type() {
+            era_engine::RecipientType::HybridKem => hybrid_count += 1,
+            era_engine::RecipientType::Argon2idPassword => password_count += 1,
+            era_engine::RecipientType::X25519PubKey => legacy_x25519_count += 1,
+            era_engine::RecipientType::Fido2Hmac => fido2_count += 1,
+            _ => other_count += 1,
+        }
+    }
+    let total_recipients = recipients.len();
+    let policy_summary = match access_policy {
+        era_engine::AccessPolicy::AnyOfN => {
+            "AnyOfN (OR — any single credential unlocks Master Key)".to_string()
+        }
+        era_engine::AccessPolicy::Threshold(t) => {
+            format!("Threshold ({}-of-{})", t, total_recipients)
+        }
+        _ => "Unknown (unsupported policy)".to_string(),
+    };
+    let mut recipient_parts = vec![
+        format!("HybridKem: {}", hybrid_count),
+        format!("Argon2idPassword: {}", password_count),
+        format!("X25519PubKey: {}", legacy_x25519_count),
+    ];
+    if fido2_count > 0 {
+        recipient_parts.push(format!("Fido2Hmac: {}", fido2_count));
+    }
+    if other_count > 0 {
+        recipient_parts.push(format!("Other: {}", other_count));
+    }
+    AccessControlSummary {
+        policy_summary,
+        total_recipients,
+        recipient_summary: recipient_parts.join(", "),
+        hybrid_count,
+        password_count,
+        legacy_x25519_count,
+    }
+}
+
 /// Show information about an ERA archive
 pub async fn info(
     archive: &Path,
@@ -1603,75 +1725,42 @@ pub async fn info(
         "  KDF Time Cost:      {}",
         header.config().encryption.kdf_time_cost
     );
-    let mut hybrid_count = 0usize;
-    let mut password_count = 0usize;
-    let mut legacy_x25519_count = 0usize;
-    let mut fido2_count = 0usize;
-    let mut other_count = 0usize;
-    for slot in header.recipients() {
-        match slot.r_type() {
-            era_engine::RecipientType::HybridKem => hybrid_count += 1,
-            era_engine::RecipientType::Argon2idPassword => password_count += 1,
-            era_engine::RecipientType::X25519PubKey => legacy_x25519_count += 1,
-            era_engine::RecipientType::Fido2Hmac => fido2_count += 1,
-            _ => other_count += 1,
-        }
-    }
-    let total_recipients = header.recipients().len();
-    let policy_summary = match header.access_policy() {
-        era_engine::AccessPolicy::AnyOfN => {
-            "AnyOfN (OR — any single credential unlocks Master Key)".to_string()
-        }
-        era_engine::AccessPolicy::Threshold(t) => {
-            format!("Threshold ({}-of-{})", t, total_recipients)
-        }
-        _ => "Unknown (unsupported policy)".to_string(),
-    };
-    let mut recipient_parts = vec![
-        format!("HybridKem: {}", hybrid_count),
-        format!("Argon2idPassword: {}", password_count),
-        format!("X25519PubKey: {}", legacy_x25519_count),
-    ];
-    if fido2_count > 0 {
-        recipient_parts.push(format!("Fido2Hmac: {}", fido2_count));
-    }
-    if other_count > 0 {
-        recipient_parts.push(format!("Other: {}", other_count));
-    }
+    let summary = format_access_control_summary(header.recipients(), header.access_policy());
 
     info!("");
     info!("Access Control:");
-    info!("  Access Policy: {}", policy_summary);
+    info!("  Access Policy: {}", summary.policy_summary);
     info!(
         "  Recipients:    {} total ({})",
-        total_recipients,
-        recipient_parts.join(", ")
+        summary.total_recipients, summary.recipient_summary
     );
     info!("");
     info!("Contents:");
     info!("  Total Files:  {}", catalog.file_count);
     info!("  Total Size:   {}", HumanBytes(catalog.total_size));
 
-    if legacy_x25519_count > 0 {
+    if summary.legacy_x25519_count > 0 {
         warn!(
             "Archive contains {} legacy X25519PubKey recipient slot(s) without post-quantum protection; \
              consider migrating via `era repack --hybrid-certificate ...`.",
-            legacy_x25519_count
+            summary.legacy_x25519_count
         );
     }
-    if matches!(header.access_policy(), era_engine::AccessPolicy::AnyOfN) && total_recipients > 1 {
+    if matches!(header.access_policy(), era_engine::AccessPolicy::AnyOfN)
+        && summary.total_recipients > 1
+    {
         warn!(
             "Archive uses AnyOfN with {} recipients (weakest-link: any single slot unlocks Master Key). \
              Consider migrating with `era repack` to Threshold (keeping password slots < threshold).",
-            total_recipients
+            summary.total_recipients
         );
     }
     if let era_engine::AccessPolicy::Threshold(t) = header.access_policy() {
-        if hybrid_count > 0 && (password_count as u32) >= t {
+        if summary.hybrid_count > 0 && (summary.password_count as u32) >= t {
             warn!(
                 "Mixed threshold archive has {} Argon2idPassword slot(s) >= threshold {}; passwords alone \
                  can unlock the archive and bypass the HybridKem slot.",
-                password_count, t
+                summary.password_count, t
             );
         }
     }
@@ -2118,6 +2207,7 @@ pub struct RepackArgs<'a> {
     pub hybrid_certificate_paths: &'a [PathBuf],
     pub threshold: Option<usize>,
     pub shares: Option<usize>,
+    pub config_path: Option<&'a Path>,
     pub compact: bool,
     pub compression_level: Option<i32>,
     pub no_compression: bool,
@@ -2133,6 +2223,175 @@ pub struct RepackArgs<'a> {
     pub max_output_bytes: Option<u64>,
 }
 
+fn configure_inherited_repack_auth(
+    mut writer_builder: era_engine::ArchiveWriterBuilder,
+    source_access_policy: era_engine::AccessPolicy,
+    source_recipients: &[era_engine::RecipientSlot],
+    effective_passwords: &[Zeroizing<String>],
+    keypairs: &[era_crypto::EitherKeyPair],
+) -> Result<era_engine::ArchiveWriterBuilder> {
+    let password_slots: Vec<_> = source_recipients
+        .iter()
+        .filter(|r| matches!(r.r_type(), era_engine::RecipientType::Argon2idPassword))
+        .collect();
+    let legacy_slots: Vec<_> = source_recipients
+        .iter()
+        .filter(|r| matches!(r.r_type(), era_engine::RecipientType::X25519PubKey))
+        .collect();
+    let hybrid_slots: Vec<_> = source_recipients
+        .iter()
+        .filter(|r| matches!(r.r_type(), era_engine::RecipientType::HybridKem))
+        .collect();
+    if password_slots.len() + legacy_slots.len() + hybrid_slots.len() != source_recipients.len() {
+        anyhow::bail!(
+            "Source archive contains unsupported recipient slot type(s) that cannot be automatically preserved during repack. Use explicit destination auth options."
+        );
+    }
+
+    match source_access_policy {
+        era_engine::AccessPolicy::AnyOfN => {
+            if password_slots.len() == 1 && legacy_slots.len() == 1 && hybrid_slots.is_empty() {
+                anyhow::bail!(
+                    "Source archive uses combined legacy certificate + password authentication, which cannot be automatically preserved during repack. Use explicit destination auth options (--certificate, --dest-password)."
+                );
+            } else if password_slots.len() == 1
+                && hybrid_slots.len() == 1
+                && legacy_slots.is_empty()
+            {
+                anyhow::bail!(
+                    "Source archive uses combined hybrid certificate + password authentication, which cannot be automatically preserved during repack. Use explicit destination auth options (--hybrid-certificate, --dest-password)."
+                );
+            } else if password_slots.len() == 1
+                && legacy_slots.is_empty()
+                && hybrid_slots.is_empty()
+            {
+                if effective_passwords.len() != 1 {
+                    anyhow::bail!(
+                        "Source archive requires exactly one password for repack. Use explicit destination auth options."
+                    );
+                }
+                if effective_passwords[0].is_empty() {
+                    anyhow::bail!("Destination password must not be empty");
+                }
+                writer_builder = writer_builder.password(effective_passwords[0].as_str());
+            } else if legacy_slots.len() == 1
+                && password_slots.is_empty()
+                && hybrid_slots.is_empty()
+            {
+                let key_id = legacy_slots[0].key_id().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Source certificate slot missing key_id; cannot auto-determine destination auth. Use explicit destination auth options."
+                    )
+                })?;
+                let matched = keypairs.iter().find(|kp| {
+                    if let era_crypto::EitherKeyPair::Legacy(k) = kp {
+                        k.certificate().key_id().get(..8) == Some(key_id.as_slice())
+                    } else {
+                        false
+                    }
+                });
+                if let Some(era_crypto::EitherKeyPair::Legacy(k)) = matched {
+                    warn!(
+                        "Repack is preserving legacy X25519 certificate protection (classical security only; prefer --hybrid-certificate to upgrade to post-quantum ML-KEM-768)."
+                    );
+                    writer_builder = writer_builder.certificate(k.certificate());
+                } else {
+                    anyhow::bail!(
+                        "Source archive requires a matching legacy keypair for repack. Use explicit destination auth options."
+                    );
+                }
+            } else if hybrid_slots.len() == 1
+                && password_slots.is_empty()
+                && legacy_slots.is_empty()
+            {
+                let hybrid_keypairs: Vec<_> = keypairs
+                    .iter()
+                    .filter_map(|kp| match kp {
+                        era_crypto::EitherKeyPair::Hybrid(k) => Some(k),
+                        _ => None,
+                    })
+                    .collect();
+                if hybrid_keypairs.len() != 1 {
+                    anyhow::bail!(
+                        "Source archive requires exactly one hybrid keypair for repack. Use explicit destination auth options."
+                    );
+                }
+                writer_builder =
+                    writer_builder.hybrid_certificate(hybrid_keypairs[0].certificate());
+            } else {
+                anyhow::bail!(
+                    "Source archive has an auth configuration that cannot be automatically preserved during repack. Use explicit destination auth options (--certificate, --hybrid-certificate, --dest-password, --threshold, --shares)."
+                );
+            }
+        }
+        era_engine::AccessPolicy::Threshold(t) => {
+            if !legacy_slots.is_empty() {
+                anyhow::bail!(
+                    "Source archive uses legacy certificate threshold mode which cannot be automatically preserved during repack. Use explicit destination auth options."
+                );
+            }
+
+            if !password_slots.is_empty() && hybrid_slots.is_empty() {
+                if (t as usize) < password_slots.len() {
+                    anyhow::bail!(
+                        "Source archive uses a threshold password policy where fewer than all passwords are required to unlock. Auto-preservation is disabled for security; use explicit destination auth options."
+                    );
+                }
+                if effective_passwords.len() != password_slots.len() {
+                    anyhow::bail!(
+                        "Source archive uses threshold password mode with {} passwords, but {} were provided. Use explicit destination auth options.",
+                        password_slots.len(),
+                        effective_passwords.len()
+                    );
+                }
+                if effective_passwords.iter().any(|p| p.is_empty()) {
+                    anyhow::bail!("Destination password must not be empty");
+                }
+                writer_builder = writer_builder.password(effective_passwords[0].as_str());
+                for pw in &effective_passwords[1..] {
+                    writer_builder = writer_builder.add_password(pw.as_str());
+                }
+                writer_builder =
+                    writer_builder.access_policy(era_engine::AccessPolicy::Threshold(t));
+            } else if !hybrid_slots.is_empty() && password_slots.is_empty() {
+                if (t as usize) < hybrid_slots.len() {
+                    anyhow::bail!(
+                        "Source archive uses a threshold hybrid certificate policy where fewer than all certificates are required to unlock. Auto-preservation is disabled for security; use explicit destination auth options."
+                    );
+                }
+                let hybrid_keypairs: Vec<_> = keypairs
+                    .iter()
+                    .filter_map(|kp| match kp {
+                        era_crypto::EitherKeyPair::Hybrid(k) => Some(k),
+                        _ => None,
+                    })
+                    .collect();
+                if hybrid_keypairs.len() != hybrid_slots.len() {
+                    anyhow::bail!(
+                        "Source archive uses threshold hybrid certificate mode with {} certificates, but {} hybrid keypairs were provided. Use explicit destination auth options.",
+                        hybrid_slots.len(),
+                        hybrid_keypairs.len()
+                    );
+                }
+                writer_builder =
+                    writer_builder.hybrid_certificate(hybrid_keypairs[0].certificate());
+                for k in &hybrid_keypairs[1..] {
+                    writer_builder = writer_builder.add_hybrid_certificate(k.certificate());
+                }
+                writer_builder =
+                    writer_builder.access_policy(era_engine::AccessPolicy::Threshold(t));
+            } else {
+                anyhow::bail!(
+                    "Source archive has a mixed threshold auth configuration that cannot be automatically preserved during repack. Use explicit destination auth options."
+                );
+            }
+        }
+        _ => anyhow::bail!("Unsupported source access policy for repack"),
+    }
+
+    Ok(writer_builder)
+}
+
 /// Repack an ERA archive with new parameters
 pub async fn repack(args: RepackArgs<'_>) -> Result<()> {
     let RepackArgs {
@@ -2146,6 +2405,7 @@ pub async fn repack(args: RepackArgs<'_>) -> Result<()> {
         hybrid_certificate_paths,
         threshold,
         shares,
+        config_path,
         compact,
         compression_level,
         no_compression,
@@ -2165,7 +2425,13 @@ pub async fn repack(args: RepackArgs<'_>) -> Result<()> {
         anyhow::bail!("Destination password must not be empty");
     }
 
-    let mut config = if compact {
+    let mut config = if let Some(path) = config_path {
+        info!("Loading configuration from: {}", path.display());
+        let content = std::fs::read_to_string(path)
+            .with_context(|| format!("Failed to read config file: {}", path.display()))?;
+        toml::from_str(&content)
+            .with_context(|| format!("Failed to parse config file: {}", path.display()))?
+    } else if compact {
         info!("Using compact preset (Zstd-19, 16MB blocks, k=32)");
         ArchiveConfig::compact_preset()
     } else {
@@ -2208,6 +2474,48 @@ pub async fn repack(args: RepackArgs<'_>) -> Result<()> {
         shares,
     )?;
 
+    if threshold.is_none() && (dest_password.len() > 1 || hybrid_certificate_paths.len() > 1) {
+        anyhow::bail!(
+            "Multiple --dest-password / --hybrid-certificate values require --threshold and --shares"
+        );
+    }
+    if threshold.is_some() {
+        check_threshold_duplicates(dest_password, &[])?;
+        if !dest_password.is_empty()
+            || certificate_path.is_some()
+            || !hybrid_certificate_paths.is_empty()
+        {
+            validate_threshold_args(
+                threshold,
+                shares,
+                dest_password.len(),
+                hybrid_certificate_paths.len(),
+                certificate_path.is_some(),
+            )?;
+        }
+    }
+
+    let dest_certificate = if let Some(path) = certificate_path {
+        warn!(
+            "Legacy X25519 --certificate provides classical security only (vulnerable to Harvest-Now-Decrypt-Later; prefer --hybrid-certificate for post-quantum ML-KEM-768 protection)."
+        );
+        let cert = era_crypto::load_public_key_from_pem(path)
+            .map_err(|e| anyhow::anyhow!("Failed to load certificate: {}", e))?;
+        Some(cert)
+    } else {
+        None
+    };
+
+    let dest_hybrid_certs = load_hybrid_certificates(hybrid_certificate_paths)?;
+    if threshold.is_some() {
+        check_threshold_duplicates(dest_password, &dest_hybrid_certs)?;
+    }
+
+    let has_explicit_dest_auth = dest_certificate.is_some()
+        || !dest_hybrid_certs.is_empty()
+        || threshold.is_some()
+        || !dest_password.is_empty();
+
     info!(
         "Repacking archive: {} -> {}",
         input.display(),
@@ -2224,187 +2532,25 @@ pub async fn repack(args: RepackArgs<'_>) -> Result<()> {
         .context("Failed to open source archive")?;
     let source_access_policy = reader.header().access_policy();
     let source_recipients = reader.header().recipients().to_vec();
-    drop(reader);
-
-    let source_providers = resolved_creds.build_providers();
-
-    let dest_certificate = if let Some(path) = certificate_path {
-        warn!(
-            "Legacy X25519 --certificate provides classical security only (vulnerable to Harvest-Now-Decrypt-Later; prefer --hybrid-certificate for post-quantum ML-KEM-768 protection)."
-        );
-        let cert = era_crypto::load_public_key_from_pem(path)
-            .map_err(|e| anyhow::anyhow!("Failed to load certificate: {}", e))?;
-        Some(cert)
-    } else {
-        None
-    };
-
-    let dest_hybrid_certs = load_hybrid_certificates(hybrid_certificate_paths)?;
-
-    let has_explicit_dest_auth = dest_certificate.is_some()
-        || !dest_hybrid_certs.is_empty()
-        || threshold.is_some()
-        || !dest_password.is_empty();
+    if config_path.is_none() {
+        config.encryption = reader.header().config().encryption.clone();
+        config
+            .validate()
+            .context("Invalid inherited encryption configuration")?;
+    }
 
     let writer_builder = ArchiveWriter::builder(output).config(config.clone());
     let mut writer_builder =
         apply_writer_overrides(writer_builder, max_volume_size, block_target_size);
 
     if !has_explicit_dest_auth {
-        let keypairs = &resolved_creds.keypairs;
-        let password_slots: Vec<_> = source_recipients
-            .iter()
-            .filter(|r| matches!(r.r_type(), era_engine::RecipientType::Argon2idPassword))
-            .collect();
-        let legacy_slots: Vec<_> = source_recipients
-            .iter()
-            .filter(|r| matches!(r.r_type(), era_engine::RecipientType::X25519PubKey))
-            .collect();
-        let hybrid_slots: Vec<_> = source_recipients
-            .iter()
-            .filter(|r| matches!(r.r_type(), era_engine::RecipientType::HybridKem))
-            .collect();
-        if password_slots.len() + legacy_slots.len() + hybrid_slots.len() != source_recipients.len()
-        {
-            anyhow::bail!(
-                "Source archive contains unsupported recipient slot type(s) that cannot be automatically preserved during repack. Use explicit destination auth options."
-            );
-        }
-
-        match source_access_policy {
-            era_engine::AccessPolicy::AnyOfN => {
-                if password_slots.len() == 1 && legacy_slots.len() == 1 && hybrid_slots.is_empty() {
-                    anyhow::bail!(
-                        "Source archive uses combined legacy certificate + password authentication, which cannot be automatically preserved during repack. Use explicit destination auth options (--certificate, --dest-password)."
-                    );
-                } else if password_slots.len() == 1
-                    && hybrid_slots.len() == 1
-                    && legacy_slots.is_empty()
-                {
-                    anyhow::bail!(
-                        "Source archive uses combined hybrid certificate + password authentication, which cannot be automatically preserved during repack. Use explicit destination auth options (--hybrid-certificate, --dest-password)."
-                    );
-                } else if password_slots.len() == 1
-                    && legacy_slots.is_empty()
-                    && hybrid_slots.is_empty()
-                {
-                    if effective_passwords.len() != 1 {
-                        anyhow::bail!(
-                            "Source archive requires exactly one password for repack. Use explicit destination auth options."
-                        );
-                    }
-                    writer_builder = writer_builder.password(effective_passwords[0].as_str());
-                } else if legacy_slots.len() == 1
-                    && password_slots.is_empty()
-                    && hybrid_slots.is_empty()
-                {
-                    let key_id = legacy_slots[0].key_id().ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "Source certificate slot missing key_id; cannot auto-determine destination auth. Use explicit destination auth options."
-                        )
-                    })?;
-                    let matched = keypairs.iter().find(|kp| {
-                        if let era_crypto::EitherKeyPair::Legacy(k) = kp {
-                            k.certificate().key_id().get(..8) == Some(key_id.as_slice())
-                        } else {
-                            false
-                        }
-                    });
-                    if let Some(era_crypto::EitherKeyPair::Legacy(k)) = matched {
-                        warn!(
-                            "Repack is preserving legacy X25519 certificate protection (classical security only; prefer --hybrid-certificate to upgrade to post-quantum ML-KEM-768)."
-                        );
-                        writer_builder = writer_builder.certificate(k.certificate());
-                    } else {
-                        anyhow::bail!(
-                            "Source archive requires a matching legacy keypair for repack. Use explicit destination auth options."
-                        );
-                    }
-                } else if hybrid_slots.len() == 1
-                    && password_slots.is_empty()
-                    && legacy_slots.is_empty()
-                {
-                    let hybrid_keypairs: Vec<_> = keypairs
-                        .iter()
-                        .filter_map(|kp| match kp {
-                            era_crypto::EitherKeyPair::Hybrid(k) => Some(k),
-                            _ => None,
-                        })
-                        .collect();
-                    if hybrid_keypairs.len() != 1 {
-                        anyhow::bail!(
-                            "Source archive requires exactly one hybrid keypair for repack. Use explicit destination auth options."
-                        );
-                    }
-                    writer_builder =
-                        writer_builder.hybrid_certificate(hybrid_keypairs[0].certificate());
-                } else {
-                    anyhow::bail!(
-                        "Source archive has an auth configuration that cannot be automatically preserved during repack. Use explicit destination auth options (--certificate, --hybrid-certificate, --dest-password, --threshold, --shares)."
-                    );
-                }
-            }
-            era_engine::AccessPolicy::Threshold(t) => {
-                if !legacy_slots.is_empty() {
-                    anyhow::bail!(
-                        "Source archive uses legacy certificate threshold mode which cannot be automatically preserved during repack. Use explicit destination auth options."
-                    );
-                }
-
-                if !password_slots.is_empty() && hybrid_slots.is_empty() {
-                    if (t as usize) < password_slots.len() {
-                        anyhow::bail!(
-                            "Source archive uses a threshold password policy where fewer than all passwords are required to unlock. Auto-preservation is disabled for security; use explicit destination auth options."
-                        );
-                    }
-                    if effective_passwords.len() != password_slots.len() {
-                        anyhow::bail!(
-                            "Source archive uses threshold password mode with {} passwords, but {} were provided. Use explicit destination auth options.",
-                            password_slots.len(),
-                            effective_passwords.len()
-                        );
-                    }
-                    writer_builder = writer_builder.password(effective_passwords[0].as_str());
-                    for pw in &effective_passwords[1..] {
-                        writer_builder = writer_builder.add_password(pw.as_str());
-                    }
-                    writer_builder =
-                        writer_builder.access_policy(era_engine::AccessPolicy::Threshold(t));
-                } else if !hybrid_slots.is_empty() && password_slots.is_empty() {
-                    if (t as usize) < hybrid_slots.len() {
-                        anyhow::bail!(
-                            "Source archive uses a threshold hybrid certificate policy where fewer than all certificates are required to unlock. Auto-preservation is disabled for security; use explicit destination auth options."
-                        );
-                    }
-                    let hybrid_keypairs: Vec<_> = keypairs
-                        .iter()
-                        .filter_map(|kp| match kp {
-                            era_crypto::EitherKeyPair::Hybrid(k) => Some(k),
-                            _ => None,
-                        })
-                        .collect();
-                    if hybrid_keypairs.len() != hybrid_slots.len() {
-                        anyhow::bail!(
-                            "Source archive uses threshold hybrid certificate mode with {} certificates, but {} hybrid keypairs were provided. Use explicit destination auth options.",
-                            hybrid_slots.len(),
-                            hybrid_keypairs.len()
-                        );
-                    }
-                    writer_builder =
-                        writer_builder.hybrid_certificate(hybrid_keypairs[0].certificate());
-                    for k in &hybrid_keypairs[1..] {
-                        writer_builder = writer_builder.add_hybrid_certificate(k.certificate());
-                    }
-                    writer_builder =
-                        writer_builder.access_policy(era_engine::AccessPolicy::Threshold(t));
-                } else {
-                    anyhow::bail!(
-                        "Source archive has a mixed threshold auth configuration that cannot be automatically preserved during repack. Use explicit destination auth options."
-                    );
-                }
-            }
-            _ => anyhow::bail!("Unsupported source access policy for repack"),
-        }
+        writer_builder = configure_inherited_repack_auth(
+            writer_builder,
+            source_access_policy,
+            &source_recipients,
+            effective_passwords,
+            &resolved_creds.keypairs,
+        )?;
     } else {
         let dest_pw_source: Vec<Zeroizing<String>> = if !dest_password.is_empty() {
             dest_password.to_vec()
@@ -2416,6 +2562,10 @@ pub async fn repack(args: RepackArgs<'_>) -> Result<()> {
             Vec::new()
         };
 
+        if dest_pw_source.iter().any(|p| p.is_empty()) {
+            anyhow::bail!("Destination password must not be empty");
+        }
+
         validate_threshold_args(
             threshold,
             shares,
@@ -2423,12 +2573,8 @@ pub async fn repack(args: RepackArgs<'_>) -> Result<()> {
             dest_hybrid_certs.len(),
             dest_certificate.is_some(),
         )?;
-        check_threshold_duplicates(&dest_pw_source, &dest_hybrid_certs)?;
-
-        if threshold.is_none() && (dest_pw_source.len() > 1 || dest_hybrid_certs.len() > 1) {
-            anyhow::bail!(
-                "Multiple --dest-password / --hybrid-certificate values require --threshold and --shares"
-            );
+        if threshold.is_some() {
+            check_threshold_duplicates(&dest_pw_source, &dest_hybrid_certs)?;
         }
 
         writer_builder = configure_builder_auth(
@@ -2445,15 +2591,10 @@ pub async fn repack(args: RepackArgs<'_>) -> Result<()> {
     let repack_options = era_engine::RepackOptions::new()
         .force(force)
         .max_output_bytes(max_output_bytes);
-    let stats = era_engine::repack_archive_with_builder_options(
-        input,
-        output,
-        source_providers,
-        writer_builder,
-        &repack_options,
-    )
-    .await
-    .context("Failed to repack archive")?;
+    let stats =
+        era_engine::repack_archive_from_reader(reader, output, writer_builder, &repack_options)
+            .await
+            .context("Failed to repack archive")?;
 
     info!("");
     info!(
@@ -2516,15 +2657,15 @@ pub async fn keygen(
         }
     };
 
-    let pub_path = PathBuf::from(format!("{}.pub", priv_path.display()));
+    let mut pub_os = priv_path.as_os_str().to_os_string();
+    pub_os.push(".pub");
+    let pub_path = PathBuf::from(pub_os);
 
-    reject_symlink_path(&priv_path, "private key")?;
-    reject_symlink_path(&pub_path, "public key")?;
+    validate_existing_volume_target(&priv_path, "private key")?;
+    validate_existing_volume_target(&pub_path, "public key")?;
 
-    if (std::fs::symlink_metadata(&priv_path).is_ok()
-        || std::fs::symlink_metadata(&pub_path).is_ok())
-        && !force
-    {
+    let priv_preexisted = std::fs::symlink_metadata(&priv_path).is_ok();
+    if (priv_preexisted || std::fs::symlink_metadata(&pub_path).is_ok()) && !force {
         let overwrite = prompt_for_confirm("File already exists. Overwrite?")?;
         if !overwrite {
             bail!("Key generation aborted");
@@ -2592,9 +2733,27 @@ pub async fn keygen(
         (priv_pem, pub_pem)
     };
 
-    // Write private key atomically with owner-only permissions (0600) and without following symlinks.
-    write_file_atomic_no_follow(&priv_path, priv_pem.as_bytes(), Some(0o600), "private key")?;
-    write_file_atomic_no_follow(&pub_path, pub_pem.as_bytes(), None, "public key")?;
+    // Stage both private and public keys first so invalid destinations cannot orphan a private key.
+    let priv_tmp =
+        stage_file_atomic_no_follow(&priv_path, priv_pem.as_bytes(), Some(0o600), "private key")?;
+    let pub_tmp =
+        match stage_file_atomic_no_follow(&pub_path, pub_pem.as_bytes(), None, "public key") {
+            Ok(tmp) => tmp,
+            Err(err) => {
+                let _ = std::fs::remove_file(&priv_tmp);
+                return Err(err);
+            }
+        };
+    if let Err(err) = commit_staged_file(&priv_tmp, &priv_path, "private key") {
+        let _ = std::fs::remove_file(&pub_tmp);
+        return Err(err);
+    }
+    if let Err(err) = commit_staged_file(&pub_tmp, &pub_path, "public key") {
+        if !priv_preexisted {
+            let _ = std::fs::remove_file(&priv_path);
+        }
+        return Err(err);
+    }
 
     println!(
         "Generated {} keypair:",
@@ -3188,6 +3347,7 @@ mod tests {
             hybrid_certificate_paths: &[],
             threshold: None,
             shares: None,
+            config_path: None,
             compact: false,
             compression_level: None,
             no_compression: true,
@@ -3222,6 +3382,7 @@ mod tests {
             hybrid_certificate_paths: &[],
             threshold: None,
             shares: None,
+            config_path: None,
             compact: false,
             compression_level: None,
             no_compression: true,
@@ -3258,5 +3419,399 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(fs::read(extract_dir.join("payload.bin")).unwrap(), data);
+    }
+
+    #[tokio::test]
+    async fn r5_m31_repack_rejects_empty_inherited_password_and_preserves_source_kdf() {
+        let temp_dir = TempDir::new().unwrap();
+
+        // 1. Source archive created via library with empty password: repack without --dest-password MUST fail.
+        let empty_pw_src = temp_dir.path().join("empty_pw_src.era");
+        let mut cfg = ArchiveConfig {
+            erasure: None,
+            ..Default::default()
+        };
+        cfg.encryption.kdf_memory_cost = 1024;
+        cfg.encryption.kdf_time_cost = 1;
+        cfg.compression.algorithm = CompressionAlgorithm::None;
+
+        let mut writer = ArchiveWriter::builder(&empty_pw_src)
+            .password("")
+            .config(cfg)
+            .enable_erasure(false)
+            .build()
+            .await
+            .unwrap();
+        writer.add_bytes("a.txt", b"hello").await.unwrap();
+        writer.finalize().await.unwrap();
+
+        let empty_pw_dst = temp_dir.path().join("empty_pw_dst.era");
+        let empty_passwords = [Zeroizing::new(String::new())];
+        let err = repack(RepackArgs {
+            input: &empty_pw_src,
+            output: &empty_pw_dst,
+            passwords: &empty_passwords,
+            key_paths: &[],
+            key_passphrase: None,
+            dest_password: &[],
+            certificate_path: None,
+            hybrid_certificate_paths: &[],
+            threshold: None,
+            shares: None,
+            config_path: None,
+            compact: false,
+            compression_level: None,
+            no_compression: true,
+            erasure: Some("none"),
+            max_volume_size: None,
+            cdc_min: None,
+            cdc_avg: None,
+            cdc_max: None,
+            packing_k: None,
+            flush_threshold: None,
+            block_target_size: None,
+            force: false,
+            max_output_bytes: None,
+        })
+        .await
+        .expect_err("repack must not silently inherit an empty source password");
+        assert!(
+            err.to_string().contains("empty"),
+            "unexpected error for empty inherited password: {err}"
+        );
+        assert!(!empty_pw_dst.exists());
+
+        // 2. Source archive with 256 MiB KDF (262144 KiB) must retain 262144 KiB after repack when no --config overrides it.
+        let high_kdf_src = temp_dir.path().join("high_kdf_src.era");
+        let mut high_cfg = ArchiveConfig {
+            erasure: None,
+            ..Default::default()
+        };
+        high_cfg.encryption.kdf_memory_cost = 262_144;
+        high_cfg.encryption.kdf_time_cost = 1;
+        high_cfg.compression.algorithm = CompressionAlgorithm::None;
+
+        let mut writer = ArchiveWriter::builder(&high_kdf_src)
+            .password("strong_pw")
+            .config(high_cfg)
+            .enable_erasure(false)
+            .build()
+            .await
+            .unwrap();
+        writer
+            .add_bytes("b.txt", b"high kdf payload")
+            .await
+            .unwrap();
+        writer.finalize().await.unwrap();
+
+        let high_kdf_dst = temp_dir.path().join("high_kdf_dst.era");
+        let pws = [Zeroizing::new("strong_pw".to_string())];
+        repack(RepackArgs {
+            input: &high_kdf_src,
+            output: &high_kdf_dst,
+            passwords: &pws,
+            key_paths: &[],
+            key_passphrase: None,
+            dest_password: &[],
+            certificate_path: None,
+            hybrid_certificate_paths: &[],
+            threshold: None,
+            shares: None,
+            config_path: None,
+            compact: false,
+            compression_level: None,
+            no_compression: true,
+            erasure: Some("none"),
+            max_volume_size: None,
+            cdc_min: None,
+            cdc_avg: None,
+            cdc_max: None,
+            packing_k: None,
+            flush_threshold: None,
+            block_target_size: None,
+            force: false,
+            max_output_bytes: None,
+        })
+        .await
+        .unwrap();
+
+        let repacked_reader = ArchiveReader::open(&high_kdf_dst, "strong_pw")
+            .await
+            .unwrap();
+        assert_eq!(
+            repacked_reader.header().config().encryption.kdf_memory_cost,
+            262_144,
+            "repack must preserve source KDF memory cost instead of silently downgrading to default"
+        );
+
+        // 3. Passing -C/--config overrides source KDF settings explicitly.
+        let cfg_path = temp_dir.path().join("repack_cfg.toml");
+        fs::write(
+            &cfg_path,
+            "[encryption]\nkdf_memory_cost = 16384\nkdf_time_cost = 1\n",
+        )
+        .unwrap();
+        let config_dst = temp_dir.path().join("config_dst.era");
+        repack(RepackArgs {
+            input: &high_kdf_src,
+            output: &config_dst,
+            passwords: &pws,
+            key_paths: &[],
+            key_passphrase: None,
+            dest_password: &[],
+            certificate_path: None,
+            hybrid_certificate_paths: &[],
+            threshold: None,
+            shares: None,
+            config_path: Some(&cfg_path),
+            compact: false,
+            compression_level: None,
+            no_compression: true,
+            erasure: Some("none"),
+            max_volume_size: None,
+            cdc_min: None,
+            cdc_avg: None,
+            cdc_max: None,
+            packing_k: None,
+            flush_threshold: None,
+            block_target_size: None,
+            force: false,
+            max_output_bytes: None,
+        })
+        .await
+        .unwrap();
+        let config_reader = ArchiveReader::open(&config_dst, "strong_pw").await.unwrap();
+        assert_eq!(
+            config_reader.header().config().encryption.kdf_memory_cost,
+            16_384,
+            "explicit --config on repack must override inherited KDF"
+        );
+    }
+
+    #[test]
+    fn r5_m32_info_summary_and_repack_handle_fido2_and_unknown_recipient_slots() {
+        let mut cfg = ArchiveConfig {
+            erasure: None,
+            ..Default::default()
+        };
+        cfg.encryption.kdf_memory_cost = 1024;
+        cfg.encryption.kdf_time_cost = 1;
+        let recipients = vec![
+            era_volume::RecipientSlot::new(
+                era_engine::RecipientType::Argon2idPassword,
+                None,
+                vec![1],
+                vec![2],
+            ),
+            era_volume::RecipientSlot::new(
+                era_engine::RecipientType::Fido2Hmac,
+                None,
+                vec![3],
+                vec![4],
+            ),
+        ];
+        let summary = format_access_control_summary(&recipients, era_engine::AccessPolicy::AnyOfN);
+        assert!(summary.policy_summary.contains("AnyOfN"));
+        assert_eq!(summary.total_recipients, 2);
+        assert!(
+            summary.recipient_summary.contains("Fido2Hmac: 1"),
+            "info summary must report Fido2Hmac slot counts: {}",
+            summary.recipient_summary
+        );
+
+        let dummy_dst = Path::new("/tmp/dummy_fido2_out.era");
+        let builder = ArchiveWriter::builder(dummy_dst).config(cfg);
+        let pws = [Zeroizing::new("pw".to_string())];
+        let err = configure_inherited_repack_auth(
+            builder,
+            era_engine::AccessPolicy::AnyOfN,
+            &recipients,
+            &pws,
+            &[],
+        )
+        .err()
+        .expect("repack without explicit dest auth must reject Fido2Hmac slots");
+        assert!(
+            err.to_string().contains("unsupported recipient slot"),
+            "unexpected error for Fido2Hmac auto-preservation: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn r5_m32_create_duplicate_pw_without_threshold_and_repack_early_dest_validation() {
+        let temp_dir = TempDir::new().unwrap();
+        let input = temp_dir.path().join("file.txt");
+        fs::write(&input, b"data").unwrap();
+        let output = temp_dir.path().join("out.era");
+        let inputs = vec![input];
+        let dup_pws = [
+            Zeroizing::new("same-pw".to_string()),
+            Zeroizing::new("same-pw".to_string()),
+        ];
+
+        let err = create(CreateArgs {
+            inputs: &inputs,
+            output: &output,
+            config_path: None,
+            certificate_path: None,
+            hybrid_certificate_paths: &[],
+            passwords: &dup_pws,
+            threshold: None,
+            shares: None,
+            compression_level: None,
+            no_compression: false,
+            erasure: None,
+            volume_count: None,
+            max_volume_size: None,
+            cdc_min: None,
+            cdc_avg: None,
+            cdc_max: None,
+            packing_k: None,
+            flush_threshold: None,
+            block_target_size: None,
+            compact: false,
+            skip_symlinks: false,
+            force: false,
+        })
+        .await
+        .expect_err("multiple --password without threshold must fail");
+        assert!(
+            err.to_string().contains("require --threshold and --shares"),
+            "create -p dup -p dup without threshold should report missing threshold before duplicate check, got: {err}"
+        );
+
+        let missing_src = temp_dir.path().join("nonexistent_src.era");
+        let dst = temp_dir.path().join("dst.era");
+        let err = repack(RepackArgs {
+            input: &missing_src,
+            output: &dst,
+            passwords: &[],
+            key_paths: &[],
+            key_passphrase: None,
+            dest_password: &dup_pws,
+            certificate_path: None,
+            hybrid_certificate_paths: &[],
+            threshold: None,
+            shares: None,
+            config_path: None,
+            compact: false,
+            compression_level: None,
+            no_compression: false,
+            erasure: None,
+            max_volume_size: None,
+            cdc_min: None,
+            cdc_avg: None,
+            cdc_max: None,
+            packing_k: None,
+            flush_threshold: None,
+            block_target_size: None,
+            force: false,
+            max_output_bytes: None,
+        })
+        .await
+        .expect_err("repack with invalid dest flags must fail before opening source");
+        assert!(
+            err.to_string().contains("require --threshold and --shares"),
+            "repack must validate destination flags before opening source, got: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn r5_m35_keygen_preserves_non_utf8_pub_and_rejects_dir_pub_without_orphaning_priv() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let temp_dir = TempDir::new().unwrap();
+
+        // 1. Non-UTF-8 key filename should produce exact <priv>.pub without U+FFFD lossy conversion.
+        let mut raw_name = b"key_".to_vec();
+        raw_name.push(0xFF);
+        let priv_path = temp_dir.path().join(OsString::from_vec(raw_name.clone()));
+        let mut expected_pub_bytes = raw_name;
+        expected_pub_bytes.extend_from_slice(b".pub");
+        let expected_pub_path = temp_dir.path().join(OsString::from_vec(expected_pub_bytes));
+
+        keygen("hybrid", Some(&priv_path), true, true, false)
+            .await
+            .expect("keygen with non-UTF-8 path should succeed");
+        assert!(priv_path.exists());
+        assert!(
+            expected_pub_path.exists(),
+            "keygen must append .pub using OsString so non-UTF-8 paths are preserved"
+        );
+
+        // 2. If <priv>.pub is an existing directory, keygen must reject without leaving an orphaned private key.
+        let orphan_priv = temp_dir.path().join("orphan_key");
+        let dir_pub = temp_dir.path().join("orphan_key.pub");
+        fs::create_dir(&dir_pub).unwrap();
+        let err = keygen("hybrid", Some(&orphan_priv), true, true, false)
+            .await
+            .expect_err("keygen must fail when .pub target is a directory");
+        assert!(
+            err.to_string().contains("non-regular")
+                || err.to_string().contains("directory")
+                || err.to_string().contains("public key"),
+            "unexpected error for dir .pub: {err}"
+        );
+        assert!(
+            !orphan_priv.exists(),
+            "keygen must not leave orphaned private key when .pub target fails"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn r5_m36_create_failure_after_build_cleans_created_volumes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp_dir = TempDir::new().unwrap();
+        let unreadable = temp_dir.path().join("unreadable.bin");
+        fs::write(&unreadable, b"secret").unwrap();
+        fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::File::open(&unreadable).is_ok() {
+            // Skip when running as root (CAP_DAC_OVERRIDE ignores 0o000).
+            return;
+        }
+
+        let output = temp_dir.path().join("failed_create.era");
+        let inputs = vec![unreadable.clone()];
+        let err = create(CreateArgs {
+            inputs: &inputs,
+            output: &output,
+            config_path: None,
+            certificate_path: None,
+            hybrid_certificate_paths: &[],
+            passwords: &[Zeroizing::new("test_password".to_string())],
+            threshold: None,
+            shares: None,
+            compression_level: None,
+            no_compression: true,
+            erasure: Some("4:2"),
+            volume_count: None,
+            max_volume_size: None,
+            cdc_min: None,
+            cdc_avg: None,
+            cdc_max: None,
+            packing_k: None,
+            flush_threshold: None,
+            block_target_size: None,
+            compact: false,
+            skip_symlinks: false,
+            force: false,
+        })
+        .await
+        .expect_err("create on unreadable file must fail");
+        let _ = fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o644));
+        assert!(
+            err.to_string().contains("Failed to add file")
+                || err.to_string().contains("Permission denied"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            count_volume_files(&output, 16),
+            0,
+            "failed create must clean up all created volumes after dropping writer"
+        );
     }
 }

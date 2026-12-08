@@ -449,8 +449,13 @@ enum Commands {
         #[arg(long, requires = "threshold")]
         shares: Option<usize>,
 
+        /// Configuration file path (TOML)
+        /// Overrides defaults (including source KDF inheritance), overridden by CLI flags
+        #[arg(short = 'C', long)]
+        config: Option<PathBuf>,
+
         /// Use compact preset: Zstd-19, 16 MB blocks, k=32 (high compression, slower writes)
-        #[arg(long)]
+        #[arg(long, conflicts_with = "config")]
         compact: bool,
 
         /// Compression level (1-22, default: 3)
@@ -734,6 +739,7 @@ async fn run() -> anyhow::Result<std::process::ExitCode> {
             hybrid_certificate,
             threshold,
             shares,
+            config,
             compact,
             level,
             no_compression,
@@ -762,6 +768,7 @@ async fn run() -> anyhow::Result<std::process::ExitCode> {
                 hybrid_certificate_paths: &hybrid_certificate,
                 threshold,
                 shares,
+                config_path: config.as_deref(),
                 compact,
                 compression_level: level,
                 no_compression,
