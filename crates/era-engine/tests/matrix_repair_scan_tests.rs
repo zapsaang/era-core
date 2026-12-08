@@ -160,7 +160,7 @@ async fn synthetic_generations(
         ..Default::default()
     };
     config.compression.algorithm = CompressionAlgorithm::None;
-    config.distribution.target_volumes = if generation_count == 1 { 0 } else { width };
+    config.distribution.target_volumes = width;
     let mut header = SuperHeader::new(
         archive_id,
         vec![synthetic_password_slot(&fixture_master_key)],
@@ -174,6 +174,14 @@ async fn synthetic_generations(
         AccessPolicy::AnyOfN,
     )
     .unwrap();
+    if generation_count == 1 {
+        // Simulate a legacy narrow archive header written before target_volumes validation.
+        let mut proto_hdr: era_common::proto::SuperHeader = header.into();
+        if let Some(ref mut dist) = proto_hdr.config.as_mut().unwrap().distribution {
+            dist.target_volumes = 0;
+        }
+        header = SuperHeader::try_from(proto_hdr).unwrap();
+    }
     let builder = SessionBlockBuilder::new(
         &session,
         &volume_key,

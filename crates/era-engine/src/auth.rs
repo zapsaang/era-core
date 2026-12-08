@@ -297,6 +297,33 @@ fn try_unlock_threshold_slot<'a>(
     Ok(None)
 }
 
+fn collect_threshold_shares(
+    header: &SuperHeader,
+    providers: &[Box<dyn AuthProvider>],
+    threshold: u32,
+) -> Result<Vec<Zeroizing<Vec<u8>>>> {
+    let (mut kdf_work_spent, mut seen_slots, mut seen_share_x) =
+        (0u64, HashSet::new(), HashSet::new());
+    let mut used_providers = vec![false; providers.len()];
+    let mut shares: Vec<Zeroizing<Vec<u8>>> = Vec::new();
+    for slot in header.recipients() {
+        if (shares.len() as u32) >= threshold {
+            break;
+        }
+        if let Some(share) = try_unlock_threshold_slot(
+            slot,
+            providers,
+            &mut used_providers,
+            &mut seen_slots,
+            &mut seen_share_x,
+            &mut kdf_work_spent,
+        )? {
+            shares.push(share);
+        }
+    }
+    Ok(shares)
+}
+
 /// Unlock an archive `SuperHeader` using the supplied credential providers,
 /// returning an initialized `(KeySession, VolumeKey)` and zeroizing temporary key buffers.
 pub(crate) fn unlock_header_session(
@@ -311,25 +338,7 @@ pub(crate) fn unlock_header_session(
             }
             let t_u8 = u8::try_from(t)
                 .map_err(|_| EraError::InvalidConfig(format!("Threshold {t} exceeds u8::MAX")))?;
-            let (mut kdf_work_spent, mut seen_slots, mut seen_share_x) =
-                (0u64, HashSet::new(), HashSet::new());
-            let mut used_providers = vec![false; providers.len()];
-            let mut shares: Vec<Zeroizing<Vec<u8>>> = Vec::new();
-            for slot in header.recipients() {
-                if (shares.len() as u32) >= t {
-                    break;
-                }
-                if let Some(share) = try_unlock_threshold_slot(
-                    slot,
-                    providers,
-                    &mut used_providers,
-                    &mut seen_slots,
-                    &mut seen_share_x,
-                    &mut kdf_work_spent,
-                )? {
-                    shares.push(share);
-                }
-            }
+            let mut shares = collect_threshold_shares(header, providers, t)?;
             let res = if (shares.len() as u32) < t {
                 Err(EraError::ThresholdNotMet {
                     required: t,
