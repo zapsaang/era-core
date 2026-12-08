@@ -1,7 +1,7 @@
 #![cfg(unix)]
 
 use bytes::Bytes;
-use era_common::{ChunkHash, EraError};
+use era_common::EraError;
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -13,12 +13,6 @@ use tempfile::TempDir;
 mod chunk_proc;
 
 use chunk_proc::{ExtractStats, ExtractionContext};
-
-fn test_hash(seed: u8, data: &[u8]) -> ChunkHash {
-    let mut h = *era_crypto::hash(data).as_bytes();
-    h[0] ^= seed;
-    ChunkHash::from_bytes(h)
-}
 
 #[tokio::test]
 async fn r4_h09_symlink_parent_swap_never_unlinks_or_overwrites_victim_on_cleanup() {
@@ -124,8 +118,8 @@ async fn r4_h09_symlink_parent_swap_never_unlinks_or_overwrites_victim_on_cleanu
 
         let c0 = Bytes::from_static(b"AAAA");
         let c1 = Bytes::from_static(b"BBBB");
-        let h0 = test_hash(1, &c0);
-        let h1 = test_hash(2, &c1);
+        let h0 = era_crypto::hash(&c0);
+        let h1 = era_crypto::hash(&c1);
         ctx.register_multi_chunk_file(0, sub_dir.join("multi.bin"), 8, 2);
         ctx.chunk_to_files.insert(h0, vec![(0, 0, 0)]);
         ctx.chunk_to_files.insert(h1, vec![(0, 1, 4)]);
@@ -276,8 +270,8 @@ fn r4_m27_overwrite_target_never_vanishes_during_atomic_replace() {
         } else {
             let c0 = Bytes::from(vec![iter; 32]);
             let c1 = Bytes::from(vec![iter.wrapping_add(1); 32]);
-            let h0 = test_hash(1, &c0);
-            let h1 = test_hash(2, &c1);
+            let h0 = era_crypto::hash(&c0);
+            let h1 = era_crypto::hash(&c1);
             ctx.register_multi_chunk_file(0, target.clone(), 64, 2);
             ctx.chunk_to_files.insert(h0, vec![(0, 0, 0)]);
             ctx.chunk_to_files.insert(h1, vec![(0, 1, 32)]);
@@ -294,6 +288,7 @@ fn r4_m27_overwrite_target_never_vanishes_during_atomic_replace() {
         rt.block_on(async {
             ctx.commit_identity_links().await;
             ctx.commit_overwritten_backups().await;
+            ctx.clear_created_output_paths();
         });
     }
 
