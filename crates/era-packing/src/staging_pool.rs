@@ -178,10 +178,19 @@ impl StagingPool {
     pub fn push(&mut self, chunk: UniqueChunk) -> Option<PackedBlock> {
         let chunk_size = chunk.data.len();
 
-        // Special case: oversized chunk, pack it alone
-        if chunk_size >= self.target_size {
+        // Special case: oversized chunk or single-chunk bin overhead exceeding
+        // MAX_STAGING_TARGET_SIZE — pack it alone without dropping or evicting.
+        let fits_empty_bin = bin_fits(
+            &BinState {
+                chunks: Vec::new(),
+                current_size: 0,
+            },
+            self.target_size,
+            chunk_size,
+        );
+        if chunk_size >= self.target_size || !fits_empty_bin {
             trace!(
-                "Chunk size {} >= target {}, packing alone",
+                "Chunk size {} >= target {} or exceeds bin overhead budget, packing alone",
                 chunk_size,
                 self.target_size
             );
@@ -259,11 +268,7 @@ impl StagingPool {
             // 1. Flush the fullest bin (preserving the block to return)
             let flushed_block = self.flush_bin(fullest_idx);
 
-            // 2. If the new chunk alone exceeds a fresh bin's total+index budget, pack it alone;
-            // otherwise place it in the now-empty bin.
-            if !bin_fits(&self.bins[fullest_idx], self.target_size, chunk_size) {
-                return Some(flushed_block);
-            }
+            // 2. Place chunk in the cleared bin (guaranteed to fit by `fits_empty_bin` check above).
             let bin = &mut self.bins[fullest_idx];
             bin.chunks.push(chunk);
             bin.current_size = chunk_size;
@@ -568,5 +573,37 @@ mod tests {
             .unwrap()
             .try_with_flush_threshold(0)
             .is_err());
+    }
+
+    #[test]
+    fn r5_h13_staging_pool_does_not_drop_chunk_whose_overhead_exceeds_max_target() {
+        let mut pool = StagingPool::new(2, MAX_STAGING_TARGET_SIZE)
+            .unwrap()
+            .with_flush_threshold(100);
+        // Existing partial chunk in bin 0 ensures bin 0 isn't empty if eviction triggers,
+        // or even with empty pool `MAX_STAGING_TARGET_SIZE - 10` < target_size fails bin_fits.
+        let near_max = UniqueChunk::new(
+            bytes::Bytes::from(vec![0x7Au8; MAX_STAGING_TARGET_SIZE - 10]),
+            ChunkHash::from_bytes([9u8; 32]),
+        );
+        let expected_hash = near_max.hash;
+        let expected_len = near_max.data.len();
+
+        let pushed = pool.push(near_max);
+        let mut all_chunks = Vec::new();
+        if let Some(block) = pushed {
+            all_chunks.extend(block.chunks);
+        }
+        for block in pool.flush_all() {
+            all_chunks.extend(block.chunks);
+        }
+
+        assert_eq!(
+            all_chunks.len(),
+            1,
+            "StagingPool::push must never drop a near-MAX_STAGING_TARGET_SIZE chunk"
+        );
+        assert_eq!(all_chunks[0].hash, expected_hash);
+        assert_eq!(all_chunks[0].data.len(), expected_len);
     }
 }

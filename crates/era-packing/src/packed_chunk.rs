@@ -311,12 +311,19 @@ impl PackedChunk {
             ));
         }
 
-        // Read entries
+        // Read entries (must be strictly contiguous and cover [0..total_data_size) with no gaps/overlaps)
         let mut entries = Vec::with_capacity(entry_count_usize);
+        let mut expected_offset = 0u64;
         for _ in 0..entry_count_usize {
             let mut entry_bytes = [0u8; std::mem::size_of::<PackedEntry>()];
             cursor.read_exact(&mut entry_bytes)?;
             let entry = PackedEntry::from_bytes(&entry_bytes)?;
+            if entry.offset != expected_offset {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Packed entry offset is not contiguous (overlap or gap)",
+                ));
+            }
             let end = entry.offset.checked_add(entry.size).ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -329,7 +336,14 @@ impl PackedChunk {
                     "Packed entry exceeds declared total_data_size",
                 ));
             }
+            expected_offset = end;
             entries.push(entry);
+        }
+        if expected_offset != total_data_size {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Packed entries do not cover declared total_data_size",
+            ));
         }
 
         // Read data
@@ -576,5 +590,31 @@ mod tests {
             PackedChunk::deserialize(&serialized).is_err(),
             "PackedChunk::deserialize must reject trailing unauthenticated bytes"
         );
+    }
+
+    #[test]
+    fn r5_m10_packed_chunk_rejects_overlapping_and_gap_entries() {
+        // Overlapping amplification: two entries both pointing to [0..4] in a 4-byte data section.
+        let header = PackedHeader::new(2, 4);
+        let hash = *blake3::hash(b"abcd").as_bytes();
+        let entry = PackedEntry::new(0, 4, hash);
+        let mut overlapping = Vec::new();
+        overlapping.extend_from_slice(&header.to_bytes());
+        overlapping.extend_from_slice(&entry.to_bytes());
+        overlapping.extend_from_slice(&entry.to_bytes());
+        overlapping.extend_from_slice(b"abcd");
+        let err = PackedChunk::deserialize(&overlapping)
+            .expect_err("overlapping PackedEntry offsets must be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        // Unreferenced gap: entry covers [1..4] instead of [0..4].
+        let gapped_entry = PackedEntry::new(1, 3, *blake3::hash(b"bcd").as_bytes());
+        let mut gapped = Vec::new();
+        gapped.extend_from_slice(&PackedHeader::new(1, 4).to_bytes());
+        gapped.extend_from_slice(&gapped_entry.to_bytes());
+        gapped.extend_from_slice(b"abcd");
+        let err = PackedChunk::deserialize(&gapped)
+            .expect_err("non-contiguous PackedEntry offsets leaving gaps must be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }
