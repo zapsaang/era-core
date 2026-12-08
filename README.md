@@ -369,7 +369,7 @@ Password recipient slots derive their wrapping key with Argon2id and AEAD-wrap t
 - **Default hybrid KEM (`X25519 + ML-KEM-768`)**: `era keygen` defaults to `-t hybrid`, implemented via pure-Rust `fips203` (ML-KEM-768) combined with X25519 through domain-separated HKDF-SHA256 (`ERA-v2.2-Hybrid-KEM`) and XChaCha20-Poly1305. Classical X25519 key generation (`-t x25519`) requires an explicit `--allow-legacy-x25519` opt-in (`--allow-legacy-x25519` is rejected with `-t hybrid`), and using legacy `--certificate` in `create` or `repack` emits a runtime post-quantum warning.
 - **Passphrases & KDF strength**: Post-quantum confidentiality relies on `HybridKem` recipients plus strong Argon2id configuration when passwords participate. Keep password passphrases high-entropy (12+ characters minimum; longer passphrases recommended for long-lived archives) and keep `kdf_memory_cost >= 65536` KiB (64 MiB); avoid combining a `HybridKem` recipient with a weak password in `AnyOfN` mode or reaching `P >= T` passwords in mixed `Threshold(T)` mode.
 - **Inspecting existing archives**: Run `era info <archive>` (supply any valid credential for `AnyOfN`, or `T` valid credentials for `Threshold (T-of-N)`) to inspect the active `Access Policy` (`AnyOfN` or `Threshold (T-of-N)`), recipient slot breakdown (`HybridKem`, `Argon2idPassword`, `X25519PubKey`, plus `Fido2Hmac` when present), and policy downgrade/weakest-link warnings, then migrate legacy archives with `era repack --hybrid-certificate ...` as needed.
-- **CI / pipeline static guard**: Fail production deployment scripts that invoke legacy classical flags (e.g. `rg -n -- '(-t|--key-type)(\s+|=)x25519|--allow-legacy-x25519|(?:^|\s)--certificate(?:\s|=)' deploy/ scripts/`).
+- **CI / pipeline static guard**: Fail production deployment scripts that invoke legacy classical flags (e.g. `rg -n -- '(?:^|\s)(?:-t(?:\s*=|\s*)["\x27]?x25519|--key-type(?:\s*=|\s+)["\x27]?x25519|--allow-legacy-x25519|-c(?:[^\s-]|\s|=|$)|--certificate(?:\s|=|$))' deploy/ scripts/`).
 
 ### Security Audits
 
@@ -404,7 +404,10 @@ cargo fmt --all -- --check
 # 2. Lint (warnings = errors; resolves from the tracked Cargo.lock)
 cargo clippy --locked --all-targets --all-features -- -D warnings
 
-# 3. Test suite (release; CI pins ulimit -n 1024 and runs the CLI job and the workspace job)
+# 3. Unused dependency check (no unused workspace crate edges)
+RUSTFLAGS="-D unused-crate-dependencies" cargo check --locked --lib --bins --workspace
+
+# 4. Test suite (release; CI pins ulimit -n 1024 and runs the CLI job and the workspace job)
 bash -c 'ulimit -n 1024 && cargo test --release --locked -p era-cli && cargo test --release --locked --workspace'
 ```
 
@@ -415,6 +418,7 @@ Run locally before committing:
 ```bash
 cargo fmt --all -- --check && \
 cargo clippy --locked --all-targets --all-features -- -D warnings && \
+RUSTFLAGS="-D unused-crate-dependencies" cargo check --locked --lib --bins --workspace && \
 bash -c 'ulimit -n 1024 && cargo test --release --locked -p era-cli && cargo test --release --locked --workspace'
 ```
 
@@ -552,8 +556,8 @@ Too many missing or corrupted volumes. With 4+2 erasure coding, you can lose up 
 | Metric | Value |
 |--------|-------|
 | Language | Rust 100% |
-| Lines of Code | 169,745 (67,984 `src` + 98,891 `tests` + 2,864 benches/examples + 6 build script) |
-| Source Files | 290 `.rs` files |
+| Lines of Code | 163,727 (71,809 `src` + 89,191 `tests` + 2,721 benches/examples + 6 build script) |
+| Source Files | 287 `.rs` files |
 | Tests | `cargo test --release --locked --workspace` under `ulimit -n 1024` (2026-12-04, `feat_fly @ a246395`): 3215 passed, 0 failed, 15 ignored (189 suites/doc-tests; workspace includes the CLI suite) |
 | Security Audit Tests | 475 across workspace audit suites (plus Round 1 & Round 2 remediation suites) |
 | Fuzz Targets | Planned (fuzz workspace not yet in repo) |

@@ -6,15 +6,14 @@ Async storage backend abstraction. L1. Only dep: era-common.
 
 | File | LOC | Purpose |
 |------|-----|---------|
-| `lib.rs` | 16 | facade, re-exports |
-| `traits.rs` | 123 | `StorageBackend`/`StorageReader`/`StorageWriter` async traits (incl. `staged_path`) |
-| `local.rs` | 717 | filesystem backend (`pread`, `O_NOFOLLOW`/`O_NONBLOCK`, staged atomic replace) |
-| `memory.rs` | 523 | in-memory backend (tests) |
-| `config.rs` | 337 | backend config types |
+| `lib.rs` | 14 | facade, re-exports |
+| `traits.rs` | 347 | `StorageBackend`/`StorageReader`/`StorageWriter` async traits (incl. `staged_path`) |
+| `local.rs` | 1151 | filesystem backend (`pread`, `O_NOFOLLOW`/`O_NONBLOCK`, staged atomic replace) |
+| `memory.rs` | 620 | in-memory backend (tests) |
 
 ## NOTES
 
-- `src/cache/` exists but is an EMPTY placeholder directory — no code yet
+- `src/cache/` is planned but does not exist in the working tree — no code yet
 - All I/O is async; blocking I/O in storage paths violates the contract
 - New backends (S3, MinIO) implement the `StorageBackend` trait
 

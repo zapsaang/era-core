@@ -4,16 +4,17 @@ File ingestion, FastCDC content-defined chunking, and directory scanning. L3.
 
 ## SURFACES
 - `src/AGENTS.md` — `Chunker`, `StreamingChunker`, `DirectoryScanner`, `FileReader` internals
-- `tests/AGENTS.md` — five integration suites (zerocopy, directory scanning, ignore handling, streaming chunker, ACL support) and `cargo test -p era-ingest`
+- `tests/AGENTS.md` — six integration suites (chunker config, streaming parity, directory scanning, ignore handling, streaming chunker, ACL support) and `cargo test -p era-ingest`
 - `benches/ingest_bench.rs`, `benches/streaming_memory_bench.rs` — chunking throughput
 
 ## STRUCTURE
 
 ```
 era-ingest/src/
-├── lib.rs               # Re-exports: Chunker, StreamingChunker, StreamingChunkerZeroCopy, DirectoryScanner
+├── lib.rs               # Re-exports: Chunker, StreamingChunker, DirectoryScanner, FileReader
+├── chunker/
+│   └── config.rs        # ChunkerConfig validation and defaults
 ├── chunker.rs           # FastCDC chunking (16KB-64KB-256KB)
-├── chunker_zerocopy.rs  # StreamingChunkerZeroCopy
 ├── reader.rs            # FileReader, DirectoryScanner
 ├── entry.rs             # Catalog/FileEntry/ChunkRef
 └── acl.rs               # POSIX ACL handling (unix cfg-gated)

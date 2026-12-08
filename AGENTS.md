@@ -1,10 +1,10 @@
 # ERA-CORE KNOWLEDGE BASE
 
-**Generated:** 2026-11-26
-**Commit:** e42245c
+**Generated:** 2026-12-08
+**Commit:** e71798c
 **Branch:** feat_fly
 
-Post-quantum encrypted archival storage engine in Rust. 3-layer envelope encryption, FastCDC chunking, Reed-Solomon erasure coding, Shamir's secret sharing. 159.6k LOC (62.3k src), 283 .rs files, 10 workspace members.
+Post-quantum encrypted archival storage engine in Rust. 3-layer envelope encryption, FastCDC chunking, Reed-Solomon erasure coding, Shamir's secret sharing. 163.7k LOC (71.8k src + 89.2k tests + 2.7k benches/examples), 287 .rs files, 10 workspace members.
 
 ## STRUCTURE
 
@@ -12,7 +12,7 @@ Post-quantum encrypted archival storage engine in Rust. 3-layer envelope encrypt
 era-core/
 ├── bins/era-cli/        CLI (create/extract/list/info/verify/repair/repack/keygen) + tests/common harness
 ├── crates/
-│   ├── era-engine/      L4: archive orchestration, async pipeline (writer.rs 5082 LOC is the god object)
+│   ├── era-engine/      L4: archive orchestration, async pipeline (writer.rs + writer/{build,checkpoint_append}.rs)
 │   ├── era-packing/     L3: k-Bounded Best-Fit MacroBlock packing
 │   ├── era-ingest/      L3: FastCDC chunking (16KB-64KB-256KB), DirectoryScanner
 │   ├── era-index/       L3: V2.1 embedded dedup (Bloom + L1/L2, redb ACID)
@@ -42,7 +42,7 @@ Refs = production-source reference lines at `e42245c`: `git grep -w <symbol> HEA
 
 | Symbol | File | Refs | Role |
 |--------|------|-----:|------|
-| `EraError` | `crates/era-common/src/error.rs` | 1497 | workspace error enum (~49 variants), most cross-cut type |
+| `EraError` | `crates/era-common/src/error.rs` | 1497 | workspace error enum (37 variants), most cross-cut type |
 | `ChunkHash` | `crates/era-common/src/types/ids.rs` | 275 | BLAKE3 content address |
 | `KeySession` | `crates/era-crypto/src/key_session.rs` | 113 | MK/IK/VK envelope state |
 | `SuperHeader` | `crates/era-volume/src/header.rs` | 129 | on-disk header v8.2, dynamic `recipients: Vec<RecipientSlot>` |
@@ -66,7 +66,7 @@ Refs = production-source reference lines at `e42245c`: `git grep -w <symbol> HEA
 | NEVER skip AEAD context binding | AAD = `archive_id ‖ epoch_id ‖ block_type ‖ volume_index ‖ block_id` |
 | NEVER reuse `nonce_context` across archives | MUST be unique per archive — reuse breaks XChaCha20-Poly1305 (aead.rs) |
 | NEVER persist IK to disk | Derive from MK at runtime; key material in `SecureBuffer<N>` + zeroize |
-| NEVER silently drop failed shards | Report `EraError::ErasureCoding`; validate `data+parity ≤ 256` (era-codec) |
+| NEVER silently drop failed shards | Report `EraError::ErasureError`; validate `data+parity ≤ 255` (era-codec) |
 | NEVER validate on one side only | Symmetric validation on read AND write paths (era-volume) |
 | NEVER block async runtime | `spawn_blocking` for CPU-heavy work |
 | NEVER `as any` type suppression | Proper type conversions |
@@ -78,7 +78,7 @@ Refs = production-source reference lines at `e42245c`: `git grep -w <symbol> HEA
 |------|-------|
 | Disk format change | `crates/era-volume/src/header.rs`, `crates/era-volume/src/footer.rs` |
 | Crypto primitives | `crates/era-crypto/src/aead.rs`, `aead_context.rs`, `kdf.rs`, `key_session.rs` |
-| Pipeline write path | `crates/era-engine/src/writer.rs` + stage files (`write_pipeline.rs`, `packing_stage.rs`, `encryption_context.rs`, `erasure_stage.rs`, `volume_stage.rs`, `index_stage.rs`) |
+| Pipeline write path | `crates/era-engine/src/writer.rs` + `writer/{build.rs,checkpoint_append.rs}` + stage files (`write_pipeline.rs`, `packing_stage.rs`, `encryption_context.rs`, `erasure_stage.rs`, `volume_stage.rs`, `index_stage.rs`) |
 | Pipeline read path | `crates/era-engine/src/reader.rs`, `crates/era-engine/src/block_iter.rs` (5 iterator variants) |
 | Repair / recovery / resume | `crates/era-engine/src/repair.rs`, `recovery.rs`, `checkpoint.rs` |
 | Erasure scan / prefix reconciliation | `crates/era-engine/src/erasure_scan.rs` |
@@ -127,12 +127,12 @@ cd fuzz && cargo +nightly fuzz run fuzz_footer_parse -- -max_total_time=60
 ## NOTES
 
 - Fuzz workspace (`fuzz/`) documented but NOT present in repo (`exclude = ["fuzz"]` in root Cargo.toml).
-- Hybrid KEM (X25519 + ML-KEM-768) is the default `keygen` output; legacy X25519 via `-t x25519`.
+- Hybrid KEM (X25519 + ML-KEM-768) is the default `keygen` output; legacy X25519 requires `-t x25519 --allow-legacy-x25519`.
 - Volume format: v8.2, magic `ERA\x08\x02`.
 - Audit numbering (`adversarial_audit_vN`) is workspace-global lineage v1–v30, not per-crate; each crate owns the waves that touched it. "6 audit suites" = era-engine's competitor/second/third/fourth + adversarial v5 + v2 baseline.
-- `crates/era-storage/src/cache/` is an EMPTY placeholder dir.
+- `crates/era-storage/src/cache/` is planned but does not exist in the working tree.
 - `crates/era-packing/src/{integration_performance_tests.rs,test_helpers.rs}` are test code living in src/ (cfg(test)-gated); `test_helpers.rs` is the fixture source for this crate's own cfg(test) modules (not cross-crate). `crates/era-engine/src/block_iter/multi_volume_session_tests.rs` is a third test-only source file.
-- `crates/era-engine/src/checkpoint.rs`: `commit()`/`sync()` DEPRECATED (v2.2+) → use `commit_to_volume()`.
+- `crates/era-engine/src/checkpoint.rs`: `commit()`, `sync()`, `save()`, `with_hmac_key()`, `load_or_create()`, and `load_or_create_with_key()` DEPRECATED (v2.2+) → use `CheckpointManager::new()` + `commit_to_volume()`.
 - Only `unsafe` in workspace src: `crates/era-crypto/src/secure_memory.rs` (mlock/prctl).
 - No `[workspace.lints]`, no clippy.toml/rustfmt.toml/deny.toml — enforcement is CI's `-D warnings` only. `rust-toolchain.toml` tracks `stable` matching `.github/workflows/ci.yml`.
 - `doc_gen/` is archival; last content update 2026-09-24 (`c25b7da` regenerated the AGENTS knowledge base).

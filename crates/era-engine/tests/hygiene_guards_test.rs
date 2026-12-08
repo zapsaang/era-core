@@ -1217,6 +1217,140 @@ mod meta_gates {
                 .any(|line| line.contains("cargo clippy") && line.contains("--locked")),
             "clippy must run with --locked"
         );
+        assert!(
+            ci.lines().any(|line| {
+                line.contains("-D unused-crate-dependencies")
+                    && line.contains("cargo check")
+                    && line.contains("--locked")
+            }),
+            "CI lint job must run cargo check --locked with -D unused-crate-dependencies"
+        );
+    }
+
+    #[test]
+    fn fuzz_workflow_has_unique_artifacts_and_timeouts() {
+        let fuzz = read_repo_file(".github/workflows/fuzz.yml");
+        let jobs = workflow_jobs(&fuzz);
+        assert!(!jobs.is_empty(), "fuzz.yml must define jobs");
+        for (job, block) in &jobs {
+            let has_job_level_timeout = block.lines().any(|line| {
+                indentation(line) == 4 && line.trim_start().starts_with("timeout-minutes:")
+            });
+            assert!(
+                has_job_level_timeout,
+                "fuzz workflow job {job} must pin job-level timeout-minutes"
+            );
+
+            if block.contains("matrix:") && block.contains("actions/upload-artifact@") {
+                let artifact_names: Vec<&str> = block
+                    .lines()
+                    .map(str::trim)
+                    .filter_map(|line| line.strip_prefix("name:"))
+                    .map(str::trim)
+                    .filter(|name| name.contains("artifacts"))
+                    .collect();
+                assert!(
+                    !artifact_names.is_empty(),
+                    "fuzz workflow job {job} must name uploaded artifact sets"
+                );
+                for name in artifact_names {
+                    assert!(
+                        name.contains("${{ matrix."),
+                        "fuzz matrix job {job} artifact name `{name}` must include matrix key to avoid HTTP 409 collisions"
+                    );
+                }
+            }
+        }
+    }
+
+    fn extract_readme_pq_guard_pattern(readme: &str) -> String {
+        let marker = "rg -n -- '";
+        let start = readme
+            .find(marker)
+            .expect("README.md must document the CI / pipeline static guard rg command")
+            + marker.len();
+        let rest = &readme[start..];
+        let end = rest
+            .find("' ")
+            .expect("README.md static guard command must terminate single-quoted pattern");
+        rest[..end].to_string()
+    }
+
+    #[test]
+    fn readme_pq_static_guard_blocks_all_clap_variants() {
+        let readme = read_repo_file("README.md");
+        let pattern = extract_readme_pq_guard_pattern(&readme);
+        assert!(
+            std::process::Command::new("rg")
+                .arg("--version")
+                .output()
+                .is_ok_and(|o| o.status.success()),
+            "ripgrep (rg) must be available to verify README PQ static guard regex"
+        );
+
+        let should_match = [
+            "era keygen -t x25519",
+            "era keygen -tx25519",
+            "era keygen -t=x25519",
+            "era keygen -t \"x25519\"",
+            "era keygen -t 'x25519'",
+            "era keygen --key-type x25519",
+            "era keygen --key-type='x25519'",
+            "era keygen --key-type \"x25519\"",
+            "era keygen --allow-legacy-x25519 -t hybrid",
+            "era create -c pub.pem -o out.era dir/",
+            "era create -c=pub.pem -o out.era dir/",
+            "era create -cpub.pem -o out.era dir/",
+            "era create -o out.era dir/ -c",
+            "era create --certificate pub.pem -o out.era dir/",
+            "era create --certificate=pub.pem -o out.era dir/",
+            "era repack -i in.era -o out.era --certificate",
+        ];
+        let should_not_match = [
+            "era keygen -t hybrid",
+            "era keygen --key-type hybrid -f ./key",
+            "era create --hybrid-certificate pub.pem -o out.era dir/",
+            "era create --hybrid-certificate=pub.pem -o out.era dir/",
+            "era repack --hybrid-certificate pub.pem -i in.era -o out.era",
+            "era create -C era.toml -o out.era dir/",
+        ];
+
+        let run_rg = |sample: &str| -> bool {
+            use std::io::Write;
+            let mut child = std::process::Command::new("rg")
+                .args(["-q", "--", &pattern, "-"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("failed to execute rg");
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(sample.as_bytes())
+                .unwrap();
+            let output = child.wait_with_output().unwrap();
+            assert!(
+                output.status.code() != Some(2),
+                "invalid README PQ guard regex `{pattern}`: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            output.status.success()
+        };
+
+        for sample in should_match {
+            assert!(
+                run_rg(sample),
+                "README PQ guard `{pattern}` must block legacy invocation: `{sample}`"
+            );
+        }
+        for sample in should_not_match {
+            assert!(
+                !run_rg(sample),
+                "README PQ guard `{pattern}` must NOT false-positive on: `{sample}`"
+            );
+        }
     }
 
     /// The single authoritative README statistics line. The release owner

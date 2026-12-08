@@ -47,6 +47,9 @@ jobs:
       - name: cargo clippy (-D warnings, --locked)
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
+      - name: cargo check (-D unused-crate-dependencies, --locked)
+        run: RUSTFLAGS="-D unused-crate-dependencies" cargo check --locked --lib --bins --workspace
+
   test-era-cli:
     name: test-era-cli
     runs-on: ubuntu-latest

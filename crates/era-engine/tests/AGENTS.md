@@ -1,6 +1,6 @@
 # Engine Integration Tests
 
-79 Rust test files (~34.6k LOC across files + sub-modules) plus this `AGENTS.md` in the era-engine integration/audit surface. 279+ adversarial security audit tests plus Round 1/Round 2 hardening and hygiene-gate suites. Per convention, files are grouped by role rather than enumerated individually.
+82 Rust test files plus sub-modules and this `AGENTS.md` in the era-engine integration/audit surface. Per convention, files are grouped by role rather than enumerated individually.
 
 ## Audit Suites (numbered rounds)
 
@@ -32,7 +32,8 @@
 
 - `r1_checkpoint_recovery_tests.rs` (482), `r1_write_pipeline_tests.rs` (513), `r1_extraction_security_tests.rs` (386), `r1_read_verify_repair_tests.rs` (706) — Round 1 write/resume/extraction/commitment/repair security regression suites
 - `r2_differential_fixes_tests.rs` (444), `r2_debt_remediation_tests.rs` (325) — Round 2 append/resume nonce isolation, multi-checkpoint resume, corrupt shard header repair, multi-volume non-EC append, bounded Redb cache, KDF offloading
-- `hygiene_guards_test.rs` (1228) — CI/README invariants, whole-workspace zero constant-true assertions, zero production `dead_code`/`unused*`/`warnings`/`clippy::all` suppression
+- `r4_extraction_security_tests.rs`, `r4_manifest_and_index_repair_tests.rs`, `r4_read_verify_repair_tests.rs`, `r4_repack_security_tests.rs`, `r4_write_checkpoint_recovery_tests.rs` — Round 4/5 security and atomic recovery regression suites
+- `hygiene_guards_test.rs` (1761) — CI/fuzz/README PQ invariants, whole-workspace zero constant-true assertions, zero source-grep/suppression allows, zero production `thread_rng` and `dead_code`/`unused*`/`warnings`/`clippy::all` suppression
 
 ## Resilience / Auth / Core Topics
 

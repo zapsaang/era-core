@@ -21,6 +21,7 @@ jobs:
   fuzz-smoke:
     name: fuzz-smoke
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     if: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.profile == 'smoke' }}
 
     strategy:
@@ -83,7 +84,7 @@ jobs:
         if: always() && steps.fuzz_check.outputs.present == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: fuzz-smoke-artifacts
+          name: fuzz-smoke-artifacts-${{ matrix.target }}
           path: |
             fuzz/artifacts/**
             fuzz/corpus/**/crash-*
@@ -95,6 +96,7 @@ jobs:
   fuzz-deep:
     name: fuzz-deep
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     if: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.profile == 'deep' }}
 
     strategy:

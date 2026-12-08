@@ -6,26 +6,25 @@ Orchestration layer for archive create/extract/verify/repair/repack. This file o
 
 | File | Lines | Purpose |
 |------|------:|---------|
-| `lib.rs` | 92 | Crate facade. Re-exports archive APIs, iterators, checkpoint types, recovery, repair, and repack entrypoints. |
-| `writer.rs` | 5082 | Archive creation. MK generation, auth modes, VK wrapping, CDC→pack→encode→encrypt→volume. Append + create state machine (+ `writer/checkpoint_append.rs` 199 LOC). Stage split prevents further growth. |
-| `reader.rs` | 4759 | Archive extraction (+ `reader/catalog_repair.rs` 591 LOC). Multi-volume discovery, VK unwrap, per-block HKDF key derivation, index/catalog replica repair, chunk reassembly. |
-| `block_iter.rs` | 1945 | 5 iterator types: `StandardBlockIterator`, `ErasureBlockIterator`, `SessionBlockIterator`, `MultiVolumeSessionBlockIterator`, `SessionErasureBlockIterator`. Virtual striping with `MAX_PROBE_ATTEMPTS = 256` (see `block_iter.rs:69`). |
-| `repair.rs` | 2586 | RS-based shard recovery. Scans volumes for CRC/header failures, reconstructs via Reed-Solomon, applies O_NOFOLLOW repairs on blocking pool. |
-| `checkpoint.rs` | 1880 | WAL-based binary checkpoints. V2.2+ stores as multi-chunk typed blocks in-volume. Bounded canonical header scan fallback. `commit()`/`sync()` DEPRECATED in favor of `commit_to_volume()`. |
-| `recovery.rs` | 934 | Crash recovery: checkpoint detection, in-progress file tracking, resume logic. |
-| `write_pipeline.rs` | 675 | Pipeline orchestration: encryption→erasure buffering→volume→index stages. |
+| `lib.rs` | 96 | Crate facade. Re-exports archive APIs, iterators, checkpoint types, recovery, repair, and repack entrypoints. |
+| `writer.rs` | 4349 | Archive creation (+ `writer/build.rs` 1318 LOC + `writer/checkpoint_append.rs` 500 LOC). MK generation, auth modes, VK wrapping, CDC→pack→encode→encrypt→volume. Append + create state machine. |
+| `reader.rs` | 5131 | Archive extraction (+ `reader/catalog_repair.rs` 749 LOC). Multi-volume discovery, VK unwrap, per-block HKDF key derivation, index/catalog replica repair, chunk reassembly. |
+| `block_iter.rs` | 2378 | 5 iterator types (`StandardBlockIterator`, `ErasureBlockIterator`, `SessionBlockIterator`, `MultiVolumeSessionBlockIterator`, `SessionErasureBlockIterator`; + `multi_volume_session_tests.rs` 187 LOC). |
+| `repair.rs` | 3070 | RS-based shard recovery. Scans volumes for CRC/header failures, reconstructs via Reed-Solomon, applies O_NOFOLLOW repairs on blocking pool. |
+| `checkpoint.rs` | 2443 | WAL-based binary checkpoints. V2.2+ stores as multi-chunk typed blocks in-volume. `commit()`, `sync()`, `save()`, `with_hmac_key()`, `load_or_create()`, `load_or_create_with_key()` DEPRECATED in favor of `new()` + `commit_to_volume()`. |
+| `recovery.rs` | 1109 | Crash recovery: checkpoint detection, in-progress file tracking, resume logic. |
+| `write_pipeline.rs` | 784 | Pipeline orchestration: encryption→erasure buffering→volume→index stages. |
 | `volume_stage.rs` | 673 | Physical persistence and volume rotation. |
-| `chunk_processor.rs` | 1800 | Shared extraction/verification logic: MultiChunkState, openat containment, incremental streaming output budget, blocking offload. |
-| `repack.rs` | 580 | Extract-to-tempdir then re-create with new config. Password and keypair auth modes. |
-| `async_pipeline.rs` | 488 | Async pipeline scaffolding for write path. |
-| `chunk_index.rs` | 547 | Dedup index glue between engine and era-index (bounded lookup cache + Redb fallback). |
-| `encryption_context.rs` | 377 | Per-block crypto state (+ `next_metadata_block_id`). |
-| `erasure_scan.rs` | 466 | Shared erasure stripe prefix parsing and multi-copy reconciliation. |
+| `staged_output.rs` | 492 | Staged archive volume directory staging and atomic handoff. |
+| `chunk_processor.rs` | 2399 | Shared extraction/verification logic: MultiChunkState, openat containment, incremental streaming output budget, blocking offload. |
+| `repack.rs` | 810 | Extract-to-tempdir then re-create with new config (`repack_archive_with_options`, `repack_archive_from_reader`). |
+| `chunk_index.rs` | 678 | Dedup index glue between engine and era-index (bounded lookup cache + Redb fallback). |
+| `encryption_context.rs` | 442 | Per-block crypto state (+ `next_metadata_block_id`). |
+| `erasure_scan.rs` | 748 | Shared erasure stripe prefix parsing, reconciliation, bounded fallback, and matrix pre-pass. |
 | `erasure_stage.rs` | 248 | Stripe buffering / parity handoff. |
-| `small_file_packer.rs` | 226 | Small-file aggregation into packed blocks. |
+| `small_file_packer.rs` | 235 | Small-file aggregation into packed blocks. |
 | `packing_stage.rs` | 203 | Pre-encryption chunk aggregation. |
-| `metrics_collector.rs` | 194 | Pipeline metrics collection. |
-| `auth.rs` | 301 | Password, certificate, threshold auth-mode handling (+ `unlock_header_session_async` via `spawn_blocking`). |
+| `auth.rs` | 668 | Password, certificate, threshold auth-mode handling (+ `unlock_header_session_async` via `spawn_blocking`). |
 | `index_stage.rs` | 105 | Dedup + checkpoint synchronization stage. |
 | `volume_capacity.rs` | 294 | Volume size capacity validation and minimum volume bounds. |
 | `sequence.rs` | 72 | Finalize sequence tracking. |

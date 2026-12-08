@@ -7,13 +7,13 @@ Compression (Zstd/LZ4) and Reed-Solomon erasure coding. L2. Only dep: era-common
 | File | LOC | Purpose |
 |------|-----|---------|
 | `lib.rs` | 13 | facade, re-exports |
-| `compression.rs` | 251 | `Compressor` trait + Zstd/LZ4/NoCompressor impls |
-| `erasure.rs` | 767 | `ErasureCoder`, `ErasureConfig`, Reed-Solomon encode/decode (4+2 default) |
+| `compression.rs` | 440 | `Compressor` trait + Zstd/LZ4/NoCompressor impls |
+| `erasure.rs` | 795 | `ErasureCoder`, `ErasureConfig`, Reed-Solomon encode/decode (4+2 default) |
 
 ## ANTI-PATTERNS
 
-- NEVER silently drop failed shards — always report `EraError::ErasureCoding`
-- ALWAYS validate `data + parity ≤ 256` before constructing `ErasureConfig`
+- NEVER silently drop failed shards — always report `EraError::ErasureError`
+- ALWAYS validate `data + parity ≤ 255` before constructing `ErasureConfig`
 
 ## TESTS
 
