@@ -889,6 +889,7 @@ dependencies = [
  "era-common",
  "libc",
  "parking_lot",
+ "rand 0.8.5",
  "tempfile",
  "tokio",
  "tracing",

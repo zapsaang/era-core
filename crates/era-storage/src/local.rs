@@ -69,6 +69,8 @@ async fn verify_opened_regular_file(file: &File, full_path: &Path) -> Result<u64
 }
 
 fn make_staged_path(target: &Path) -> Result<PathBuf> {
+    use rand::RngCore;
+
     let file_name = target.file_name().ok_or_else(|| {
         EraError::InvalidConfig(format!(
             "staged replacement target has no file name: {}",
@@ -76,14 +78,53 @@ fn make_staged_path(target: &Path) -> Result<PathBuf> {
         ))
     })?;
     let seq = STAGED_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let rand_suffix = rand::rngs::OsRng.next_u64();
     let pid = std::process::id();
     let mut staged_name = OsString::from(".");
     staged_name.push(file_name);
-    staged_name.push(format!(".era-tmp.{pid}.{seq}"));
+    staged_name.push(format!(".era-tmp.{pid}.{seq}.{rand_suffix:016x}"));
     Ok(match target.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent.join(staged_name),
         _ => PathBuf::from(staged_name),
     })
+}
+
+#[cfg(unix)]
+async fn link_no_follow(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let c_src = CString::new(src.as_os_str().as_bytes()).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "interior NUL in src path")
+    })?;
+    let c_dst = CString::new(dst.as_os_str().as_bytes()).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "interior NUL in dst path")
+    })?;
+
+    tokio::task::spawn_blocking(move || {
+        // Flag 0 ensures linkat never follows a symlink at `src` or `dst`.
+        let rc = unsafe {
+            libc::linkat(
+                libc::AT_FDCWD,
+                c_src.as_ptr(),
+                libc::AT_FDCWD,
+                c_dst.as_ptr(),
+                0,
+            )
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    })
+    .await
+    .map_err(std::io::Error::other)?
+}
+
+#[cfg(not(unix))]
+async fn link_no_follow(src: &Path, dst: &Path) -> std::io::Result<()> {
+    tokio::fs::hard_link(src, dst).await
 }
 
 /// Build the open options used by StorageBackend::create.
@@ -171,6 +212,115 @@ impl LocalStorageBackend {
             path.to_path_buf()
         } else {
             self.base_path.join(path)
+        }
+    }
+
+    async fn snapshot_copy_fallback(
+        &self,
+        full_src: &Path,
+        full_dst: &Path,
+        dst: &Path,
+    ) -> Result<()> {
+        let mut reader_opts = OpenOptions::new();
+        reader_opts.read(true);
+        apply_safe_open_flags(&mut reader_opts);
+        let src_file = reader_opts
+            .open(full_src)
+            .await
+            .map_err(|e| map_open_error(e, full_src))?;
+        let src_len = verify_opened_regular_file(&src_file, full_src).await?;
+
+        let (tmp_rel, mut writer) = {
+            let mut last_err = None;
+            let mut created = None;
+            for _ in 0..16u8 {
+                let candidate = make_staged_path(dst)?;
+                match self.create_exclusive(&candidate).await {
+                    Ok(w) => {
+                        created = Some((candidate, w));
+                        break;
+                    }
+                    Err(EraError::Io(ref e)) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        last_err = Some(EraError::Io(std::io::Error::new(
+                            std::io::ErrorKind::AlreadyExists,
+                            e.to_string(),
+                        )));
+                    }
+                    Err(e @ EraError::PermissionDenied { .. }) => {
+                        last_err = Some(e);
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            match created {
+                Some(pair) => pair,
+                None => {
+                    return Err(last_err.unwrap_or_else(|| {
+                        EraError::Io(std::io::Error::new(
+                            std::io::ErrorKind::AlreadyExists,
+                            "exhausted attempts creating rollback snapshot temp file",
+                        ))
+                    }));
+                }
+            }
+        };
+
+        let full_tmp = self.resolve_path(&tmp_rel);
+        let mut guard = StagedCleanupGuard(Some(full_tmp.clone()));
+
+        let mut src_reader = tokio::io::BufReader::new(src_file);
+        let mut buf = vec![0u8; 256 * 1024];
+        let mut copied = 0u64;
+        loop {
+            let n = tokio::io::AsyncReadExt::read(&mut src_reader, &mut buf)
+                .await
+                .map_err(EraError::Io)?;
+            if n == 0 {
+                break;
+            }
+            writer.append(&buf[..n]).await?;
+            copied += n as u64;
+        }
+        if copied < src_len {
+            return Err(EraError::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                format!("source file truncated during rollback copy ({copied}/{src_len})"),
+            )));
+        }
+        writer.sync().await?;
+        writer.close().await?;
+
+        if tokio::fs::symlink_metadata(full_dst).await.is_ok() {
+            return Err(EraError::Io(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("rollback snapshot already exists: {}", full_dst.display()),
+            )));
+        }
+
+        match link_no_follow(&full_tmp, full_dst).await {
+            Ok(()) => {
+                sync_parent_directory(full_dst).await;
+                if let Err(e) = tokio::fs::remove_file(&full_tmp).await {
+                    if e.kind() != std::io::ErrorKind::NotFound {
+                        return Err(EraError::Io(e));
+                    }
+                }
+                guard.disarm();
+                sync_parent_directory(&full_tmp).await;
+                Ok(())
+            }
+            Err(err) if is_hardlink_fallback_error(&err) => {
+                if tokio::fs::symlink_metadata(full_dst).await.is_ok() {
+                    return Err(EraError::Io(std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        format!("rollback snapshot already exists: {}", full_dst.display()),
+                    )));
+                }
+                self.rename_replace(&tmp_rel, dst).await?;
+                guard.disarm();
+                Ok(())
+            }
+            Err(err) => Err(EraError::Io(err)),
         }
     }
 }
@@ -274,6 +424,9 @@ impl StorageBackend for LocalStorageBackend {
                 {
                     continue;
                 }
+                Err(EraError::PermissionDenied { .. }) if attempt < 15 => {
+                    continue;
+                }
                 Err(err) => return Err(err),
             }
         }
@@ -360,49 +513,13 @@ impl StorageBackend for LocalStorageBackend {
             )));
         }
 
-        match tokio::fs::hard_link(&full_src, &full_dst).await {
+        match link_no_follow(&full_src, &full_dst).await {
             Ok(()) => {
                 sync_parent_directory(&full_dst).await;
                 Ok(())
             }
             Err(err) if is_hardlink_fallback_error(&err) => {
-                // Cross-device or filesystem without hardlink support: stage copy then rename.
-                let mut reader_opts = OpenOptions::new();
-                reader_opts.read(true);
-                apply_safe_open_flags(&mut reader_opts);
-                let src_file = reader_opts
-                    .open(&full_src)
-                    .await
-                    .map_err(|e| map_open_error(e, &full_src))?;
-                verify_opened_regular_file(&src_file, &full_src).await?;
-
-                let mut writer = self.create_exclusive(dst).await?;
-                let mut src_reader = tokio::io::BufReader::new(src_file);
-                let mut buf = vec![0u8; 256 * 1024];
-                let copy_res: Result<()> = async {
-                    loop {
-                        let n = tokio::io::AsyncReadExt::read(&mut src_reader, &mut buf)
-                            .await
-                            .map_err(EraError::Io)?;
-                        if n == 0 {
-                            break;
-                        }
-                        writer.append(&buf[..n]).await?;
-                    }
-                    writer.sync().await?;
-                    Ok(())
-                }
-                .await;
-                if let Err(e) = copy_res {
-                    drop(writer);
-                    let _ = tokio::fs::remove_file(&full_dst).await;
-                    return Err(e);
-                }
-                if let Err(e) = writer.close().await {
-                    let _ = tokio::fs::remove_file(&full_dst).await;
-                    return Err(e);
-                }
-                Ok(())
+                self.snapshot_copy_fallback(&full_src, &full_dst, dst).await
             }
             Err(err) => Err(EraError::Io(err)),
         }
@@ -476,6 +593,9 @@ impl LocalStorageWriter {
     }
 
     async fn write_all_at(&mut self, offset: u64, data: &[u8]) -> Result<u64> {
+        if data.is_empty() {
+            return Ok(offset);
+        }
         let len_u64 = u64::try_from(data.len())
             .map_err(|_| EraError::InvalidFormat("write length exceeds u64".into()))?;
         let new_pos = offset
@@ -944,5 +1064,88 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rb_data.as_ref(), b"original-volume-bytes");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn create_staged_replace_retries_past_planted_symlink_and_empty_write_preserves_size() {
+        let temp_dir = TempDir::new().unwrap();
+        let backend = LocalStorageBackend::new(temp_dir.path());
+
+        let seq = STAGED_COUNTER.load(Ordering::Relaxed);
+        let pid = std::process::id();
+        let planted = temp_dir
+            .path()
+            .join(format!(".target.era.era-tmp.{pid}.{seq}"));
+        std::os::unix::fs::symlink(temp_dir.path().join("victim.dat"), &planted).unwrap();
+
+        let mut writer = backend
+            .create_staged_replace(Path::new("target.era"))
+            .await
+            .expect("create_staged_replace must avoid or retry past planted temp symlinks");
+        writer.write_at(1000, &[]).await.unwrap();
+        assert_eq!(
+            writer.current_size(),
+            0,
+            "empty write_at(1000, &[]) must not inflate current_size()"
+        );
+        writer.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn local_snapshot_copy_fallback_is_atomic_on_cancel_and_preserves_existing_dst() {
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::task::{Context, Poll, Waker};
+
+        let temp_dir = TempDir::new().unwrap();
+        let backend = LocalStorageBackend::new(temp_dir.path());
+        let src = Path::new("src.era");
+        let dst = Path::new("dst.era");
+
+        let mut w = backend.create(src).await.unwrap();
+        let payload = vec![0x5Au8; 1024 * 1024];
+        w.append(&payload).await.unwrap();
+        w.close().await.unwrap();
+
+        let full_src = temp_dir.path().join(src);
+        let full_dst = temp_dir.path().join(dst);
+
+        // Cancel mid-flight: if Pending, must leave neither dst nor temp file behind.
+        {
+            let mut fut = Box::pin(backend.snapshot_copy_fallback(&full_src, &full_dst, dst));
+            let mut cx = Context::from_waker(Waker::noop());
+            if matches!(Pin::as_mut(&mut fut).poll(&mut cx), Poll::Pending) {
+                drop(fut);
+                let entries: Vec<_> = std::fs::read_dir(temp_dir.path())
+                    .unwrap()
+                    .filter_map(|e| e.ok())
+                    .map(|e| e.file_name())
+                    .collect();
+                assert_eq!(entries, vec![std::ffi::OsString::from("src.era")]);
+            }
+        }
+
+        // Full completion creates exact copy and deletes temp file.
+        backend
+            .snapshot_copy_fallback(&full_src, &full_dst, dst)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&full_dst).unwrap(), payload);
+        let entries: Vec<_> = std::fs::read_dir(temp_dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .collect();
+        assert_eq!(entries.len(), 2);
+
+        // Existing dst must return AlreadyExists.
+        let err = backend
+            .snapshot_copy_fallback(&full_src, &full_dst, dst)
+            .await
+            .expect_err("existing dst must fail with AlreadyExists");
+        assert!(matches!(
+            err,
+            EraError::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::AlreadyExists
+        ));
     }
 }

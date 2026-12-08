@@ -71,6 +71,11 @@ fn validate_lz4_block_len(src: &[u8], expected_out_len: usize) -> Result<()> {
             })?;
 
         if pos == src.len() {
+            if (token & 0x0F) != 0 {
+                return Err(EraError::decompression(
+                    "LZ4 final sequence must have zero match length".to_string(),
+                ));
+            }
             break;
         }
         if pos + 2 > src.len() {
@@ -285,7 +290,19 @@ impl Compressor for LZ4Compressor {
         let payload = &data[4..];
         validate_lz4_block_len(payload, declared_size)?;
         if declared_size == 0 {
-            return Ok(Bytes::new());
+            if payload.is_empty() || payload == [0x00] {
+                return Ok(Bytes::new());
+            }
+            let mut empty_out = [];
+            return match lz4_flex::block::decompress_into(payload, &mut empty_out) {
+                Ok(0) => Ok(Bytes::new()),
+                Ok(written) => Err(EraError::decompression(format!(
+                    "LZ4 decompression size mismatch: wrote {written}, expected 0"
+                ))),
+                Err(e) => Err(EraError::decompression(format!(
+                    "LZ4 decompression failed: {e}"
+                ))),
+            };
         }
         let mut output = vec![0u8; declared_size];
         match lz4_flex::block::decompress_into(payload, &mut output) {
@@ -402,5 +419,22 @@ mod tests {
         assert!(lz4.compress(&oversized).is_err());
         assert!(NoCompressor.compress(&oversized).is_err());
         assert!(NoCompressor.decompress(&oversized).is_err());
+    }
+
+    #[test]
+    fn lz4_rejects_malformed_zero_len_streams_and_roundtrips_empty() {
+        let lz4 = LZ4Compressor::default();
+        let compressed_empty = lz4.compress(b"").unwrap();
+        assert_eq!(compressed_empty.as_ref(), &[0, 0, 0, 0, 0x00]);
+        assert_eq!(lz4.decompress(&compressed_empty).unwrap().as_ref(), b"");
+
+        assert!(
+            lz4.decompress(&[0, 0, 0, 0, 0x0F]).is_err(),
+            "LZ4 final sequence with non-zero match nibble must be rejected"
+        );
+        assert!(
+            lz4.decompress(&[0, 0, 0, 0, 0x00, 0x00]).is_err(),
+            "truncated 2-byte LZ4 payload claiming 0 output must be rejected"
+        );
     }
 }

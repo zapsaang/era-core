@@ -124,37 +124,224 @@ pub trait StorageBackend: Send + Sync {
     /// filesystems); the default implementation copies via `open_read` / `create_exclusive`.
     async fn snapshot_for_rollback(&self, src: &Path, dst: &Path) -> Result<()> {
         const CHUNK: usize = 1024 * 1024;
+        struct SnapshotDropGuard<'a, B: StorageBackend + ?Sized> {
+            backend: &'a B,
+            path: Option<PathBuf>,
+        }
+        impl<B: StorageBackend + ?Sized> SnapshotDropGuard<'_, B> {
+            fn disarm(&mut self) {
+                self.path = None;
+            }
+        }
+        impl<B: StorageBackend + ?Sized> Drop for SnapshotDropGuard<'_, B> {
+            fn drop(&mut self) {
+                if let Some(ref path) = self.path {
+                    self.backend.remove_sync_on_drop(path);
+                }
+            }
+        }
+
         let reader = self.open_read(src).await?;
         let total = reader.size();
-        let mut writer = self.create_exclusive(dst).await?;
+        if self.exists(dst).await {
+            return Err(era_common::EraError::Io(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("rollback snapshot already exists: {}", dst.display()),
+            )));
+        }
+
+        let tmp_dst = {
+            use rand::RngCore;
+            let file_name = dst.file_name().ok_or_else(|| {
+                era_common::EraError::InvalidConfig(format!(
+                    "rollback snapshot destination has no file name: {}",
+                    dst.display()
+                ))
+            })?;
+            let rand_suffix = rand::rngs::OsRng.next_u64();
+            let mut staged_name = std::ffi::OsString::from(".");
+            staged_name.push(file_name);
+            staged_name.push(format!(
+                ".era-snap-tmp.{}.{rand_suffix:016x}",
+                std::process::id()
+            ));
+            match dst.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => parent.join(staged_name),
+                _ => PathBuf::from(staged_name),
+            }
+        };
+
+        let mut writer = self.create_exclusive(&tmp_dst).await?;
+        let mut guard = SnapshotDropGuard {
+            backend: self,
+            path: Some(tmp_dst.clone()),
+        };
+
         let mut offset = 0u64;
         while offset < total {
             let len = usize::try_from((total - offset).min(CHUNK as u64)).unwrap_or(CHUNK);
-            let bytes = match reader.read_at(offset, len).await {
-                Ok(b) => b,
-                Err(err) => {
-                    drop(writer);
-                    let _ = self.delete(dst).await;
-                    return Err(err);
-                }
-            };
+            let bytes = reader.read_at(offset, len).await?;
             if bytes.is_empty() {
-                break;
-            }
-            if let Err(err) = writer.append(&bytes).await {
                 drop(writer);
-                let _ = self.delete(dst).await;
-                return Err(err);
+                return Err(era_common::EraError::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    format!("unexpected EOF copying rollback snapshot at {offset}/{total} bytes"),
+                )));
             }
+            writer.append(&bytes).await?;
             offset += bytes.len() as u64;
         }
-        if let Err(err) = writer.close().await {
-            let _ = self.delete(dst).await;
-            return Err(err);
+        writer.close().await?;
+        if self.exists(dst).await {
+            return Err(era_common::EraError::Io(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("rollback snapshot already exists: {}", dst.display()),
+            )));
         }
+        self.rename_replace(&tmp_dst, dst).await?;
+        guard.disarm();
         Ok(())
     }
 
     /// Best-effort synchronous deletion used during `Drop` cleanup of uncommitted files.
     fn remove_sync_on_drop(&self, _path: &Path) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory::{MemoryStorageBackend, MemoryStorageReader, MemoryStorageWriter};
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::task::{Context, Poll, Waker};
+
+    struct FaultyReadBackend {
+        inner: MemoryStorageBackend,
+        return_empty_read: AtomicBool,
+        pend_second_read: AtomicBool,
+    }
+
+    struct FaultyReader {
+        inner: MemoryStorageReader,
+        return_empty_read: bool,
+        pend_second_read: bool,
+        reads: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl StorageReader for FaultyReader {
+        async fn read_at(&self, offset: u64, len: usize) -> Result<Bytes> {
+            let idx = self.reads.fetch_add(1, Ordering::SeqCst);
+            if self.return_empty_read {
+                return Ok(Bytes::new());
+            }
+            if self.pend_second_read && idx >= 1 {
+                std::future::pending::<()>().await;
+            }
+            self.inner.read_at(offset, len).await
+        }
+
+        async fn read_all_from(&self, offset: u64) -> Result<Bytes> {
+            self.inner.read_all_from(offset).await
+        }
+
+        fn size(&self) -> u64 {
+            self.inner.size()
+        }
+    }
+
+    #[async_trait]
+    impl StorageBackend for FaultyReadBackend {
+        type Writer = MemoryStorageWriter;
+        type Reader = FaultyReader;
+
+        async fn create(&self, path: &Path) -> Result<Self::Writer> {
+            self.inner.create(path).await
+        }
+
+        async fn create_exclusive(&self, path: &Path) -> Result<Self::Writer> {
+            self.inner.create_exclusive(path).await
+        }
+
+        async fn rename_replace(&self, from: &Path, to: &Path) -> Result<()> {
+            self.inner.rename_replace(from, to).await
+        }
+
+        async fn create_staged_replace(&self, target: &Path) -> Result<Self::Writer> {
+            self.inner.create_staged_replace(target).await
+        }
+
+        async fn open_append(&self, path: &Path) -> Result<Self::Writer> {
+            self.inner.open_append(path).await
+        }
+
+        async fn open_read(&self, path: &Path) -> Result<Self::Reader> {
+            Ok(FaultyReader {
+                inner: self.inner.open_read(path).await?,
+                return_empty_read: self.return_empty_read.load(Ordering::SeqCst),
+                pend_second_read: self.pend_second_read.load(Ordering::SeqCst),
+                reads: std::sync::atomic::AtomicUsize::new(0),
+            })
+        }
+
+        async fn exists(&self, path: &Path) -> bool {
+            self.inner.exists(path).await
+        }
+
+        async fn delete(&self, path: &Path) -> Result<()> {
+            self.inner.delete(path).await
+        }
+
+        async fn stat(&self, path: &Path) -> Result<StorageMetadata> {
+            self.inner.stat(path).await
+        }
+
+        fn remove_sync_on_drop(&self, path: &Path) {
+            self.inner.remove_sync_on_drop(path);
+        }
+    }
+
+    #[tokio::test]
+    async fn trait_snapshot_for_rollback_rejects_short_read_and_cleans_up_on_cancel() {
+        let mem = MemoryStorageBackend::new();
+        let mut w = mem.create(Path::new("src.era")).await.unwrap();
+        // >1 MiB so snapshot loop makes multiple read_at calls.
+        w.append(&vec![0xAB; 1024 * 1024 + 64]).await.unwrap();
+        w.close().await.unwrap();
+
+        let backend = Arc::new(FaultyReadBackend {
+            inner: mem.clone(),
+            return_empty_read: AtomicBool::new(true),
+            pend_second_read: AtomicBool::new(false),
+        });
+        let err = backend
+            .snapshot_for_rollback(Path::new("src.era"), Path::new("dst_short.era"))
+            .await
+            .expect_err("short/empty read before total must return UnexpectedEof");
+        assert!(
+            matches!(err, era_common::EraError::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::UnexpectedEof),
+            "expected UnexpectedEof, got: {err:?}"
+        );
+        assert!(
+            !mem.exists(Path::new("dst_short.era")).await,
+            "failed short-read snapshot must leave no dst file"
+        );
+
+        backend.return_empty_read.store(false, Ordering::SeqCst);
+        backend.pend_second_read.store(true, Ordering::SeqCst);
+        let mut fut = Box::pin(
+            backend.snapshot_for_rollback(Path::new("src.era"), Path::new("dst_cancel.era")),
+        );
+        let mut cx = Context::from_waker(Waker::noop());
+        let poll = Pin::as_mut(&mut fut).poll(&mut cx);
+        assert!(matches!(poll, Poll::Pending));
+        drop(fut);
+        assert_eq!(
+            mem.list_paths().unwrap(),
+            vec![PathBuf::from("src.era")],
+            "cancelling snapshot_for_rollback must leave zero partial dst or temp files"
+        );
+    }
 }
