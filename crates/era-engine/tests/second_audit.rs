@@ -58,8 +58,16 @@ fn nv2e_behavioral_truncated_salt_rejected() {
     let restored = SuperHeader::from_bytes(&bytes).unwrap();
     assert_eq!(restored.salt(), &[0xAB; 16], "Normal salt roundtrip failed");
 
-    // Truncating header bytes must be rejected rather than zero-filling crypto fields.
-    assert!(SuperHeader::from_bytes(&bytes[..bytes.len().saturating_sub(16)]).is_err());
+    // Truncating encoded protobuf payload (including inside the salt field) must fail
+    // rather than zero-filling missing cryptographic bytes.
+    let salt_pos = bytes
+        .windows(16)
+        .position(|w| w == [0xAB; 16])
+        .expect("serialized header must contain the salt bytes");
+    assert!(SuperHeader::from_bytes(&bytes[..salt_pos + 8]).is_err());
+
+    let encoded_end = bytes.iter().rposition(|&b| b != 0).map_or(0, |idx| idx + 1);
+    assert!(SuperHeader::from_bytes(&bytes[..encoded_end.saturating_sub(1)]).is_err());
 }
 
 #[tokio::test]
