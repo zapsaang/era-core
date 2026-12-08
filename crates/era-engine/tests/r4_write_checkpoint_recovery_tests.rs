@@ -623,3 +623,334 @@ async fn r4_m40_small_file_packer_not_marked_completed_before_flush() {
         b"tiny-buffered-file"
     );
 }
+
+#[tokio::test]
+async fn r5_h02_dot_prefixed_era_tmp_aborts_cow_append() {
+    let temp = TempDir::new().unwrap();
+    let archive_path = temp.path().join("r5_h02_arc.era");
+    let cfg = fast_non_ec_config();
+
+    let mut w = ArchiveWriter::builder(&archive_path)
+        .password(PASSWORD)
+        .config(cfg.clone())
+        .enable_erasure(false)
+        .build()
+        .await
+        .unwrap();
+    w.add_bytes("base.bin", b"baseline").await.unwrap();
+    w.finalize().await.unwrap();
+
+    // LocalStorageBackend creates dot-prefixed .{name}.era-tmp.{pid}.{seq}.{rand}
+    fs::write(
+        temp.path().join(".r5_h02_arc.era.era-tmp.99999.0.deadbeef"),
+        b"tmp0",
+    )
+    .unwrap();
+    let Err(err0) = ArchiveWriter::builder(&archive_path)
+        .password(PASSWORD)
+        .config(cfg.clone())
+        .enable_erasure(false)
+        .append_existing(true)
+        .build()
+        .await
+    else {
+        panic!("R5-H02: dot-prefixed .arc.era.era-tmp.* must abort COW append");
+    };
+    assert!(matches!(err0, EraError::IntegrityError(_)), "{err0:?}");
+
+    fs::remove_file(temp.path().join(".r5_h02_arc.era.era-tmp.99999.0.deadbeef")).unwrap();
+    fs::write(
+        temp.path()
+            .join(".r5_h02_arc.era.001.era-tmp.99999.1.cafebabe"),
+        b"tmp1",
+    )
+    .unwrap();
+    let Err(err1) = ArchiveWriter::builder(&archive_path)
+        .password(PASSWORD)
+        .config(cfg)
+        .enable_erasure(false)
+        .append_existing(true)
+        .build()
+        .await
+    else {
+        panic!("R5-H02: dot-prefixed .arc.era.001.era-tmp.* must abort COW append");
+    };
+    assert!(matches!(err1, EraError::IntegrityError(_)), "{err1:?}");
+}
+
+#[tokio::test]
+async fn r5_h06_truncate_to_checkpoint_with_manifest_blocks_zeroed_manifest_offset() {
+    let temp = TempDir::new().unwrap();
+    let archive_path = temp.path().join("r5_h06_truncate.era");
+    let cfg = fast_non_ec_config();
+
+    let mut w = ArchiveWriter::builder(&archive_path)
+        .password(PASSWORD)
+        .config(cfg)
+        .enable_erasure(false)
+        .build()
+        .await
+        .unwrap();
+    w.add_bytes("data.bin", &prng_bytes(0x56, 32 * 1024))
+        .await
+        .unwrap();
+    w.finalize().await.unwrap();
+
+    let reader = ArchiveReader::open(&archive_path, PASSWORD).await.unwrap();
+    let manifest = reader.manifest().unwrap().clone();
+    drop(reader);
+
+    // Tamper both primary and backup footers: zero manifest_offset & set data_end_offset = 4224.
+    let mut raw = fs::read(&archive_path).unwrap();
+    let forged_footer = Footer::builder(4224, 0, 1).build().to_bytes().unwrap();
+    raw[HEADER_SIZE..HEADER_SIZE + FOOTER_SIZE].copy_from_slice(&forged_footer);
+    let tail_off = raw.len() - FOOTER_SIZE;
+    raw[tail_off..].copy_from_slice(&forged_footer);
+    fs::write(&archive_path, &raw).unwrap();
+
+    let mgr = RecoveryManager::new(&archive_path).await.unwrap();
+    let err = mgr
+        .truncate_to_checkpoint_with_manifest(Some(&manifest))
+        .await
+        .expect_err("R5-H06: zeroing footer.manifest_offset must NOT bypass volume_committed_ends");
+    assert!(matches!(err, EraError::IntegrityError(_)), "{err:?}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn r5_h10_small_file_and_add_path_reject_symlink_and_fifo_without_blocking() {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::symlink;
+    use std::time::Duration;
+
+    let temp = TempDir::new().unwrap();
+    let archive_path = temp.path().join("r5_h10_symlink_fifo.era");
+    let secret = temp.path().join("secret_small.txt");
+    let link = temp.path().join("link_small.txt");
+    let fifo = temp.path().join("pipe_fifo");
+
+    fs::write(&secret, b"top-secret-under-16kib").unwrap();
+    symlink(&secret, &link).unwrap();
+
+    let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+    assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
+
+    let cfg = fast_non_ec_config();
+    let mut w = ArchiveWriter::builder(&archive_path)
+        .password(PASSWORD)
+        .config(cfg)
+        .enable_erasure(false)
+        .enable_small_file_packing(true)
+        .build()
+        .await
+        .unwrap();
+
+    assert!(
+        w.add_file(&link).await.is_err(),
+        "R5-H10: add_file(<16KiB symlink) must fail closed"
+    );
+    assert!(
+        w.add_path(&link, false).await.is_err(),
+        "R5-H10: add_path(<16KiB symlink) must fail closed"
+    );
+
+    let fifo_res = tokio::time::timeout(Duration::from_secs(1), w.add_file(&fifo))
+        .await
+        .expect("R5-H10: add_file on FIFO must not hang");
+    assert!(fifo_res.is_err(), "R5-H10: FIFO add_file must fail");
+
+    let fifo_path_res = tokio::time::timeout(Duration::from_secs(1), w.add_path(&fifo, false))
+        .await
+        .expect("R5-H10: add_path on FIFO must not hang");
+    assert!(fifo_path_res.is_err(), "R5-H10: FIFO add_path must fail");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn r5_h11_checkpoint_exists_and_start_fresh_do_not_hang_on_fifo_sibling() {
+    use era_engine::CheckpointManager;
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::time::Duration;
+
+    let temp = TempDir::new().unwrap();
+    let archive_path = temp.path().join("r5_h11_fifo_sib.era");
+    let cfg = fast_non_ec_config();
+
+    {
+        let mut w = ArchiveWriter::builder(&archive_path)
+            .password(PASSWORD)
+            .config(cfg.clone())
+            .enable_erasure(false)
+            .enable_checkpoint(true)
+            .build()
+            .await
+            .unwrap();
+        w.add_bytes("a.bin", b"ckpt-payload").await.unwrap();
+        w.commit_checkpoint().await.unwrap();
+    }
+
+    let fifo_sib = temp.path().join("r5_h11_fifo_sib.era.001");
+    let c_fifo = CString::new(fifo_sib.as_os_str().as_bytes()).unwrap();
+    let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+    assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
+
+    let exists = tokio::time::timeout(
+        Duration::from_secs(1),
+        CheckpointManager::exists(&archive_path),
+    )
+    .await
+    .expect("R5-H11: CheckpointManager::exists must not hang on FIFO sibling")
+    .unwrap();
+    assert!(exists);
+
+    let fresh = tokio::time::timeout(
+        Duration::from_secs(2),
+        ArchiveWriter::builder(&archive_path)
+            .password(PASSWORD)
+            .config(cfg)
+            .enable_erasure(false)
+            .enable_checkpoint(true)
+            .recovery_options(RecoveryOptions::start_fresh())
+            .build(),
+    )
+    .await
+    .expect("R5-H11: StartFresh sibling discovery must not hang on FIFO sibling");
+    assert!(fresh.is_ok(), "{:?}", fresh.err());
+}
+
+#[tokio::test]
+async fn r5_h12_and_m27_stem_without_era_ext_works_across_append_abort_resume_and_start_fresh() {
+    use era_engine::RecoveryStrategy;
+
+    let temp = TempDir::new().unwrap();
+    let stem_path = temp.path().join("stem_no_ext");
+    let era_path = temp.path().join("stem_no_ext.era");
+    let sib1_path = temp.path().join("stem_no_ext.era.001");
+    let mut cfg = fast_non_ec_config();
+    cfg.compression.algorithm = CompressionAlgorithm::None;
+
+    // 1. Create 2-volume finalized archive passing stem without .era suffix
+    {
+        let mut w = ArchiveWriter::builder(&stem_path)
+            .password(PASSWORD)
+            .config(cfg.clone())
+            .enable_erasure(false)
+            .enable_cdc(false)
+            .max_volume_size(MIN_ARCHIVE_VOLUME_SIZE)
+            .target_block_size(300 * 1024)
+            .build()
+            .await
+            .unwrap();
+        for i in 0..5 {
+            w.add_bytes(&format!("f{i}.bin"), &prng_bytes(100 + i, 260 * 1024))
+                .await
+                .unwrap();
+        }
+        w.finalize().await.unwrap();
+    }
+    assert!(era_path.exists());
+    assert!(sib1_path.exists());
+
+    // 2. Append passing stem_no_ext must append rather than overwrite Vol 0
+    {
+        let mut w = ArchiveWriter::builder(&stem_path)
+            .password(PASSWORD)
+            .config(cfg.clone())
+            .enable_erasure(false)
+            .append_existing(true)
+            .build()
+            .await
+            .unwrap();
+        w.add_bytes("appended.bin", b"appended via stem")
+            .await
+            .unwrap();
+        w.finalize().await.unwrap();
+    }
+    let mut reader = ArchiveReader::open(&era_path, PASSWORD).await.unwrap();
+    let files = reader.list_files().await.unwrap();
+    assert!(files.iter().any(|f| f.path.ends_with("f0.bin")));
+    assert!(files.iter().any(|f| f.path.ends_with("appended.bin")));
+    drop(reader);
+
+    // 3. StartFresh passing stem_no_ext must clean stale .001 sibling and overwrite Vol 0
+    {
+        let mut w = ArchiveWriter::builder(&stem_path)
+            .password(PASSWORD)
+            .config(cfg.clone())
+            .enable_erasure(false)
+            .enable_checkpoint(true)
+            .recovery_options(RecoveryOptions::start_fresh())
+            .build()
+            .await
+            .unwrap();
+        w.add_bytes("fresh.bin", b"fresh-ckpt").await.unwrap();
+        w.commit_checkpoint().await.unwrap();
+    }
+    assert!(
+        !sib1_path.exists(),
+        "R5-H12: StartFresh with stem path must remove stale .001 sibling"
+    );
+
+    // 4. Abort with stem_no_ext must fail with CheckpointError instead of overwriting
+    let Err(abort_err) = ArchiveWriter::builder(&stem_path)
+        .password(PASSWORD)
+        .config(cfg.clone())
+        .enable_erasure(false)
+        .enable_checkpoint(true)
+        .recovery_options(RecoveryOptions {
+            strategy: RecoveryStrategy::Abort,
+            ..Default::default()
+        })
+        .build()
+        .await
+    else {
+        panic!("R5-H12: Abort with stem path must detect checkpoint");
+    };
+    assert!(
+        matches!(abort_err, EraError::CheckpointError(_)),
+        "{abort_err:?}"
+    );
+
+    // 5. Resume with stem_no_ext must resume and produce healthy archive
+    {
+        let mut w = ArchiveWriter::builder(&stem_path)
+            .password(PASSWORD)
+            .config(cfg)
+            .enable_erasure(false)
+            .enable_small_file_packing(false)
+            .recovery_options(RecoveryOptions::resume())
+            .build()
+            .await
+            .unwrap();
+        w.add_bytes("fresh.bin", b"fresh-ckpt").await.unwrap();
+        w.add_bytes("after_resume.bin", b"resumed").await.unwrap();
+        w.finalize().await.unwrap();
+    }
+    let mut reader2 = ArchiveReader::open(&era_path, PASSWORD).await.unwrap();
+    let files2 = reader2.list_files().await.unwrap();
+    assert!(files2.iter().any(|f| f.path.ends_with("fresh.bin")));
+    assert!(files2.iter().any(|f| f.path.ends_with("after_resume.bin")));
+    let out = temp.path().join("extracted_resumed");
+    reader2
+        .extract_all(&ExtractOptions::new(&out))
+        .await
+        .unwrap();
+    assert_eq!(fs::read(out.join("fresh.bin")).unwrap(), b"fresh-ckpt");
+    assert_eq!(fs::read(out.join("after_resume.bin")).unwrap(), b"resumed");
+}
+
+#[tokio::test]
+async fn r5_m28_generic_writer_rejects_whitespace_only_password() {
+    let backend = MemoryStorageBackend::new();
+    let Err(err) = GenericArchiveWriterBuilder::new(backend, "generic_ws.era")
+        .password("   \t\n ")
+        .build()
+        .await
+    else {
+        panic!("R5-M28: GenericArchiveWriterBuilder must reject whitespace-only passwords");
+    };
+    assert!(matches!(err, EraError::InvalidConfig(_)), "{err:?}");
+}

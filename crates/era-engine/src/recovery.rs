@@ -123,9 +123,10 @@ async fn async_regular_file_exists(path: &Path) -> Result<bool> {
 impl RecoveryManager {
     /// Analyze the recovery situation for an archive
     pub async fn analyze(archive_path: &Path) -> Result<RecoveryStatus> {
-        let archive_exists = async_regular_file_exists(archive_path).await?;
+        let vol0_path = era_volume::volume_path(archive_path, 0);
+        let archive_exists = async_regular_file_exists(&vol0_path).await?;
         let checkpoint_hit = if archive_exists {
-            CheckpointManager::find_checkpoint_volume(archive_path).await?
+            CheckpointManager::find_checkpoint_volume(&vol0_path).await?
         } else {
             None
         };
@@ -198,6 +199,8 @@ impl RecoveryManager {
     /// Does NOT decrypt the checkpoint (`can_recover()` remains `false` until
     /// `load_checkpoint()` / `open*()` succeeds).
     pub async fn new(archive_path: &Path) -> Result<Self> {
+        let vol0_path = era_volume::volume_path(archive_path, 0);
+        let archive_path = vol0_path.as_path();
         let has_ckpt = async_regular_file_exists(archive_path).await?
             && volume_has_checkpoint(archive_path).await?;
         let checkpoint_volume = if has_ckpt {
@@ -209,7 +212,7 @@ impl RecoveryManager {
         };
 
         Ok(Self {
-            archive_path: archive_path.to_path_buf(),
+            archive_path: vol0_path,
             checkpoint_volume,
             checkpoint_manager: None,
         })
@@ -228,11 +231,9 @@ impl RecoveryManager {
         archive_path: &Path,
         providers: Vec<Box<dyn crate::auth::AuthProvider>>,
     ) -> Result<Self> {
-        let parent_dir = archive_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let volume_name = archive_path
+        let vol0_path = era_volume::volume_path(archive_path, 0);
+        let parent_dir = CheckpointManager::parent_dir_or_dot(&vol0_path);
+        let volume_name = vol0_path
             .file_name()
             .ok_or_else(|| EraError::InvalidFormat("Invalid archive file name".into()))?;
         let backend = LocalStorageBackend::new(parent_dir);
@@ -241,7 +242,7 @@ impl RecoveryManager {
         let (session, volume_key) =
             crate::auth::unlock_header_session_async(header.clone(), providers).await?;
         Self::open_with_session(
-            archive_path,
+            &vol0_path,
             &session,
             &volume_key,
             *header.salt(),
@@ -445,40 +446,42 @@ impl RecoveryManager {
         }
 
         // Structural integrity check: ensure truncation doesn't destroy manifest block.
-        // Skip for archives without manifest (backward compat).
         if let Some(footer) = reader.footer() {
             if footer.has_manifest() {
                 let manifest_offset = footer.manifest_offset();
                 let header_bytes = reader.read_raw(manifest_offset, BlockHeader::SIZE).await?;
-                let manifest_block_end =
-                    if let Some(header) = BlockHeader::from_bytes(&header_bytes) {
+                let header = BlockHeader::from_bytes(&header_bytes).ok_or_else(|| {
+                    EraError::IntegrityError(format!(
+                        "Corrupt BlockHeader at manifest offset {}",
                         manifest_offset
-                            .checked_add(BlockHeader::SIZE as u64)
-                            .and_then(|v| v.checked_add(u64::from(header.length)))
-                            .unwrap_or(manifest_offset + BlockHeader::SIZE as u64)
-                    } else {
-                        manifest_offset + BlockHeader::SIZE as u64
-                    };
+                    ))
+                })?;
+                let manifest_block_end = manifest_offset
+                    .checked_add(BlockHeader::SIZE as u64)
+                    .and_then(|v| v.checked_add(u64::from(header.length)))
+                    .ok_or_else(|| {
+                        EraError::IntegrityError("Manifest block end offset overflow".into())
+                    })?;
                 if data_end < manifest_block_end {
                     return Err(EraError::IntegrityError(format!(
                         "data_end ({}) is below manifest block end ({}); truncation would destroy manifest",
                         data_end, manifest_block_end
                     )));
                 }
+            }
+        }
 
-                // Manifest committed_end integrity check
-                if let Some(manifest) = manifest {
-                    let committed_ends = &manifest.volume_committed_ends;
-                    let seq = reader.header().volume_sequence();
-                    if let Some(&committed_end) = committed_ends.get(usize::from(seq)) {
-                        if data_end < committed_end {
-                            return Err(EraError::IntegrityError(format!(
-                                "Volume {} footer data_end_offset {} is less than manifest committed end {}. \
-                                 This indicates footer corruption or manifest mismatch.",
-                                seq, data_end, committed_end
-                            )));
-                        }
-                    }
+        // Unconditionally enforce authenticated manifest committed_ends regardless of footer state.
+        if let Some(manifest) = manifest {
+            let committed_ends = &manifest.volume_committed_ends;
+            let seq = reader.header().volume_sequence();
+            if let Some(&committed_end) = committed_ends.get(usize::from(seq)) {
+                if data_end < committed_end {
+                    return Err(EraError::IntegrityError(format!(
+                        "Volume {} footer data_end_offset {} is less than manifest committed end {}. \
+                         This indicates footer corruption or manifest mismatch.",
+                        seq, data_end, committed_end
+                    )));
                 }
             }
         }

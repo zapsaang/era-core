@@ -273,7 +273,7 @@ impl CheckpointManager {
             };
             let fd = open(
                 path,
-                access | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                access | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
                 Mode::empty(),
             )
             .map_err(|errno| std::io::Error::from_raw_os_error(errno.raw_os_error()))?;
@@ -301,12 +301,9 @@ impl CheckpointManager {
         Ok(file)
     }
 
-    /// Read a volume's primary footer, falling back to the backup footer copy at
-    /// `HEADER_SIZE` when the primary copy is unreadable.
-    pub(crate) fn read_volume_footer_sync(path: &Path) -> Option<era_volume::Footer> {
+    fn read_volume_footer_from_file(file: &mut std::fs::File) -> Option<era_volume::Footer> {
         use std::io::{Read, Seek, SeekFrom};
 
-        let mut file = Self::open_regular_file_no_follow(path, false).ok()?;
         let file_len = file.metadata().ok()?.len();
         if file_len < era_volume::FOOTER_SIZE as u64 {
             return None;
@@ -336,6 +333,13 @@ impl CheckpointManager {
         None
     }
 
+    /// Read a volume's primary footer, falling back to the backup footer copy at
+    /// `HEADER_SIZE` when the primary copy is unreadable.
+    pub(crate) fn read_volume_footer_sync(path: &Path) -> Option<era_volume::Footer> {
+        let mut file = Self::open_regular_file_no_follow(path, false).ok()?;
+        Self::read_volume_footer_from_file(&mut file)
+    }
+
     fn read_header_with_backup_sync(path: &Path) -> Option<era_volume::SuperHeader> {
         use std::io::{Read, Seek, SeekFrom};
 
@@ -346,7 +350,7 @@ impl CheckpointManager {
                 return Some(hdr);
             }
         }
-        let footer = Self::read_volume_footer_sync(path)?;
+        let footer = Self::read_volume_footer_from_file(&mut file)?;
         let backup_offset = footer.backup_header_offset();
         if backup_offset < era_volume::DATA_REGION_START {
             return None;
@@ -361,20 +365,21 @@ impl CheckpointManager {
     pub(crate) fn discover_archive_volumes_sync(archive_path: &Path) -> Vec<PathBuf> {
         const SCAN_TOLERANCE: u16 = 2;
         let max_cap = u16::try_from(era_common::ArchiveManifest::MAX_VOLUMES).unwrap_or(1024);
+        let vol0_path = era_volume::volume_path(archive_path, 0);
 
-        let Some(vol0_hdr) = Self::read_header_with_backup_sync(archive_path) else {
-            return if Self::is_regular_non_symlink(archive_path) {
-                vec![archive_path.to_path_buf()]
+        let Some(vol0_hdr) = Self::read_header_with_backup_sync(&vol0_path) else {
+            return if Self::is_regular_non_symlink(&vol0_path) {
+                vec![vol0_path]
             } else {
                 Vec::new()
             };
         };
         let archive_id = vol0_hdr.archive_id();
         let mut max_total = vol0_hdr.total_volumes().max(1).min(max_cap);
-        let mut found = vec![archive_path.to_path_buf()];
+        let mut found = vec![vol0_path.clone()];
         let mut seq: u16 = 1;
         while seq < max_total.saturating_add(SCAN_TOLERANCE).min(max_cap) {
-            let sibling_path = era_volume::volume_path(archive_path, seq);
+            let sibling_path = era_volume::volume_path(&vol0_path, seq);
             if let Some(hdr) = Self::read_header_with_backup_sync(&sibling_path) {
                 if hdr.archive_id() == archive_id && hdr.volume_sequence() == seq {
                     max_total = max_total

@@ -566,10 +566,15 @@ impl ArchiveWriterBuilder {
 
     /// Build the archive writer
     pub async fn build(self) -> Result<ArchiveWriter> {
+        self.build_inner().await
+    }
+
+    async fn build_inner(mut self) -> Result<ArchiveWriter> {
         use rand::RngCore as _;
         // SECURITY/ROBUSTNESS: bound all archive config parameters (packing,
         // chunking, compression, block, erasure) before allocating pipeline state.
         self.config.validate()?;
+        self.output_path = era_volume::volume_path(&self.output_path, 0);
         let output_preexisted = tokio::fs::try_exists(&self.output_path).await?;
         let append_to_existing = self.append_existing && output_preexisted;
         if !append_to_existing {
@@ -580,7 +585,7 @@ impl ArchiveWriterBuilder {
             crate::volume_capacity::validate_max_volume_size(size)?;
         }
         // Create storage backend
-        let output_dir = self.output_path.parent().unwrap_or(Path::new("."));
+        let output_dir = CheckpointManager::parent_dir_or_dot(&self.output_path);
         let backend = LocalStorageBackend::new(output_dir);
 
         if self.auth_mode_explicit {
@@ -659,22 +664,7 @@ impl ArchiveWriterBuilder {
                     "Invalid output path",
                 )))?;
             let base_str = base_filename.to_string_lossy();
-            let mut dir_entries = tokio::fs::read_dir(output_dir).await?;
-            while let Some(entry) = dir_entries.next_entry().await? {
-                let entry_name = entry.file_name();
-                let entry_str = entry_name.to_string_lossy();
-                if let Some((vol_prefix, _)) = entry_str.split_once(".era-tmp.") {
-                    if vol_prefix == base_str.as_ref()
-                        || (vol_prefix.starts_with(base_str.as_ref())
-                            && vol_prefix[base_str.len()..].starts_with('.'))
-                    {
-                        return Err(era_common::EraError::IntegrityError(format!(
-                            "Stale staged file {} found beside archive; previous COW append may have aborted and burned deterministic nonces",
-                            entry.path().display()
-                        )));
-                    }
-                }
-            }
+            ensure_no_stale_cow_tmp_files(output_dir, base_str.as_ref()).await?;
             let vol0_reader = VolumeReader::<era_storage::LocalStorageReader>::open(
                 &backend,
                 Path::new(base_filename),
@@ -1576,7 +1566,7 @@ impl ArchiveWriterBuilder {
                     .collect();
                 for sib_path in start_fresh_siblings_to_remove {
                     if !newly_created_siblings.contains(&sib_path) {
-                        let _ = tokio::fs::remove_file(&sib_path).await;
+                        remove_stale_sibling_file(&sib_path).await?;
                     }
                 }
             }
@@ -2015,9 +2005,15 @@ impl ArchiveWriter {
     /// If `path` is a directory and `recursive` is true, all contents are added.
     /// Directory structure is preserved.
     pub async fn add_path(&mut self, path: &Path, recursive: bool) -> Result<()> {
-        let metadata = tokio::fs::metadata(path)
+        let metadata = tokio::fs::symlink_metadata(path)
             .await
             .map_err(era_common::EraError::Io)?;
+        if metadata.file_type().is_symlink() {
+            return Err(era_common::EraError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("refusing to archive symlink: {}", path.display()),
+            )));
+        }
 
         if metadata.is_dir() {
             if !recursive {
@@ -2060,69 +2056,28 @@ impl ArchiveWriter {
             stored_path.display()
         );
 
-        let metadata = tokio::fs::metadata(disk_path)
-            .await
-            .map_err(era_common::EraError::Io)?;
-        let file_size = metadata.len();
+        let disk_path_owned = disk_path.to_path_buf();
+        let max_small = self.small_file_packer.threshold();
+        let staged_meta = tokio::task::spawn_blocking(move || {
+            read_regular_file_metadata_and_small_bytes(&disk_path_owned, max_small)
+        })
+        .await
+        .map_err(|e| EraError::AsyncError(format!("Task join failed: {}", e)))??;
 
-        #[cfg(unix)]
-        let permissions = {
-            use std::os::unix::fs::PermissionsExt;
-            metadata.permissions().mode()
-        };
-        #[cfg(not(unix))]
-        let permissions = if metadata.permissions().readonly() {
-            0o444
-        } else {
-            0o644
-        };
-
-        let mtime = metadata
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_secs());
-
-        #[cfg(unix)]
-        let xattrs = {
-            let mut map = std::collections::BTreeMap::new();
-            if let Ok(names) = xattr::list(disk_path) {
-                for name in names {
-                    if let Ok(Some(value)) = xattr::get(disk_path, &name) {
-                        map.insert(name.to_string_lossy().into_owned(), value);
-                    }
-                }
-            }
-            map
-        };
-        #[cfg(not(unix))]
-        let xattrs = std::collections::BTreeMap::new();
-
+        let file_size = staged_meta.file_size;
+        let permissions = staged_meta.permissions;
+        let mtime = staged_meta.mtime;
+        let xattrs = staged_meta.xattrs;
         let relative_path = stored_path.to_path_buf();
 
-        // Small file path: bounded async read capped at small-file threshold to prevent
-        // unbounded allocation if the file grows after metadata() observation.
+        // Small file path: bounded read already happened on the pinned O_NOFOLLOW|O_NONBLOCK fd.
         if self.small_file_packer.should_buffer(file_size) {
-            use tokio::io::AsyncReadExt as _;
-            let max_small = self.small_file_packer.threshold();
-            let read_limit = usize::try_from(max_small).map_err(|_| {
-                EraError::InvalidConfig("Small-file threshold exceeds usize".into())
-            })?;
-            debug!(
-                "Buffering small file: {} ({} bytes)",
-                disk_path.display(),
-                file_size
-            );
-            let file = tokio::fs::File::open(disk_path)
-                .await
-                .map_err(era_common::EraError::Io)?;
-            let mut data = Vec::with_capacity((file_size as usize).min(read_limit));
-            file.take(max_small)
-                .read_to_end(&mut data)
-                .await
-                .map_err(era_common::EraError::Io)?;
-
-            if (data.len() as u64) < max_small {
+            if let Some(data) = staged_meta.small_bytes {
+                debug!(
+                    "Buffering small file: {} ({} bytes)",
+                    disk_path.display(),
+                    data.len()
+                );
                 let data_clone = data.clone();
                 let hash = tokio::task::spawn_blocking(move || blake3::hash(&data_clone))
                     .await
@@ -2144,7 +2099,7 @@ impl ArchiveWriter {
             }
 
             debug!(
-                "Small file {} grew to at least {} bytes before read; using large-file path",
+                "Small file {} grew to at least {} bytes during read; using large-file path",
                 disk_path.display(),
                 max_small
             );
@@ -3221,6 +3176,133 @@ async fn discover_start_fresh_siblings(output_path: &Path) -> Result<Vec<PathBuf
         era_common::EraError::Io(std::io::Error::other(format!(
             "Sibling volume discovery task failed: {e}"
         )))
+    })
+}
+
+async fn ensure_no_stale_cow_tmp_files(output_dir: &Path, base_str: &str) -> Result<()> {
+    let mut dir_entries = tokio::fs::read_dir(output_dir).await?;
+    while let Some(entry) = dir_entries.next_entry().await? {
+        let entry_name = entry.file_name();
+        let entry_str = entry_name.to_string_lossy();
+        if let Some((vol_prefix, _)) = entry_str.split_once(".era-tmp.") {
+            let vol_name = vol_prefix.strip_prefix('.').unwrap_or(vol_prefix);
+            if vol_name == base_str
+                || (vol_name.starts_with(base_str) && vol_name[base_str.len()..].starts_with('.'))
+            {
+                return Err(era_common::EraError::IntegrityError(format!(
+                    "Stale staged file {} found beside archive; previous COW append may have aborted and burned deterministic nonces",
+                    entry.path().display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn remove_stale_sibling_file(path: &Path) -> Result<()> {
+    match tokio::fs::remove_file(path).await {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(era_common::EraError::Io(err)),
+    }
+}
+
+struct StagedInputFileMeta {
+    file_size: u64,
+    permissions: u32,
+    mtime: Option<u64>,
+    xattrs: std::collections::BTreeMap<String, Vec<u8>>,
+    small_bytes: Option<Vec<u8>>,
+}
+
+fn read_regular_file_metadata_and_small_bytes(
+    disk_path: &Path,
+    max_small: u64,
+) -> Result<StagedInputFileMeta> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(not(unix))]
+    {
+        let link_meta = std::fs::symlink_metadata(disk_path).map_err(era_common::EraError::Io)?;
+        if link_meta.file_type().is_symlink() || !link_meta.file_type().is_file() {
+            return Err(era_common::EraError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("not a regular file: {}", disk_path.display()),
+            )));
+        }
+    }
+    let file = opts.open(disk_path).map_err(era_common::EraError::Io)?;
+    let metadata = file.metadata().map_err(era_common::EraError::Io)?;
+    if !metadata.file_type().is_file() {
+        return Err(era_common::EraError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("not a regular file: {}", disk_path.display()),
+        )));
+    }
+    let file_size = metadata.len();
+
+    #[cfg(unix)]
+    let permissions = {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode()
+    };
+    #[cfg(not(unix))]
+    let permissions = if metadata.permissions().readonly() {
+        0o444
+    } else {
+        0o644
+    };
+
+    let mtime = metadata
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs());
+
+    #[cfg(unix)]
+    let xattrs = {
+        use xattr::FileExt;
+        let mut map = std::collections::BTreeMap::new();
+        if let Ok(names) = file.list_xattr() {
+            for name in names {
+                if let Ok(Some(value)) = file.get_xattr(&name) {
+                    map.insert(name.to_string_lossy().into_owned(), value);
+                }
+            }
+        }
+        map
+    };
+    #[cfg(not(unix))]
+    let xattrs = std::collections::BTreeMap::new();
+
+    let small_bytes = if max_small > 0 && file_size > 0 && file_size < max_small {
+        use std::io::Read as _;
+        let read_limit = usize::try_from(max_small)
+            .map_err(|_| EraError::InvalidConfig("Small-file threshold exceeds usize".into()))?;
+        let mut data = Vec::with_capacity((file_size as usize).min(read_limit));
+        file.take(max_small)
+            .read_to_end(&mut data)
+            .map_err(era_common::EraError::Io)?;
+        if (data.len() as u64) < max_small {
+            Some(data)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    Ok(StagedInputFileMeta {
+        file_size,
+        permissions,
+        mtime,
+        xattrs,
+        small_bytes,
     })
 }
 
@@ -4762,6 +4844,34 @@ mod tests {
             "zero-padded 4-digit .0001 is non-canonical and must be ignored"
         );
     }
+
+    #[tokio::test]
+    async fn r5_m27_bare_relative_output_dir_uses_dot_and_reads_dir() {
+        let output_path = era_volume::volume_path(Path::new("r5_m27_nonexistent_arc.era"), 0);
+        let dir = CheckpointManager::parent_dir_or_dot(&output_path);
+        assert_eq!(dir, Path::new("."));
+        ensure_no_stale_cow_tmp_files(dir, "r5_m27_nonexistent_arc.era")
+            .await
+            .expect("read_dir on normalized '.' parent of bare filename must succeed");
+    }
+
+    #[tokio::test]
+    async fn r5_l10_remove_stale_sibling_file_propagates_non_notfound_error() {
+        let temp = TempDir::new().unwrap();
+        let non_empty_dir = temp.path().join("arc.era.001");
+        std::fs::create_dir(&non_empty_dir).unwrap();
+        std::fs::write(non_empty_dir.join("inner"), b"x").unwrap();
+
+        let missing = temp.path().join("arc.era.002");
+        remove_stale_sibling_file(&missing)
+            .await
+            .expect("NotFound must be ignored");
+
+        let err = remove_stale_sibling_file(&non_empty_dir)
+            .await
+            .expect_err("non-NotFound error on sibling removal must propagate");
+        assert!(matches!(err, EraError::Io(_)), "{err:?}");
+    }
 }
 
 /// Generic archive writer that supports any storage backend
@@ -4775,7 +4885,7 @@ pub mod generic {
     pub struct GenericArchiveWriterBuilder<B: StorageBackend> {
         backend: B,
         filename: PathBuf,
-        password: Option<String>,
+        password: Option<Zeroizing<String>>,
         config: ArchiveConfig,
         access_policy: Option<era_volume::AccessPolicy>,
     }
@@ -4794,7 +4904,7 @@ pub mod generic {
 
         /// Set the encryption password
         pub fn password(mut self, password: impl Into<String>) -> Self {
-            self.password = Some(password.into());
+            self.password = Some(Zeroizing::new(password.into()));
             self
         }
 
@@ -4812,13 +4922,21 @@ pub mod generic {
 
         /// Build the archive writer
         pub async fn build(self) -> Result<GenericArchiveWriter<B::Writer>> {
-            // Threshold must be rejected: t < 2 is invalid, and even valid
-            // thresholds require Shamir splitting into shares via ArchiveWriter
-            if let Some(era_volume::AccessPolicy::Threshold(_)) = self.access_policy {
-                return Err(era_common::EraError::InvalidConfig(
-                    "GenericArchiveWriter does not support Threshold policy. Use ArchiveWriter::builder()"
-                        .into(),
-                ));
+            // Threshold must be rejected: t < 2 is invalid, and valid thresholds
+            // require Shamir splitting into shares via ArchiveWriter::builder().
+            match self.access_policy {
+                None | Some(era_volume::AccessPolicy::AnyOfN) => {}
+                Some(era_volume::AccessPolicy::Threshold(_)) => {
+                    return Err(era_common::EraError::InvalidConfig(
+                        "GenericArchiveWriter does not support Threshold policy. Use ArchiveWriter::builder()"
+                            .into(),
+                    ));
+                }
+                Some(_) => {
+                    return Err(era_common::EraError::InvalidConfig(
+                        "GenericArchiveWriter does not support the requested AccessPolicy".into(),
+                    ));
+                }
             }
 
             // GenericArchiveWriter writes single-volume canonical blocks without RS shards.
@@ -4859,6 +4977,7 @@ pub mod generic {
                     "GenericArchiveWriter requires a password; none provided".into(),
                 )
             })?;
+            validate_builder_password(password.as_str(), "generic")?;
             let pwd_salt = era_crypto::Salt::generate();
             let kdf_params = KdfParams {
                 memory_cost: config.encryption.kdf_memory_cost,
