@@ -429,7 +429,36 @@ impl KeySession {
     }
 }
 
-/// Split a master key into N shares with threshold T using Shamir's Secret Sharing.
+/// Constant-time GF(256) multiplication modulo irreducible polynomial `0x11d`
+/// (`x^8 + x^4 + x^3 + x^2 + 1`) using Russian peasant multiplication.
+#[inline]
+fn gf256_mul(mut a: u8, mut b: u8) -> u8 {
+    let mut product = 0u8;
+    for _ in 0..8 {
+        let mask = (b & 1).wrapping_neg();
+        product ^= a & mask;
+        let carry = (a >> 7).wrapping_neg();
+        a <<= 1;
+        a ^= 0x1d & carry;
+        b >>= 1;
+    }
+    product
+}
+
+/// Constant-time multiplicative inverse in GF(256) via Fermat's Little Theorem (`a^254`).
+#[inline]
+fn gf256_inv(a: u8) -> u8 {
+    let mut acc = 1u8;
+    let mut pow = a;
+    for _ in 0..7 {
+        pow = gf256_mul(pow, pow);
+        acc = gf256_mul(acc, pow);
+    }
+    acc
+}
+
+/// Split a master key into N shares with threshold T using constant-time GF(256)
+/// Shamir's Secret Sharing (`0x11d` polynomial, uniform `0..=255` coefficients).
 pub fn split_master_key(
     mk: &[u8; 32],
     threshold: u8,
@@ -445,16 +474,31 @@ pub fn split_master_key(
             "Total shares must be >= threshold".into(),
         ));
     }
-    let sharks = sharks::Sharks(threshold);
-    let mut rng = OsRng;
-    let dealer = sharks.dealer_rng(mk, &mut rng);
-    Ok(dealer
-        .take(total_shares as usize)
-        .map(|s| zeroize::Zeroizing::new(Vec::from(&s)))
-        .collect())
+
+    let coeff_count = usize::from(threshold) - 1;
+    let mut coeffs = zeroize::Zeroizing::new(vec![0u8; coeff_count * 32]);
+    OsRng.fill_bytes(&mut coeffs);
+
+    let mut shares = Vec::with_capacity(usize::from(total_shares));
+    for x in 1..=total_shares {
+        let mut share = zeroize::Zeroizing::new(Vec::with_capacity(33));
+        share.push(x);
+        for (byte_idx, &secret_byte) in mk.iter().enumerate() {
+            let mut acc = 0u8;
+            let base = byte_idx * coeff_count;
+            for &coeff in &coeffs[base..base + coeff_count] {
+                acc = gf256_mul(acc, x) ^ coeff;
+            }
+            acc = gf256_mul(acc, x) ^ secret_byte;
+            share.push(acc);
+        }
+        shares.push(share);
+    }
+    Ok(shares)
 }
 
-/// Reconstruct a master key from T shares using Shamir's Secret Sharing.
+/// Reconstruct a master key from T shares using constant-time GF(256) Shamir's
+/// Secret Sharing (`0x11d` polynomial).
 pub fn reconstruct_master_key<S: AsRef<[u8]>>(
     shares: &[S],
     threshold: u8,
@@ -468,7 +512,7 @@ pub fn reconstruct_master_key<S: AsRef<[u8]>>(
     }
 
     let mut seen_x = HashSet::with_capacity(shares.len());
-    let mut shark_shares = Vec::with_capacity(shares.len());
+    let mut parsed_shares = Vec::with_capacity(shares.len());
     for raw in shares {
         let raw = raw.as_ref();
         if raw.len() != 33 {
@@ -486,24 +530,33 @@ pub fn reconstruct_master_key<S: AsRef<[u8]>>(
                 "Duplicate Shamir share x-coordinate".into(),
             ));
         }
-        let share = sharks::Share::try_from(raw)
-            .map_err(|_| era_common::EraError::Security("Invalid share format".into()))?;
-        shark_shares.push(share);
+        parsed_shares.push(raw);
     }
 
-    let sharks = sharks::Sharks(threshold);
-    let secret = zeroize::Zeroizing::new(
-        sharks
-            .recover(&shark_shares)
-            .map_err(|_| era_common::EraError::Security("Share reconstruction failed".into()))?,
-    );
-    if secret.len() != 32 {
+    if parsed_shares.len() < usize::from(threshold) {
         return Err(era_common::EraError::Security(
-            "Reconstructed key is not 32 bytes".into(),
+            "Not enough shares to reconstruct master key".into(),
         ));
     }
+
     let mut mk = zeroize::Zeroizing::new([0u8; 32]);
-    mk.copy_from_slice(&secret);
+    for (i, share_i) in parsed_shares.iter().enumerate() {
+        let x_i = share_i[0];
+        let mut num = 1u8;
+        let mut den = 1u8;
+        for (j, share_j) in parsed_shares.iter().enumerate() {
+            if i != j {
+                let x_j = share_j[0];
+                num = gf256_mul(num, x_j);
+                den = gf256_mul(den, x_j ^ x_i);
+            }
+        }
+        let lambda_i = gf256_mul(num, gf256_inv(den));
+        for (byte_idx, mk_byte) in mk.iter_mut().enumerate() {
+            *mk_byte ^= gf256_mul(share_i[1 + byte_idx], lambda_i);
+        }
+    }
+
     Ok(mk)
 }
 
@@ -705,5 +758,54 @@ mod tests {
 
         // VK must be identical - data doesn't need re-encryption
         assert_eq!(original_vk.as_bytes(), rewrapped_vk.as_bytes());
+    }
+
+    #[test]
+    fn shamir_two_of_two_zero_secret_emits_zero_share_bytes_and_recovers_sharks_vectors() {
+        // Golden 33-byte 3-of-4 shares generated using GF(256) polynomial 0x11d (sharks 0.5.0 wire format)
+        // for secret [0, 1, ..., 31].
+        let expected_mk: [u8; 32] = std::array::from_fn(|i| i as u8);
+        let share_1: [u8; 33] = [
+            1, 2, 25, 48, 55, 30, 101, 124, 83, 90, 49, 200, 207, 246, 253, 212, 171, 178, 137, 96,
+            103, 143, 154, 173, 128, 139, 230, 249, 188, 167, 82, 69, 88,
+        ];
+        let share_2: [u8; 33] = [
+            2, 28, 11, 10, 61, 240, 23, 22, 17, 36, 238, 50, 101, 40, 47, 238, 41, 108, 59, 221,
+            234, 120, 67, 30, 221, 236, 119, 122, 244, 253, 27, 102, 101,
+        ];
+        let share_3: [u8; 33] = [
+            3, 30, 19, 56, 9, 234, 119, 108, 69, 118, 214, 240, 161, 210, 223, 52, 141, 206, 163,
+            175, 158, 227, 204, 165, 74, 127, 136, 153, 83, 70, 84, 61, 34,
+        ];
+        let share_4: [u8; 33] = [
+            4, 88, 253, 191, 58, 214, 78, 145, 233, 74, 188, 196, 28, 87, 18, 234, 146, 124, 89,
+            61, 184, 205, 240, 151, 93, 246, 203, 12, 18, 209, 75, 241, 28,
+        ];
+        for subset in [
+            [&share_1[..], &share_2[..], &share_3[..]],
+            [&share_1[..], &share_3[..], &share_4[..]],
+            [&share_2[..], &share_3[..], &share_4[..]],
+        ] {
+            let recovered = reconstruct_master_key(&subset, 3).unwrap();
+            assert_eq!(*recovered, expected_mk);
+        }
+
+        // Perfect secrecy check: under GF(256) with uniform random coefficients in 0..=255,
+        // splitting [0; 32] with 2-of-2 MUST sometimes produce 0x00 bytes in share[1..].
+        // (sharks 0.5.0 samples coefficients from 1..=255 so 0x00 NEVER appears).
+        let zero_mk = [0u8; 32];
+        let mut zero_byte_count = 0usize;
+        for _ in 0..10_000 {
+            let shares = split_master_key(&zero_mk, 2, 2).unwrap();
+            for s in &shares {
+                zero_byte_count += s[1..].iter().filter(|&&b| b == 0).count();
+            }
+            let recovered = reconstruct_master_key(&shares, 2).unwrap();
+            assert_eq!(*recovered, zero_mk);
+        }
+        assert!(
+            zero_byte_count > 0,
+            "2-of-2 Shamir shares of zero MK must emit 0x00 bytes with probability 1/256 per byte"
+        );
     }
 }

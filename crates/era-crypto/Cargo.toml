@@ -29,8 +29,6 @@ pkcs8 = { version = "0.10", features = ["encryption"] }
 pkcs5 = { version = "0.7", features = ["pbes2"] }
 x509-cert = "0.2"
 
-sharks = { workspace = true }
-
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 

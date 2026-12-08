@@ -819,7 +819,7 @@ fn rv12_invalid_threshold_values_accepted_in_header() {
                      Defense-in-depth requires validation at EVERY layer.\n\
                      \n\
                      A crafted archive with Threshold(0) could trigger:\n\
-                     - sharks crate undefined behavior (0 shares needed)\n\
+                     - Degenerate Shamir behavior (0 shares needed)\n\
                      - Division by zero in share allocation\n\
                      \n\
                      FIX: In TryFrom<proto::SuperHeader>:\n\

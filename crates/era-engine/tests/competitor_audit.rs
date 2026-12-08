@@ -10,7 +10,7 @@
 //!   ✅ GenericArchiveWriter MK generation now uses OsRng (was thread_rng)
 //!   ✅ Threshold policy is enforced in ArchiveReader (was completely ignored)
 //!   ✅ derive_volume_key() removed from public API
-//!   ✅ Shamir's Secret Sharing integrated (sharks crate)
+//!   ✅ Shamir's Secret Sharing integrated (GF(256) Shamir)
 //!   ✅ hybrid_kem.rs and certificate.rs ephemeral keys now use OsRng
 //!
 //! ### REMAINING VULNERABILITIES EXPOSED BY THIS AUDIT:
@@ -156,7 +156,7 @@ fn verify_fix_generic_writer_mk_uses_osrng() {
 /// READER has no such validation. An attacker who crafts an archive header
 /// with Threshold(1) effectively degrades security to AnyOfN.
 ///
-/// The sharks crate with threshold=1 returns the secret from any single share,
+/// A naive Shamir implementation with threshold=1 returns the secret from any single share,
 /// making the threshold policy meaningless.
 #[test]
 fn vuln_04_threshold_1_degrades_to_any_of_n() {
@@ -185,9 +185,9 @@ fn vuln_04_threshold_1_degrades_to_any_of_n() {
     // }
     // ```
     // If an attacker sets t=1 in the header, reconstruct_master_key(shares, 1)
-    // is called. The sharks crate allows threshold=1.
+    // is called. Historical Shamir crates allowed threshold=1.
     //
-    // PROOF: sharks::Sharks(1) is valid and returns secret from single share.
+    // PROOF: threshold=1 must be rejected symmetrically at split and reconstruct.
 
     // Direct test: split with threshold=2, then try reconstruct with threshold=1
     let shares = split_master_key(&mk, 2, 3).unwrap();
@@ -197,7 +197,7 @@ fn vuln_04_threshold_1_degrades_to_any_of_n() {
     let _reconstructed = reconstruct_master_key(&single_share, 1);
 
     // This SHOULD fail if there were reader-side validation, but it doesn't!
-    // The sharks crate with threshold=1 returns any single share as the secret.
+    // Historical Shamir implementations with threshold=1 accepted single shares.
     // (Note: the reconstructed value won't match the original MK because SSS
     //  with threshold=1 stores shares differently, but the point is the reader
     //  doesn't reject Threshold(1) at all.)
@@ -352,8 +352,7 @@ fn sss_02_insufficient_shares_cannot_reconstruct() {
 
     // 1 share should fail
     let result = reconstruct_master_key(&shares[0..1], 3);
-    // sharks may return a wrong result rather than an error with insufficient shares,
-    // but the result MUST NOT match the original MK
+    // Insufficient shares must return an error and never match the original MK
     if let Ok(reconstructed) = result {
         assert_ne!(
             *reconstructed, mk,

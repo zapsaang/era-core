@@ -205,7 +205,7 @@ fn verify_v7_magic_validation() {
 // FORGOT to add the same T>=2 and T<=N validation that exists in the
 // non-generic ArchiveWriterBuilder. This means GenericArchiveWriterBuilder
 // silently accepts:
-//   - Threshold(0) → undefined behavior in sharks crate
+//   - Threshold(0) → undefined/degenerate behavior without threshold >= 2 validation
 //   - Threshold(1) → degrades to AnyOfN semantics
 //   - Threshold(T) where T > N → impossible to open archive
 //
