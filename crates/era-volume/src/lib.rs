@@ -99,8 +99,8 @@ pub fn archive_base_path(path: &Path) -> PathBuf {
 /// Sequence 0 → `base_path.era`
 /// Sequence N → `base_path.era.NNN`
 pub fn volume_path(base_path: &Path, sequence: u16) -> PathBuf {
-    if base_path.as_os_str().is_empty() {
-        return PathBuf::new();
+    if base_path.as_os_str().is_empty() || base_path.file_name().is_none() {
+        return base_path.to_path_buf();
     }
     let stem = archive_base_path(base_path);
     let mut os = stem.into_os_string();
@@ -149,5 +149,12 @@ mod tests {
             volume_path(Path::new("/tmp/db.v1"), 1),
             PathBuf::from("/tmp/db.v1.era.001")
         );
+    }
+
+    #[test]
+    fn r5_l06_volume_path_handles_root_and_dot_edges() {
+        assert_eq!(volume_path(Path::new("/"), 0), PathBuf::from("/"));
+        assert_eq!(volume_path(Path::new("."), 0), PathBuf::from("."));
+        assert_eq!(volume_path(Path::new(".."), 1), PathBuf::from(".."));
     }
 }

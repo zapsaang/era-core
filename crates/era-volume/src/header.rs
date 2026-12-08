@@ -313,6 +313,7 @@ impl SuperHeader {
         encrypted_volume_key: EncryptedVolumeKey,
         access_policy: AccessPolicy,
     ) -> era_common::Result<Self> {
+        config.validate()?;
         if recipients.is_empty() {
             return Err(era_common::EraError::InvalidConfig(
                 "Archive must have at least one recipient".into(),
@@ -508,6 +509,21 @@ impl SuperHeader {
         }
 
         Ok(data)
+    }
+
+    /// Validate that this header fits within [`HEADER_SIZE`] even when
+    /// variable-length protobuf integers (`volume_sequence`, `total_volumes`,
+    /// `epoch_id`) take their worst-case varint lengths.
+    ///
+    /// # Errors
+    /// Returns `Serialization` if the worst-case encoded header exceeds [`HEADER_SIZE`].
+    pub fn validate_worst_case_encoded_size(&self) -> era_common::Result<()> {
+        let mut worst = self.clone();
+        worst.volume_sequence = u16::MAX;
+        worst.total_volumes = u16::MAX;
+        worst.epoch_id = u32::MAX;
+        worst.to_bytes()?;
+        Ok(())
     }
 
     /// Deserialize a header from bytes.
@@ -891,7 +907,15 @@ impl TryFrom<proto::SuperHeader> for SuperHeader {
                 ))
             })?;
         let access_policy = match proto_access_policy {
-            proto::AccessPolicy::AnyOfN => AccessPolicy::AnyOfN,
+            proto::AccessPolicy::AnyOfN => {
+                if proto.threshold != 0 {
+                    return Err(era_common::EraError::CorruptedHeader(format!(
+                        "Invalid threshold {} for AnyOfN access policy (expected 0)",
+                        proto.threshold
+                    )));
+                }
+                AccessPolicy::AnyOfN
+            }
             proto::AccessPolicy::Threshold => {
                 if proto.threshold < 2 {
                     return Err(era_common::EraError::CorruptedHeader(format!(
@@ -998,8 +1022,55 @@ impl TryFrom<proto::SuperHeader> for SuperHeader {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    pub(crate) fn make_boundary_overflow_test_header() -> SuperHeader {
+        let mut pad = 64usize;
+        loop {
+            let mut recipients: Vec<_> = (0..28)
+                .map(|i| {
+                    RecipientSlot::new(
+                        RecipientType::Argon2idPassword,
+                        Some([i as u8; 8]),
+                        vec![0xAB; 64],
+                        vec![0xCD; 48],
+                    )
+                })
+                .collect();
+            recipients.push(RecipientSlot::new(
+                RecipientType::Argon2idPassword,
+                Some([99u8; 8]),
+                vec![0xAB; pad],
+                vec![0xCD; 48],
+            ));
+            let candidate = SuperHeader::new(
+                ArchiveId::new(),
+                recipients,
+                ArchiveConfig::default(),
+                [0u8; 16],
+                EncryptedVolumeKey::new(
+                    KeyWrapAlgorithm::XChaCha20Poly1305,
+                    [0u8; 24],
+                    vec![0u8; 48],
+                ),
+                AccessPolicy::AnyOfN,
+            )
+            .unwrap();
+            if candidate.to_bytes().is_ok() {
+                let mut next = candidate.clone();
+                next.set_volume_sequence(u16::MAX);
+                next.set_total_volumes(u16::MAX);
+                next.set_epoch_id(u32::MAX);
+                if next.to_bytes().is_err() {
+                    return candidate;
+                }
+                pad += 1;
+            } else {
+                pad = pad.saturating_sub(1);
+            }
+        }
+    }
 
     const TEST_PARAMS: [u8; 16] = [0xABu8; 16];
 
@@ -1299,6 +1370,40 @@ mod tests {
             )
             .is_err(),
             "SuperHeader::new must reject invalid EncryptedVolumeKey length"
+        );
+    }
+
+    #[test]
+    fn r5_l06_super_header_validates_config_and_rejects_any_of_n_nonzero_threshold() {
+        let mut bad_cfg = ArchiveConfig::default();
+        bad_cfg.block.target_size = 0;
+        assert!(
+            SuperHeader::new(
+                ArchiveId::new(),
+                vec![mock_recipient()],
+                bad_cfg,
+                [0u8; 16],
+                mock_encrypted_vk(),
+                AccessPolicy::AnyOfN,
+            )
+            .is_err(),
+            "SuperHeader::new must validate ArchiveConfig"
+        );
+
+        let valid = SuperHeader::new(
+            ArchiveId::new(),
+            vec![mock_recipient()],
+            ArchiveConfig::default(),
+            [0u8; 16],
+            mock_encrypted_vk(),
+            AccessPolicy::AnyOfN,
+        )
+        .unwrap();
+        let mut proto = proto::SuperHeader::from(valid);
+        proto.threshold = 2;
+        assert!(
+            SuperHeader::try_from(proto).is_err(),
+            "AnyOfN with non-zero threshold must be rejected"
         );
     }
 }

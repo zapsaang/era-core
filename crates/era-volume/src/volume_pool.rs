@@ -402,6 +402,7 @@ impl<B: StorageBackend> VolumePool<B> {
     ) -> Result<Self> {
         let volume_count = config.initial_volume_count;
         let total_volumes = checked_manifest_volume_count(volume_count)?;
+        template_header.validate_worst_case_encoded_size()?;
         if let Some(erasure) = template_header.config().erasure {
             validate_erasure_volume_count(erasure, volume_count)?;
         }
@@ -3288,5 +3289,25 @@ mod tests {
         assert_eq!(pool.retired_volumes.len(), 1);
         assert_eq!(pool.stats.volume_sizes.len(), 1);
         assert_eq!(pool.stats.volume_count, 3);
+    }
+
+    #[tokio::test]
+    async fn r5_l06_volume_pool_create_boundary_header_leaves_no_orphans() {
+        let temp_dir = TempDir::new().unwrap();
+        let backend = LocalStorageBackend::new(temp_dir.path());
+        let config = VolumePoolConfig::new(temp_dir.path().join("no_pool_orphan"), 3);
+        let boundary = crate::header::tests::make_boundary_overflow_test_header();
+
+        let res = VolumePool::create(backend, config, boundary).await;
+        assert!(res.is_err(), "boundary header must fail VolumePool::create");
+
+        let leftovers: Vec<_> = std::fs::read_dir(temp_dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "VolumePool::create must not create orphan files before failing: {leftovers:?}"
+        );
     }
 }

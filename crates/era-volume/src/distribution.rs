@@ -83,11 +83,22 @@ impl DistributionCalculator for MatrixDistributionStrategy {
         match self {
             MatrixDistributionStrategy::RotatingOffset => {
                 let seq_mod = (block_sequence % (volume_count as u64)) as usize;
-                let result = ((shard_idx % volume_count) + seq_mod) % volume_count;
+                let result = add_mod(shard_idx, seq_mod, volume_count);
                 debug_assert!(result < volume_count, "modulo postcondition violated");
                 Ok(result)
             }
         }
+    }
+}
+
+fn add_mod(a: usize, b: usize, modulus: usize) -> usize {
+    let a = a % modulus;
+    let b = b % modulus;
+    let diff = modulus - a;
+    if b >= diff {
+        b - diff
+    } else {
+        a + b
     }
 }
 
@@ -163,14 +174,15 @@ impl VolumePoolStatusExt for VolumePoolStatus {
         if self.active_volumes == 0 {
             return None;
         }
-        let base = start_idx % self.active_volumes;
-        for i in 0..self.active_volumes {
-            let idx = (base + i) % self.active_volumes;
-            if self.can_fit(idx, block_size) {
-                return Some(idx);
-            }
+        let n = self.volume_sizes.len().min(self.active_volumes);
+        if n == 0 {
+            return None;
         }
-        None
+        let base = start_idx % self.active_volumes;
+        let split = base.min(n);
+        (split..n)
+            .chain(0..split)
+            .find(|&idx| self.can_fit(idx, block_size))
     }
 }
 
@@ -340,5 +352,24 @@ mod tests {
             max_volume_size: 4648,
         };
         assert_eq!(status.find_available_volume(usize::MAX - 2, 100), Some(1));
+    }
+
+    #[test]
+    fn r5_l06_distribution_handles_usize_max_volume_count_without_overflow() {
+        let strategy = MatrixDistributionStrategy::RotatingOffset;
+        assert_eq!(
+            strategy
+                .calculate_volume(usize::MAX - 1, u64::MAX, usize::MAX)
+                .unwrap(),
+            ((((usize::MAX - 1) as u128) + ((u64::MAX % (usize::MAX as u64)) as u128))
+                % (usize::MAX as u128)) as usize
+        );
+        let status = VolumePoolStatus {
+            active_volumes: usize::MAX,
+            volume_sequences: vec![],
+            volume_sizes: vec![],
+            max_volume_size: 4648,
+        };
+        assert_eq!(status.find_available_volume(usize::MAX - 1, 1), None);
     }
 }

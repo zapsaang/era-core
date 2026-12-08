@@ -193,8 +193,10 @@ impl<W: StorageWriter> VolumeWriter<W> {
         path: &Path,
         header: SuperHeader,
     ) -> Result<Self> {
+        header.validate_worst_case_encoded_size()?;
+        let header_bytes = header.to_bytes()?;
         let writer = backend.create(path).await?;
-        Self::init_new_volume(writer, header, None).await
+        Self::init_new_volume(writer, header, &header_bytes, None).await
     }
 
     /// Create a new volume in a hidden staged sibling file that atomically replaces `path`
@@ -204,18 +206,20 @@ impl<W: StorageWriter> VolumeWriter<W> {
         path: &Path,
         header: SuperHeader,
     ) -> Result<Self> {
+        header.validate_worst_case_encoded_size()?;
+        let header_bytes = header.to_bytes()?;
         let writer = backend.create_staged_replace(path).await?;
-        Self::init_new_volume(writer, header, Some(DATA_REGION_START)).await
+        Self::init_new_volume(writer, header, &header_bytes, Some(DATA_REGION_START)).await
     }
 
     async fn init_new_volume(
         mut writer: W,
         header: SuperHeader,
+        header_bytes: &[u8],
         staged_base_offset: Option<u64>,
     ) -> Result<Self> {
         // Write primary header
-        let header_bytes = header.to_bytes()?;
-        writer.append(&header_bytes).await?;
+        writer.append(header_bytes).await?;
 
         // Reserve backup footer gap (128 bytes of zeros)
         // This will be filled with the backup footer on finalize
@@ -503,13 +507,21 @@ impl<W: StorageWriter> VolumeWriter<W> {
         Ok(())
     }
 
-    /// Validate that a non-zero offset does not exceed the current write position.
+    /// Validate that a non-zero offset lies within the written data region `[DATA_REGION_START, self.position)`.
     fn validate_offset_in_bounds(&self, name: &str, offset: u64) -> era_common::Result<()> {
-        if offset != 0 && offset > self.position {
-            return Err(era_common::EraError::InvalidConfig(format!(
-                "{}_offset {} exceeds current position {}",
-                name, offset, self.position
-            )));
+        if offset != 0 {
+            if offset < DATA_REGION_START {
+                return Err(era_common::EraError::InvalidConfig(format!(
+                    "{}_offset {} is before DATA_REGION_START ({})",
+                    name, offset, DATA_REGION_START
+                )));
+            }
+            if offset >= self.position {
+                return Err(era_common::EraError::InvalidConfig(format!(
+                    "{}_offset {} exceeds current position {}",
+                    name, offset, self.position
+                )));
+            }
         }
         Ok(())
     }
@@ -704,6 +716,11 @@ impl<W: StorageWriter> VolumeWriter<W> {
             self.writer.sync_data().await?;
 
             let backup_header_offset = pad_target;
+            let backup_header_bytes = self.header.to_bytes()?;
+            self.writer
+                .write_at(backup_header_offset, &backup_header_bytes)
+                .await?;
+
             let footer = crate::Footer::builder(self.position, self.block_count, self.sequence)
                 .catalog(
                     self.last_catalog_offset,
@@ -843,6 +860,12 @@ impl<W: StorageWriter> VolumeWriter<W> {
             }
         }
 
+        let next_block_count = self
+            .block_count
+            .checked_add(1)
+            .ok_or_else(|| era_common::EraError::InvalidFormat("block_count overflow".into()))?;
+        let slot_index = self.block_count;
+
         // Construct BlockHeader with type
         let crc = compute_shard_crc(&block.data);
         let header = era_common::BlockHeader::new(block_type, block_len, crc);
@@ -854,25 +877,22 @@ impl<W: StorageWriter> VolumeWriter<W> {
             self.writer
                 .write_at(offset + header_size, &block.data)
                 .await?;
-        } else {
-            self.writer.append(&header_bytes).await?;
-            self.writer.append(&block.data).await?;
-        }
-
-        let location =
-            BlockLocation::single(self.header.volume_id(), self.block_count, offset, block_len);
-
-        if self.max_size.is_some() {
             self.position = offset
                 .checked_add(total_len)
                 .ok_or_else(|| era_common::EraError::InvalidFormat("position overflow".into()))?;
         } else {
+            let append_res = async {
+                self.writer.append(&header_bytes).await?;
+                self.writer.append(&block.data).await
+            }
+            .await;
             self.position = self.writer.current_size();
+            append_res?;
         }
-        self.block_count = self
-            .block_count
-            .checked_add(1)
-            .ok_or_else(|| era_common::EraError::InvalidFormat("block_count overflow".into()))?;
+
+        let location =
+            BlockLocation::single(self.header.volume_id(), slot_index, offset, block_len);
+        self.block_count = next_block_count;
 
         Ok(location)
     }
@@ -1567,5 +1587,136 @@ mod tests {
             ),
             "write_canonical_block that only leaves < 4224 bytes must fail VolumeFull"
         );
+    }
+
+    #[tokio::test]
+    async fn r5_m08_commit_checkpoint_validates_bounds_and_writes_fixed_backup_header() {
+        use crate::VolumeReader;
+
+        let temp_dir = TempDir::new().unwrap();
+        let backend = LocalStorageBackend::new(temp_dir.path());
+        let header = SuperHeader::new(
+            ArchiveId::new(),
+            vec![RecipientSlot::new(
+                RecipientType::Argon2idPassword,
+                Some([0x12; 8]),
+                vec![0xAB; 16],
+                vec![0xCD; 48],
+            )],
+            ArchiveConfig::default(),
+            [0u8; 16],
+            EncryptedVolumeKey::new(
+                KeyWrapAlgorithm::XChaCha20Poly1305,
+                [0u8; 24],
+                vec![0u8; 48],
+            ),
+            AccessPolicy::AnyOfN,
+        )
+        .unwrap();
+
+        let path = Path::new("ckpt_bounds.era");
+        let mut writer = VolumeWriter::create(&backend, path, header.clone())
+            .await
+            .unwrap();
+        writer.set_max_size(64 * 1024).await.unwrap();
+        let loc = writer
+            .write_canonical_block(
+                &EncryptedMacroBlock {
+                    block_id: BlockId::new(0),
+                    data: Bytes::from(vec![0x42; 512]),
+                    original_size: 512,
+                    compressed_size: 512,
+                    chunk_count: 1,
+                },
+                era_common::BlockType::Data,
+            )
+            .await
+            .unwrap();
+
+        assert!(
+            writer.commit_checkpoint(100).await.is_err(),
+            "checkpoint offset inside header/gap (< DATA_REGION_START) must be rejected"
+        );
+        let pos = writer.current_size();
+        assert!(
+            writer.commit_checkpoint(pos).await.is_err(),
+            "checkpoint offset == position must be rejected"
+        );
+
+        writer.commit_checkpoint(loc.physical_offset).await.unwrap();
+        drop(writer);
+
+        // Corrupt primary header at offset 0 and verify backup header written by commit_checkpoint recovers.
+        let full_path = temp_dir.path().join(path);
+        let mut bytes = std::fs::read(&full_path).unwrap();
+        bytes[0..8].copy_from_slice(b"CORRUPTD");
+        std::fs::write(&full_path, &bytes).unwrap();
+
+        let reopened = VolumeReader::open(&backend, path)
+            .await
+            .expect("fixed-size commit_checkpoint must write backup header for recovery");
+        assert!(reopened.header_recovered_from_backup());
+    }
+
+    #[tokio::test]
+    async fn r5_l06_boundary_4095_byte_header_fails_before_creating_orphan_file() {
+        let temp_dir = TempDir::new().unwrap();
+        let backend = LocalStorageBackend::new(temp_dir.path());
+
+        let header = crate::header::tests::make_boundary_overflow_test_header();
+
+        let target = Path::new("no_orphan.era");
+        assert!(
+            VolumeWriter::create(&backend, target, header)
+                .await
+                .is_err(),
+            "boundary header whose worst-case varints exceed 4096B must fail before write"
+        );
+        assert!(
+            !temp_dir.path().join(target).exists(),
+            "failed VolumeWriter::create must leave zero orphan file on disk"
+        );
+    }
+
+    #[tokio::test]
+    async fn r5_l06_write_canonical_block_rejects_block_count_overflow_before_io() {
+        let temp_dir = TempDir::new().unwrap();
+        let backend = LocalStorageBackend::new(temp_dir.path());
+        let min_header = SuperHeader::new(
+            ArchiveId::new(),
+            vec![RecipientSlot::new(
+                RecipientType::Argon2idPassword,
+                Some([0x12; 8]),
+                vec![0xAB; 16],
+                vec![0xCD; 48],
+            )],
+            ArchiveConfig::default(),
+            [0u8; 16],
+            EncryptedVolumeKey::new(
+                KeyWrapAlgorithm::XChaCha20Poly1305,
+                [0u8; 24],
+                vec![0u8; 48],
+            ),
+            AccessPolicy::AnyOfN,
+        )
+        .unwrap();
+        let path = Path::new("block_overflow.era");
+        let mut writer = VolumeWriter::create(&backend, path, min_header)
+            .await
+            .unwrap();
+        let pos_before = writer.current_size();
+        writer.block_count = u32::MAX;
+        let block = EncryptedMacroBlock {
+            block_id: BlockId::new(0),
+            data: Bytes::from(vec![0x55; 64]),
+            original_size: 64,
+            compressed_size: 64,
+            chunk_count: 1,
+        };
+        assert!(writer
+            .write_canonical_block(&block, era_common::BlockType::Data)
+            .await
+            .is_err());
+        assert_eq!(writer.current_size(), pos_before);
     }
 }
