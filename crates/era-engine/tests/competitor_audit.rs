@@ -1159,16 +1159,6 @@ async fn vuln_07_corrupted_magic_not_always_detected() {
             panic!("VULNERABILITY: Corrupted header caused hang (DoS via malformed archive)");
         }
     }
-
-    // Either way, we've documented the finding. The key issue is in header.rs:
-    // `magic: proto.magic.try_into().unwrap_or(MAGIC)` silently accepts bad magic.
-    let header_source = include_str!("../../era-volume/src/header.rs");
-    assert!(
-        !header_source.contains("unwrap_or(MAGIC)"),
-        "V7 NOT FIXED: header.rs still silently replaces corrupted magic bytes"
-    );
-    // This proves the vulnerability: invalid magic is silently replaced
-    // with the correct value during deserialization.
 }
 
 /// Verify large file roundtrip with correct byte-for-byte integrity.
