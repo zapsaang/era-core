@@ -16,16 +16,13 @@
 //! - P2 gap #8: Repair interrupt/resume (high effort, requires process control)
 //! - P2 gap #11: >4GB file roundtrip (requires dedicated CI runner)
 
-#![allow(deprecated, unused_imports, dead_code)]
+#![allow(deprecated)]
 
 mod common;
 
 use common::*;
-use predicates::prelude::*;
 use std::fs;
-use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
-use std::process::{Command as ProcCommand, Stdio};
+use std::process::Command as ProcCommand;
 use std::thread;
 use tempfile::TempDir;
 

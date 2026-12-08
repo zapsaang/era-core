@@ -637,16 +637,27 @@ fn split_top_level_disjuncts(inner: &str) -> Vec<&str> {
 
 fn is_boolean_true_disjunction(raw: &str) -> bool {
     let disjuncts = split_top_level_disjuncts(raw);
-    disjuncts.len() >= 2
-        && disjuncts.iter().any(|part| {
-            let norm = normalize(part);
-            norm == "true" || norm == "!false"
+    if disjuncts.len() < 2 {
+        return false;
+    }
+    let normalized: Vec<String> = disjuncts.iter().map(|part| normalize(part)).collect();
+    if normalized
+        .iter()
+        .any(|norm| norm == "true" || norm == "!false")
+    {
+        return true;
+    }
+    normalized.iter().enumerate().any(|(i, a)| {
+        normalized[i + 1..].iter().any(|b| {
+            (!a.is_empty() && b.strip_prefix('!') == Some(a.as_str()))
+                || (!b.is_empty() && a.strip_prefix('!') == Some(b.as_str()))
         })
+    })
 }
 
 fn is_trivial_assertion(name: &str, inner: &str) -> bool {
     match name {
-        "assert" | "debug_assert" => {
+        "assert" | "debug_assert" | "prop_assert" => {
             let raw_condition = split_top_level_args(inner).first().copied().unwrap_or("");
             let condition = normalize(raw_condition);
             condition == "true"
@@ -655,7 +666,7 @@ fn is_trivial_assertion(name: &str, inner: &str) -> bool {
                 || is_self_comparison(&condition)
                 || is_ok_or_err_tautology(&condition)
         }
-        "assert_eq" | "debug_assert_eq" => {
+        "assert_eq" | "debug_assert_eq" | "prop_assert_eq" => {
             let args = split_top_level_args(inner);
             args.len() >= 2 && normalize(args[0]) == normalize(args[1])
         }
@@ -690,7 +701,9 @@ fn assertion_macros(code: &str) -> Vec<(String, String)> {
             index = end;
             continue;
         }
-        let prefix = if code[index..].starts_with("debug_assert") {
+        let prefix = if code[index..].starts_with("prop_assert") {
+            "prop_assert"
+        } else if code[index..].starts_with("debug_assert") {
             "debug_assert"
         } else if code[index..].starts_with("assert") {
             "assert"
@@ -748,6 +761,9 @@ fn classify_failure_channel(body: &str) -> FailureChannel {
         if masked.contains(marker) {
             return FailureChannel::Behavioral;
         }
+    }
+    if normalize(&masked).contains(".assert().") {
+        return FailureChannel::Behavioral;
     }
     let macros = assertion_macros(&code);
     if macros.is_empty() {
@@ -851,6 +867,211 @@ fn audited_tests_have_a_failure_channel() {
     assert!(
         offenders.is_empty(),
         "tests without a behavioural failure channel: {offenders:?}"
+    );
+}
+
+type ExtractedFunctions = (Vec<(String, String)>, Vec<(String, String)>);
+
+fn extract_test_and_helper_bodies(source: &str) -> ExtractedFunctions {
+    let stripped = strip_rust_lexical(source, true);
+    let mut tests = Vec::new();
+    let mut all_fns = Vec::new();
+    let mut search = 0usize;
+    while let Some(rel) = stripped[search..].find("fn ") {
+        let fn_start = search + rel;
+        let bytes = stripped.as_bytes();
+        let before_ok = fn_start == 0 || !is_identifier_byte(bytes[fn_start - 1]);
+        if !before_ok {
+            search = fn_start + 3;
+            continue;
+        }
+        let lookback_start = stripped[..fn_start]
+            .rfind([';', '}', '{'])
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        let prefix_attrs = &stripped[lookback_start..fn_start];
+        let is_test = (prefix_attrs.contains("#[test]") || prefix_attrs.contains("::test]"))
+            && !prefix_attrs.contains("should_panic");
+        let rest_name = stripped[fn_start + 3..].trim_start();
+        let name_len = rest_name
+            .bytes()
+            .take_while(|b| is_identifier_byte(*b))
+            .count();
+        if name_len == 0 {
+            search = fn_start + 3;
+            continue;
+        }
+        let name = rest_name[..name_len].to_string();
+        if let Some(body) = fn_body(&stripped[fn_start..], &name) {
+            let body_owned = body.to_string();
+            if is_test {
+                tests.push((name.clone(), body_owned.clone()));
+            }
+            all_fns.push((name, body_owned));
+        }
+        search = fn_start + 3 + name_len;
+    }
+    (tests, all_fns)
+}
+
+#[test]
+fn all_integration_tests_have_a_failure_channel() {
+    let root = repo_root();
+    let mut rs_files = Vec::new();
+    for group in ["crates", "bins"] {
+        if let Ok(entries) = std::fs::read_dir(root.join(group)) {
+            for entry in entries.flatten() {
+                let tests_dir = entry.path().join("tests");
+                if tests_dir.is_dir() {
+                    let mut stack = vec![tests_dir];
+                    while let Some(dir) = stack.pop() {
+                        if let Ok(subs) = std::fs::read_dir(dir) {
+                            for sub in subs.flatten() {
+                                let p = sub.path();
+                                if p.is_dir() {
+                                    stack.push(p);
+                                } else if p.extension().and_then(|e| e.to_str()) == Some("rs") {
+                                    rs_files.push(p);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    rs_files.sort();
+
+    let mut offenders = Vec::new();
+    for path in rs_files {
+        let rel = path
+            .strip_prefix(&root)
+            .unwrap_or(&path)
+            .display()
+            .to_string();
+        let source = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+        let (tests, all_fns) = extract_test_and_helper_bodies(&source);
+        let mut fn_channels: std::collections::HashMap<String, FailureChannel> = all_fns
+            .iter()
+            .map(|(name, body)| (name.clone(), classify_failure_channel(body)))
+            .collect();
+        // Propagate Behavioral failure channels across calls to helpers in the same file.
+        let mut changed = true;
+        while changed {
+            changed = false;
+            let behavioral_names: Vec<String> = fn_channels
+                .iter()
+                .filter(|&(_, ch)| *ch == FailureChannel::Behavioral)
+                .map(|(name, _)| name.clone())
+                .collect();
+            for (name, body) in &all_fns {
+                if fn_channels.get(name) == Some(&FailureChannel::Behavioral) {
+                    continue;
+                }
+                let masked = strip_rust_lexical(body, true);
+                if behavioral_names
+                    .iter()
+                    .any(|helper| helper != name && masked.contains(&format!("{helper}(")))
+                {
+                    fn_channels.insert(name.clone(), FailureChannel::Behavioral);
+                    changed = true;
+                }
+            }
+        }
+        for (test_name, _) in tests {
+            match fn_channels.get(&test_name).unwrap_or(&FailureChannel::None) {
+                FailureChannel::Behavioral => {}
+                FailureChannel::None => {
+                    offenders.push(format!("{rel}::{test_name} (no failing assertion)"))
+                }
+                FailureChannel::Trivial => {
+                    offenders.push(format!("{rel}::{test_name} (only trivial assertions)"))
+                }
+            }
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "integration tests without a behavioural failure channel ({}):\n{}",
+        offenders.len(),
+        offenders.join("\n")
+    );
+}
+
+#[test]
+fn all_tests_forbid_production_source_probes_and_suppression_allows() {
+    let root = repo_root();
+    let mut rs_files = Vec::new();
+    for group in ["crates", "bins"] {
+        if let Ok(entries) = std::fs::read_dir(root.join(group)) {
+            for entry in entries.flatten() {
+                let tests_dir = entry.path().join("tests");
+                if tests_dir.is_dir() {
+                    let mut stack = vec![tests_dir];
+                    while let Some(dir) = stack.pop() {
+                        if let Ok(subs) = std::fs::read_dir(dir) {
+                            for sub in subs.flatten() {
+                                let p = sub.path();
+                                if p.is_dir() {
+                                    stack.push(p);
+                                } else if p.extension().and_then(|e| e.to_str()) == Some("rs") {
+                                    rs_files.push(p);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    rs_files.sort();
+
+    let mut violations = Vec::new();
+    for path in rs_files {
+        let rel = path
+            .strip_prefix(&root)
+            .unwrap_or(&path)
+            .display()
+            .to_string();
+        if rel == "crates/era-engine/tests/hygiene_guards_test.rs" {
+            continue;
+        }
+        let source = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+        if source.contains("include_str!") {
+            violations.push(format!(
+                "{rel}: uses include_str! instead of calling runtime APIs"
+            ));
+        }
+        if source.contains("read_source_file")
+            || ((source.contains("../src/")
+                || source.contains("Cargo.toml")
+                || source.contains("src/builder.rs")
+                || source.contains("src/reader.rs")
+                || source.contains("src/store.rs")
+                || source.contains("src/chunk_index.rs"))
+                && source.contains("read_to_string"))
+        {
+            violations.push(format!(
+                "{rel}: reads production source/manifest text instead of testing behavior"
+            ));
+        }
+        let stripped = strip_rust_lexical(&source, true);
+        if stripped.contains("#![allow(")
+            && (stripped.contains("unused_imports")
+                || (stripped.contains("dead_code") && !rel.ends_with("/tests/common/mod.rs")))
+        {
+            violations.push(format!(
+                "{rel}: suppresses unused_imports/dead_code via #![allow(...)]"
+            ));
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "test files must not grep production source or suppress unused_imports/dead_code ({}):\n{}",
+        violations.len(),
+        violations.join("\n")
     );
 }
 

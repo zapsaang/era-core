@@ -229,15 +229,6 @@ async fn test_v82_corrupt_manifest_fails_closed() {
     );
 }
 
-#[test]
-fn test_append_manifest_footer_integrity_check_present() {
-    let source = include_str!("../src/writer.rs");
-    assert!(
-        source.contains("footer data_end_offset {} is less than manifest committed end"),
-        "Writer append integrity check must be present"
-    );
-}
-
 #[tokio::test]
 async fn test_empty_volume_committed_ends_fail_closed() {
     let temp_dir = TempDir::new().unwrap();

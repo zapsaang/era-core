@@ -402,6 +402,15 @@ fn v13_f5a_add_page_non_overlapping_succeeds() {
         .expect("page 1");
     meta.add_page(test_hash(100), test_hash(199), BlockId::new(1), 0, 0)
         .expect("page 2 — non-overlapping");
+    assert_eq!(meta.pages().len(), 2);
+    assert_eq!(
+        meta.find_page(&test_hash(50)).unwrap().block_id(),
+        BlockId::new(0)
+    );
+    assert_eq!(
+        meta.find_page(&test_hash(150)).unwrap().block_id(),
+        BlockId::new(1)
+    );
 }
 
 #[test]
@@ -654,10 +663,13 @@ fn v13_f9a_discard_succeeds_with_dirty_buffer() {
 #[test]
 fn v13_f9b_discard_succeeds_with_empty_buffer() {
     let builder = IndexBuilder::new_default().expect("create builder");
-    // No entries inserted — buffer is empty, no wasted flush
+    let path = builder.store().path().to_path_buf();
+    assert!(!builder.is_dirty());
+    assert!(path.exists());
     builder
         .discard()
         .expect("discard of empty builder must succeed");
+    assert!(!path.exists());
 }
 
 // ═══════════════════════════════════════════════════════════════════════

@@ -529,61 +529,38 @@ async fn test_matrix_distribution_repair_workflow() {
         assert!(vol_path.exists(), "Volume {} should exist", i);
     }
 
-    // Corrupt some data in volume 1 (write garbage to the middle of the file)
+    // Corrupt 100 bytes inside volume 1 (< 2 parity shards in 4:2 RS): repair MUST succeed.
     let vol1_path = base_path.with_extension("era.001");
     let mut vol1_data = fs::read(&vol1_path).expect("Failed to read volume 1");
     let corrupt_start = vol1_data.len() / 2;
-    if corrupt_start + 100 < vol1_data.len() {
-        for i in 0..100 {
-            vol1_data[corrupt_start + i] = 0xFF;
-        }
-        fs::write(&vol1_path, &vol1_data).expect("Failed to write corrupted volume");
-        println!("Corrupted {} bytes in volume 1", 100);
+    assert!(corrupt_start + 100 < vol1_data.len());
+    for byte in &mut vol1_data[corrupt_start..corrupt_start + 100] {
+        *byte = 0xFF;
     }
+    fs::write(&vol1_path, &vol1_data).expect("Failed to write corrupted volume");
 
-    // Try to repair the archive
-    let repair_options = RepairOptions::default();
+    let stats = repair_archive_matrix(&base_path, "", RepairOptions::default())
+        .await
+        .expect("Single-volume 100B corruption within 4:2 parity must repair cleanly");
+    assert!(
+        stats.fully_repaired(),
+        "Matrix repair must report fully_repaired(): {stats:?}"
+    );
 
-    match repair_archive_matrix(&base_path, "", repair_options).await {
-        Ok(stats) => {
-            println!(
-                "Repair completed: {} blocks scanned, {} corrupted shards found, {} repaired",
-                stats.blocks_scanned, stats.corrupted_shards_found, stats.shards_repaired
-            );
-        }
-        Err(e) => {
-            // Repair may fail if the corruption is too severe, but it should at least attempt
-            println!("Repair attempt: {}", e);
-        }
-    }
+    let mut reader = ArchiveReader::open(&base_path, "")
+        .await
+        .expect("Archive must open after matrix repair");
+    let files = reader.list_files().await.expect("Failed to list files");
+    assert_eq!(files.len(), 1);
 
-    // Verify we can still read the archive
-    let reader_result = ArchiveReader::open(&base_path, "").await;
-    match reader_result {
-        Ok(mut reader) => {
-            let files = reader.list_files().await.expect("Failed to list files");
-            assert_eq!(files.len(), 1);
-
-            let extract_dir = temp_dir.path().join("extract");
-            let options = ExtractOptions::new(&extract_dir);
-
-            match reader.extract_all(&options).await {
-                Ok(_) => {
-                    let extracted_path = extract_dir.join("repair_test.bin");
-                    let extracted_data =
-                        fs::read(&extracted_path).expect("Failed to read extracted file");
-                    assert_eq!(extracted_data, data, "Extracted data should match original");
-                    println!("✅ Archive verified after repair!");
-                }
-                Err(e) => {
-                    println!("⚠️ Extraction after repair failed: {}", e);
-                }
-            }
-        }
-        Err(e) => {
-            println!("⚠️ Reader failed to open after repair: {}", e);
-        }
-    }
+    let extract_dir = temp_dir.path().join("extract");
+    reader
+        .extract_all(&ExtractOptions::new(&extract_dir))
+        .await
+        .expect("Archive must extract cleanly after matrix repair");
+    let extracted_data =
+        fs::read(extract_dir.join("repair_test.bin")).expect("Failed to read extracted file");
+    assert_eq!(extracted_data, data, "Extracted data should match original");
 }
 
 /// Test creating a large multi-file archive with matrix distribution

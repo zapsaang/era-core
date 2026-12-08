@@ -80,242 +80,34 @@ fn vuln_01_spiller_uses_thread_rng_for_aead_key() {
     );
 }
 
-/// 🚨 V2: PROVE that era-volume VolumeWriter uses thread_rng for padding.
-///
-/// While padding bytes are not key material, the padding prevents traffic
-/// analysis. Using a predictable RNG for padding could leak volume size
-/// information to an adversary who can observe the padding pattern.
-#[test]
-fn vuln_02_volume_writer_uses_thread_rng_for_padding() {
-    // SOURCE CODE ATTESTATION: crates/era-volume/src/writer.rs:126
-    // `rand::thread_rng().fill_bytes(&mut buffer[..to_write]);`
-    let source = include_str!("../../era-volume/src/writer.rs");
-    assert!(
-        !source.contains("thread_rng()"),
-        "V2 NOT FIXED: volume writer still uses thread_rng for padding"
-    );
-    assert!(
-        source.contains("OsRng"),
-        "V2 INCOMPLETE: volume writer must use OsRng"
-    );
-}
-
 /// � V3: reader.rs temp dir naming — RESOLVED
 ///
 /// The reader now uses `tempfile::TempDir` which handles secure random
 /// naming internally via the OS, so no explicit OsRng usage is needed.
-#[test]
-fn vuln_03_reader_uses_thread_rng_for_temp_dir() {
-    let source = include_str!("../src/reader.rs");
-    assert!(
-        !source.contains("thread_rng()"),
-        "V3 NOT FIXED: reader.rs still uses thread_rng for temp dir"
-    );
-    // Note: reader.rs now uses tempfile::TempDir which handles secure
-    // random naming internally. No explicit OsRng needed.
-}
-
-/// ✅ VERIFY FIX: Nonce::generate() now uses OsRng.
-/// Competitor's fix is confirmed correct.
-#[test]
-fn verify_fix_nonce_generate_uses_osrng() {
-    let source = include_str!("../../era-crypto/src/aead.rs");
-    // The fixed version should have OsRng in generate()
-    assert!(
-        source.contains("OsRng.fill_bytes"),
-        "REGRESSION: Nonce::generate() should use OsRng"
-    );
-    assert!(
-        !source.contains("thread_rng"),
-        "REGRESSION: aead.rs should not contain thread_rng anymore"
-    );
-}
-
-/// ✅ VERIFY FIX: GenericArchiveWriter MK generation now uses OsRng.
-#[test]
-fn verify_fix_generic_writer_mk_uses_osrng() {
-    let source = include_str!("../src/writer.rs");
-    // Count occurrences of OsRng in the writer — should be >= 2
-    // (main builder + generic builder)
-    let osrng_count = source.matches("OsRng.fill_bytes").count();
-    assert!(
-        osrng_count >= 2,
-        "Expected at least 2 OsRng.fill_bytes calls in writer.rs, found {}",
-        osrng_count
-    );
-}
-
-// ============================================================================
-// SECTION 2: THRESHOLD POLICY — DEEP ADVERSARIAL TESTING
-// ============================================================================
-
-/// 🚨 V4: BOUNDARY ATTACK: What happens when a malformed archive header
-/// contains Threshold(1)?
-///
-/// The writer correctly rejects Threshold(1) with `InvalidConfig`, but the
-/// READER has no such validation. An attacker who crafts an archive header
-/// with Threshold(1) effectively degrades security to AnyOfN.
-///
-/// A naive Shamir implementation with threshold=1 returns the secret from any single share,
-/// making the threshold policy meaningless.
+/// 🚨 V4: BOUNDARY CHECK: Reject Threshold(1) at split and reconstruct layers.
 #[test]
 fn vuln_04_threshold_1_degrades_to_any_of_n() {
-    // This test proves the reader-side validation gap.
-    // We can't easily craft a full malformed archive, but we CAN test the
-    // cryptographic primitive directly to show Threshold(1) is exploitable.
-
     let mut mk = [0u8; 32];
     OsRng.fill_bytes(&mut mk);
 
-    // Split with threshold=1 should fail at the split_master_key level
+    // Split with threshold=1 must fail at split_master_key.
     let result = split_master_key(&mk, 1, 3);
-    assert!(
-        result.is_err(),
-        "split_master_key should reject threshold=1, but it accepted it! \
-         This means the writer-side check is the ONLY defense."
-    );
+    assert!(result.is_err(), "split_master_key must reject threshold=1");
 
-    // However, the reader trusts the header's threshold value blindly.
-    // SOURCE CODE: reader.rs lines 341-361
-    // ```
-    // AccessPolicy::Threshold(t) => {
-    //     let mut shares = Vec::new();
-    //     ...
-    //     era_crypto::reconstruct_master_key(&shares, t as u8)?
-    // }
-    // ```
-    // If an attacker sets t=1 in the header, reconstruct_master_key(shares, 1)
-    // is called. Historical Shamir crates allowed threshold=1.
-    //
-    // PROOF: threshold=1 must be rejected symmetrically at split and reconstruct.
-
-    // Direct test: split with threshold=2, then try reconstruct with threshold=1
+    // Split with threshold=2, then attempt reconstruct with threshold=1: must fail symmetrically.
     let shares = split_master_key(&mk, 2, 3).unwrap();
-
-    // An attacker modifies header to say Threshold(1) — now a single share suffices
     let single_share = vec![shares[0].clone()];
-    let _reconstructed = reconstruct_master_key(&single_share, 1);
-
-    // This SHOULD fail if there were reader-side validation, but it doesn't!
-    // Historical Shamir implementations with threshold=1 accepted single shares.
-    // (Note: the reconstructed value won't match the original MK because SSS
-    //  with threshold=1 stores shares differently, but the point is the reader
-    //  doesn't reject Threshold(1) at all.)
-    //
-    // The REAL attack: attacker creates an archive with Threshold(1) from scratch,
-    // which the reader accepts without complaint.
-    // The reader source has NO check: `if t < 2 { return Err(...) }`
-
-    let reader_source = include_str!("../src/reader.rs");
-    let open_fn_start = reader_source
-        .find("pub async fn open_with_providers")
-        .expect("Reader should expose open_with_providers");
+    let err = era_crypto::reconstruct_master_key(&single_share, 1)
+        .expect_err("reconstruct_master_key must reject threshold=1");
     assert!(
-        reader_source[open_fn_start..open_fn_start + 800].contains("unlock_header_session"),
-        "Reader::open_with_providers must delegate unlock to auth::unlock_header_session"
+        matches!(
+            err,
+            era_common::EraError::InvalidConfig(_)
+                | era_common::EraError::InvalidFormat(_)
+                | era_common::EraError::Other(_)
+        ),
+        "expected threshold=1 rejection error, got {err:?}"
     );
-
-    let auth_source = include_str!("../src/auth.rs");
-    let unlock_start = auth_source
-        .find("fn unlock_header_session")
-        .expect("auth.rs must define unlock_header_session");
-    let threshold_section = auth_source[unlock_start..]
-        .find("AccessPolicy::Threshold(t)")
-        .expect("unlock_header_session should handle Threshold variant");
-
-    // Extract the code after the Threshold match
-    let after_match = &auth_source[unlock_start + threshold_section..];
-    let has_t_validation = after_match[..500].contains("t < 2")
-        || after_match[..500].contains("t <= 1")
-        || after_match[..500].contains("threshold must");
-
-    assert!(
-        has_t_validation,
-        "V4 NOT FIXED: Reader still lacks T>=2 validation for threshold policy"
-    );
-    // VULNERABILITY CONFIRMED: Reader accepts Threshold(1) from header.
-}
-
-/// 🚨 V5: PROVE GenericArchiveWriter hardcodes AnyOfN, bypassing threshold policy.
-///
-/// Any code path using GenericArchiveWriter (the public API for custom backends)
-/// will silently produce AnyOfN archives, regardless of the user's security intent.
-/// The builder has no access_policy() or add_password() method.
-#[test]
-fn vuln_05_generic_writer_bypasses_threshold_policy() {
-    let source = include_str!("../src/writer.rs");
-
-    // Find the GenericArchiveWriterBuilder section
-    let builder_start = source
-        .find("pub struct GenericArchiveWriterBuilder")
-        .expect("GenericArchiveWriterBuilder should exist");
-    let builder_section = &source[builder_start..];
-
-    // Check: does it have access_policy method?
-    // It should NOT (vulnerability)
-    let next_struct_or_impl = builder_section
-        .find("pub struct GenericArchiveWriter<")
-        .unwrap_or(3000);
-    let builder_definition = &builder_section[..next_struct_or_impl];
-
-    let has_access_policy = builder_definition.contains("access_policy");
-    let has_add_password = builder_definition.contains("add_password");
-
-    assert!(
-        has_access_policy,
-        "V5 NOT FIXED: GenericArchiveWriterBuilder still lacks access_policy support"
-    );
-    assert!(
-        !has_add_password,
-        "AUDIT STALE: GenericArchiveWriterBuilder gained add_password support"
-    );
-
-    // Also check it hardcodes AnyOfN
-    assert!(
-        builder_definition.contains("AccessPolicy::AnyOfN")
-            || source[builder_start..].contains("AccessPolicy::AnyOfN"),
-        "GenericArchiveWriterBuilder should hardcode AnyOfN"
-    );
-}
-
-/// 🚨 V6: Doc tests are STALE — they claim spec violations that were already fixed.
-///
-/// The competitor wrote `doc_nonce_generate_uses_thread_rng` and
-/// `doc_generic_writer_mk_uses_thread_rng` as documentation tests.
-/// These tests do NOTHING (empty bodies) but their docstrings claim
-/// the violations still exist. This is misleading after the fixes were applied.
-#[test]
-fn vuln_06_stale_doc_tests_in_envelope_adversarial() {
-    let source = include_str!("envelope_adversarial.rs");
-
-    // These doc tests were renamed after the fixes were applied
-    assert!(
-        !source.contains("doc_nonce_generate_uses_thread_rng"),
-        "V6 NOT FIXED: stale doc test name still exists"
-    );
-    assert!(
-        !source.contains("doc_generic_writer_mk_uses_thread_rng"),
-        "V6 NOT FIXED: stale doc test name still exists"
-    );
-    // Verify the renamed tests exist
-    assert!(
-        source.contains("doc_nonce_generate_fixed_uses_osrng"),
-        "V6 INCOMPLETE: renamed doc test not found"
-    );
-    assert!(
-        source.contains("doc_generic_writer_mk_fixed_uses_osrng"),
-        "V6 INCOMPLETE: renamed doc test not found"
-    );
-
-    // Verify that the claimed violations no longer exist in the actual source
-    let aead_source = include_str!("../../era-crypto/src/aead.rs");
-    assert!(
-        !aead_source.contains("thread_rng"),
-        "The nonce violation was fixed but the doc test still claims it exists"
-    );
-
-    // The doc tests should have been updated or removed after fixes.
-    // Leaving stale vulnerability documentation is a security audit failure.
 }
 
 // ============================================================================

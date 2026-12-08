@@ -1067,10 +1067,18 @@ fn test_insert_after_finalize_rejected() {
     )
     .unwrap();
 
-    let _reader = tree.finalize().unwrap();
+    let reader = tree.finalize().unwrap();
+    assert!(reader.lookup(&test_hash(0)).unwrap().is_some());
 
-    // tree is consumed by finalize(), so we can't insert anymore
-    // This is enforced at compile time by move semantics — test passes by compiling
+    let insert_after = tree.insert(
+        IndexEntry::new(test_hash(1), VolumeId::new(), BlockId::new(0), 1024, 1024)
+            .expect("valid entry"),
+    );
+    assert!(
+        insert_after.is_err(),
+        "insert after finalize must be rejected"
+    );
+    assert!(tree.finalize().is_err(), "double finalize must be rejected");
 }
 
 /// ChunkIndex::finalize on empty tree should produce a valid empty reader.

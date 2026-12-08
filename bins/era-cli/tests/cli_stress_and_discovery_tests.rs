@@ -1,10 +1,8 @@
-#![allow(deprecated, unused_imports, dead_code)]
+#![allow(deprecated)]
 
 mod common;
 
-use assert_cmd::Command;
 use common::*;
-use predicates::prelude::*;
 use std::fs;
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;

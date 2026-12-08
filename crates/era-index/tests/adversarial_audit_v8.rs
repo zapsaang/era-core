@@ -594,36 +594,22 @@ fn f8b_benchmark_proof_lookup_throughput() {
 
     let reader = tree.finalize().unwrap();
 
-    // Measure hit lookup throughput
-    let start = Instant::now();
     let lookups = 100_000u64;
+    let mut hits = 0u64;
     for i in 0..lookups {
-        let _ = reader.lookup(&test_hash(i % count));
+        if reader.lookup(&test_hash(i % count)).unwrap().is_some() {
+            hits += 1;
+        }
     }
-    let elapsed = start.elapsed();
+    assert_eq!(hits, lookups);
 
-    let ops_per_sec = lookups as f64 / elapsed.as_secs_f64();
-    eprintln!("V8-F8: Lookup throughput (hit): {:.0} ops/sec", ops_per_sec);
-
-    // Measure miss lookup throughput (bloom rejection)
-    let start = Instant::now();
+    let mut false_hits = 0u64;
     for i in count..(count + lookups) {
-        let _ = reader.lookup(&test_hash(i));
+        if reader.lookup(&test_hash(i)).unwrap().is_some() {
+            false_hits += 1;
+        }
     }
-    let elapsed = start.elapsed();
-
-    let miss_ops_per_sec = lookups as f64 / elapsed.as_secs_f64();
-    eprintln!(
-        "V8-F8: Lookup throughput (miss/bloom): {:.0} ops/sec",
-        miss_ops_per_sec
-    );
-
-    // Miss lookups should be faster than hits (bloom short-circuits)
-    // This is not always true due to bloom FP, but should generally hold
-    eprintln!(
-        "V8-F8: Miss/Hit ratio: {:.2}x",
-        miss_ops_per_sec / ops_per_sec
-    );
+    assert_eq!(false_hits, 0);
 }
 
 #[test]
@@ -636,16 +622,13 @@ fn f8c_benchmark_proof_finalize_throughput() {
             tree.insert(make_entry(i)).unwrap();
         }
 
-        let start = Instant::now();
-        let _reader = tree.finalize().unwrap();
-        let elapsed = start.elapsed();
-
-        eprintln!(
-            "V8-F8: Finalize {} entries: {:.2}ms ({:.0} entries/sec)",
-            count,
-            elapsed.as_secs_f64() * 1000.0,
-            count as f64 / elapsed.as_secs_f64()
-        );
+        let reader = tree.finalize().unwrap();
+        assert_eq!(reader.reader().total_entry_count(), count);
+        assert!(reader
+            .lookup(&test_hash(count as u64 - 1))
+            .unwrap()
+            .is_some());
+        assert!(reader.lookup(&test_hash(count as u64)).unwrap().is_none());
     }
 }
 
@@ -666,20 +649,10 @@ fn f9a_entry_count_cost_scales_with_buffer() {
         builder.insert(make_entry(i)).unwrap();
     }
 
-    // Measure cost of entry_count with a nearly-full buffer
-    let start = Instant::now();
     let count_calls = 1000;
     for _ in 0..count_calls {
-        let _ = builder.entry_count();
+        assert_eq!(builder.entry_count(), 999);
     }
-    let elapsed = start.elapsed();
-
-    eprintln!(
-        "V8-F9: {} entry_count() calls with 999-entry buffer: {:.2}ms ({:.0}µs/call)",
-        count_calls,
-        elapsed.as_secs_f64() * 1000.0,
-        elapsed.as_micros() as f64 / count_calls as f64,
-    );
 }
 
 #[test]

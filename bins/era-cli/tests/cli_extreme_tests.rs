@@ -5,7 +5,7 @@
 //!
 //! Large file and extreme scenario tests using --release profile in CI.
 
-#![allow(deprecated, unused_imports, dead_code)]
+#![allow(deprecated)]
 
 mod common;
 
@@ -13,42 +13,7 @@ use common::*;
 use predicates::prelude::*;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
 use tempfile::TempDir;
-
-// ===========================================================================
-// Helpers
-// ===========================================================================
-
-/// Compare two directories: every file in `expected` must exist in `actual` with same content.
-fn assert_dirs_content_equal(expected: &Path, actual: &Path) {
-    for entry in walkdir::WalkDir::new(expected)
-        .into_iter()
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_type().is_file())
-    {
-        let rel = entry.path().strip_prefix(expected).unwrap();
-        let actual_file = actual.join(rel);
-        assert!(
-            actual_file.exists(),
-            "missing extracted file: {}",
-            rel.display()
-        );
-        let expected_bytes = fs::read(entry.path()).unwrap();
-        let actual_bytes = fs::read(&actual_file).unwrap();
-        assert_eq!(
-            expected_bytes.len(),
-            actual_bytes.len(),
-            "size mismatch for {}",
-            rel.display()
-        );
-        assert!(
-            expected_bytes == actual_bytes,
-            "content mismatch for {}",
-            rel.display()
-        );
-    }
-}
 
 // ===========================================================================
 // Category 1: Large File Scenarios

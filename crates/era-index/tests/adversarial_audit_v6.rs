@@ -868,10 +868,20 @@ fn test_v6_7b_reader_is_send_sync() {
 
     assert_send::<ChunkIndexReader>();
     assert_sync::<ChunkIndexReader>();
-
-    // Also verify Arc<ChunkIndexReader> works (needed for multi-threaded use)
     assert_send::<Arc<ChunkIndexReader>>();
     assert_sync::<Arc<ChunkIndexReader>>();
+
+    let mut tree = ChunkIndex::new_default().unwrap();
+    tree.insert(make_entry(42)).unwrap();
+    let reader = Arc::new(tree.finalize().unwrap());
+    let reader_clone = Arc::clone(&reader);
+    let found = std::thread::spawn(move || reader_clone.lookup(&test_hash(42)).unwrap())
+        .join()
+        .unwrap();
+    assert!(
+        found.is_some(),
+        "Send/Sync ChunkIndexReader lookup across thread must succeed"
+    );
 }
 
 /// V6-7c: Concurrent mixed hit/miss — 4 threads with 50% hits / 50% misses.
@@ -1024,26 +1034,29 @@ fn test_v6_8b_filesystem_mode_concurrent_cache_miss() {
     }
     let reader = Arc::new(tree.finalize().unwrap());
 
-    // Concurrent lookups should not deadlock (embedded mode bypasses Mutex)
+    // Concurrent lookups should not deadlock and must return every inserted key.
     let handles: Vec<_> = (0..4)
         .map(|t| {
             let r = Arc::clone(&reader);
             std::thread::spawn(move || {
+                let mut hits = 0usize;
                 for i in 0..5_000u64 {
-                    let _ = r.lookup(&test_hash((t as u64 * 1000 + i) % 5_000));
+                    if r.lookup(&test_hash((t as u64 * 1000 + i) % 5_000))
+                        .unwrap()
+                        .is_some()
+                    {
+                        hits += 1;
+                    }
                 }
+                hits
             })
         })
         .collect();
 
     for h in handles {
-        h.join().unwrap();
+        assert_eq!(h.join().unwrap(), 5_000);
     }
-
-    eprintln!(
-        "V6-F8: Concurrent embedded lookups complete without deadlock. \
-         Filesystem mode would serialize on Mutex<HashMap> for cache misses."
-    );
+    assert!(reader.lookup(&test_hash(99_999)).unwrap().is_none());
 }
 
 // ============================================================================

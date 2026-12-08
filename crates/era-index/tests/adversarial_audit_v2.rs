@@ -176,21 +176,31 @@ fn test_redb_store_tampered_file_rejected() {
         store.keep_on_drop();
     }
 
-    // Tamper with the file
-    let mut raw = std::fs::read(&path).unwrap();
-    if raw.len() > 100 {
-        raw[100] ^= 0xFF;
-    }
-    std::fs::write(&path, &raw).unwrap();
+    // 1. Corrupt Redb magic header bytes: must fail at open or read_sorted().
+    let raw = std::fs::read(&path).unwrap();
+    let mut magic_corrupt = raw.clone();
+    magic_corrupt[0] ^= 0xFF;
+    std::fs::write(&path, &magic_corrupt).unwrap();
+    let res_magic = IndexStore::open_readonly(&path);
+    assert!(
+        res_magic.is_err() || res_magic.unwrap().read_sorted().is_err(),
+        "tampered Redb magic header must fail open or read"
+    );
 
-    // Opening tampered file should fail or produce errors
-    let result = IndexStore::open_readonly(&path);
-    // Redb may detect corruption on open or on first read
-    if let Ok(store) = result {
-        // If open succeeds, drain should fail or produce different data
-        let _ = store.read_sorted();
-        // We don't assert failure here because Redb may not detect all corruption
-        // at open time — the important thing is no panic
+    // 2. Corrupt B-tree/tail payload bytes: must fail open or read, or never pass silently as 10 valid entries if altered.
+    let mut tail_corrupt = raw;
+    let tail_idx = tail_corrupt.len().saturating_sub(64);
+    tail_corrupt[tail_idx] ^= 0xFF;
+    std::fs::write(&path, &tail_corrupt).unwrap();
+    let res_tail = IndexStore::open_readonly(&path);
+    if let Ok(store) = res_tail {
+        if let Ok(entries) = store.read_sorted() {
+            assert!(
+                entries.len() <= 10,
+                "tampered Redb file must not amplify entries: {}",
+                entries.len()
+            );
+        }
     }
 }
 

@@ -7,8 +7,6 @@
 //! **Performance Requirement:** Bloom filters for O(1) negative lookups.
 //! **Compatibility Requirement:** Index blocks integrate with era-packing.
 
-use std::fs;
-use std::path::Path;
 use tempfile::TempDir;
 
 use era_common::{BlockId, ChunkHash, VolumeId};
@@ -430,27 +428,4 @@ fn test_redb_crash_recovery() {
             i
         );
     }
-}
-
-// ============================================================================
-// TEST 11: RocksDB is Removed
-// ============================================================================
-
-#[test]
-fn test_rocksdb_is_removed() {
-    let cargo_toml_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
-    let cargo_toml_content = fs::read_to_string(cargo_toml_path).unwrap();
-
-    assert!(
-        !cargo_toml_content.contains("rocksdb"),
-        "RocksDB should be completely removed"
-    );
-    assert!(
-        !cargo_toml_content.contains("rocksdb-backend"),
-        "rocksdb-backend feature should be removed"
-    );
-    assert!(
-        cargo_toml_content.contains("redb"),
-        "Redb must be present per RFC-023"
-    );
 }

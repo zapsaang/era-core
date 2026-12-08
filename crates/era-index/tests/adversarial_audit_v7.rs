@@ -304,29 +304,27 @@ fn test_v7_f2b_binary_search_cache_locality_degradation() {
     }
 
     let iters = 5_000u64;
-
-    let start = Instant::now();
+    let mut small_hits = 0u64;
     for i in 0..iters {
-        let _ = reader_small.lookup(&test_hash(i % 4096));
+        if reader_small.lookup(&test_hash(i % 4096)).unwrap().is_some() {
+            small_hits += 1;
+        }
     }
-    let small_elapsed = start.elapsed();
-
-    let start = Instant::now();
+    let mut large_hits = 0u64;
     for i in 0..iters {
-        let _ = reader_large.lookup(&test_hash(i % 16384));
+        if reader_large
+            .lookup(&test_hash(i % 16384))
+            .unwrap()
+            .is_some()
+        {
+            large_hits += 1;
+        }
     }
-    let large_elapsed = start.elapsed();
 
-    let small_ns = small_elapsed.as_nanos() / iters as u128;
-    let large_ns = large_elapsed.as_nanos() / iters as u128;
-
-    eprintln!(
-        "V7-F2: Lookup latency — 4096 entries: {}ns/op, 16384 entries (oversized): {}ns/op. \
-         Ratio: {:.2}×. Oversized page defeats L2 cache optimization.",
-        small_ns,
-        large_ns,
-        large_ns as f64 / small_ns.max(1) as f64
-    );
+    assert_eq!(small_hits, iters);
+    assert_eq!(large_hits, iters);
+    assert_eq!(reader_small.reader().meta_page_count(), 1);
+    assert_eq!(reader_large.reader().meta_page_count(), 2);
 }
 
 /// V7-F2c: from_memory now correctly chunks entries into multiple pages.
@@ -714,27 +712,20 @@ fn test_v7_f6b_finalize_data_traversal_count() {
         builder.insert(make_entry(i)).unwrap();
     }
 
-    let start = Instant::now();
     let drained = builder.read_sorted().unwrap();
-    let drain_time = start.elapsed();
+    assert_eq!(drained.len(), n as usize);
+    assert!(drained.windows(2).all(|w| w[0].hash() <= w[1].hash()));
 
-    // Simulate the bloom rebuild that finalize() does
-    let bloom_start = Instant::now();
     let mut bloom = bloomfilter::Bloom::new_for_fp_rate(drained.len().max(1024), 0.01).unwrap();
     for entry in &drained {
         bloom.set(entry.hash());
     }
-    let bloom_time = bloom_start.elapsed();
-
-    eprintln!(
-        "V7-F6: {} entries — drain: {:?}, bloom rebuild: {:?}, total: {:?}. \
-         finalize() does both, meaning all {} entries are traversed at least twice.",
-        n,
-        drain_time,
-        bloom_time,
-        drain_time + bloom_time,
-        drained.len()
-    );
+    for i in [0u64, n / 2, n - 1] {
+        assert!(
+            bloom.check(&test_hash(i)),
+            "missing hash {i} in rebuilt bloom"
+        );
+    }
 }
 
 // ============================================================================
@@ -1085,18 +1076,12 @@ fn test_v7_bench_insert_throughput() {
     let sizes = [10_000, 50_000];
 
     for &n in &sizes {
-        let start = Instant::now();
         let mut builder = IndexBuilder::new_default().unwrap();
         for i in 0..n as u64 {
             builder.insert(make_entry(i)).unwrap();
         }
-        let elapsed = start.elapsed();
-        let throughput = n as f64 / elapsed.as_secs_f64();
-
-        eprintln!(
-            "V7-BENCH: Insert {} entries: {:?} ({:.0} ops/sec)",
-            n, elapsed, throughput
-        );
+        assert_eq!(builder.entry_count(), n);
+        assert!(builder.bloom_contains(&test_hash(n as u64 - 1)));
     }
 }
 
@@ -1112,33 +1097,30 @@ fn test_v7_bench_lookup_throughput() {
 
     let iters = 100_000u64;
 
-    // 100% hit rate
-    let start = Instant::now();
+    let mut hit100 = 0u64;
     for i in 0..iters {
-        let _ = reader.lookup(&test_hash(i % n));
+        if reader.lookup(&test_hash(i % n)).unwrap().is_some() {
+            hit100 += 1;
+        }
     }
-    let hit100 = start.elapsed();
+    assert_eq!(hit100, iters);
 
-    // 50% hit rate
-    let start = Instant::now();
+    let mut hit50 = 0u64;
     for i in 0..iters {
         let hash = if i % 2 == 0 { i % n } else { n + i };
-        let _ = reader.lookup(&test_hash(hash));
+        if reader.lookup(&test_hash(hash)).unwrap().is_some() {
+            hit50 += 1;
+        }
     }
-    let hit50 = start.elapsed();
+    assert_eq!(hit50, iters / 2);
 
-    // 0% hit rate (all misses — bloom filters them)
-    let start = Instant::now();
+    let mut hit0 = 0u64;
     for i in 0..iters {
-        let _ = reader.lookup(&test_hash(n + i));
+        if reader.lookup(&test_hash(n + i)).unwrap().is_some() {
+            hit0 += 1;
+        }
     }
-    let hit0 = start.elapsed();
-
-    eprintln!(
-        "V7-BENCH: Lookup {} iters — 100% hits: {:?}, 50% hits: {:?}, 0% hits: {:?}. \
-         Bloom filter makes 100% miss faster than 100% hit (no page search).",
-        iters, hit100, hit50, hit0
-    );
+    assert_eq!(hit0, 0);
 }
 
 /// V7-BENCH-3: finalize() time scaling.
@@ -1152,16 +1134,11 @@ fn test_v7_bench_finalize_scaling() {
             tree.insert(make_entry(i)).unwrap();
         }
 
-        let start = Instant::now();
-        let _reader = tree.finalize().unwrap();
-        let elapsed = start.elapsed();
-
-        eprintln!(
-            "V7-BENCH: finalize({} entries): {:?} ({:.0} entries/sec)",
-            n,
-            elapsed,
-            n as f64 / elapsed.as_secs_f64()
-        );
+        let reader = tree.finalize().unwrap();
+        assert_eq!(reader.reader().total_entry_count(), n);
+        assert!(reader.lookup(&test_hash(0)).unwrap().is_some());
+        assert!(reader.lookup(&test_hash(n as u64 - 1)).unwrap().is_some());
+        assert!(reader.lookup(&test_hash(n as u64)).unwrap().is_none());
     }
 }
 

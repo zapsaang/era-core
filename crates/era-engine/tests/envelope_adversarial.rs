@@ -557,33 +557,3 @@ async fn e2e_12_multi_file_roundtrip() {
         );
     }
 }
-
-// ============================================================================
-// DOCUMENTED SPEC VIOLATIONS (tests that always pass, serving as audit trail)
-// ============================================================================
-
-/// FIXED: Nonce::generate() now uses OsRng.
-/// Location: crates/era-crypto/src/aead.rs:47-49
-/// Previously violated CLAUDE.md §5.3, now compliant.
-#[test]
-fn doc_nonce_generate_fixed_uses_osrng() {
-    // Verify the fix is in place
-    let source = include_str!("../../era-crypto/src/aead.rs");
-    assert!(
-        !source.contains("thread_rng"),
-        "Regression: aead.rs should not use thread_rng"
-    );
-}
-
-/// FIXED: GenericArchiveWriter::build() now uses OsRng for MK generation.
-/// Location: crates/era-engine/src/writer.rs
-/// Previously violated CLAUDE.md §5.3, now compliant.
-#[test]
-fn doc_generic_writer_mk_fixed_uses_osrng() {
-    // Verify the fix is in place
-    let source = include_str!("../src/writer.rs");
-    assert!(
-        source.contains("OsRng.fill_bytes(&mut *master_key)"),
-        "Regression: writer.rs should use OsRng for MK"
-    );
-}

@@ -4,15 +4,13 @@
 //! - Large file tests (4 tests) — GB-scale roundtrips (use --release profile)
 //! - Concurrent access tests (5 tests) — parallel CLI process spawning
 
-#![allow(deprecated, unused_imports)]
+#![allow(deprecated)]
 
 mod common;
 
 use common::*;
 use std::fs;
-use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
-use std::process::{Command as ProcCommand, Stdio};
+use std::process::Command as ProcCommand;
 use std::thread;
 use tempfile::TempDir;
 

@@ -213,10 +213,15 @@ mod threshold_auth_tests {
                 .await
                 .expect("Should open with 2-of-3 similar passwords");
         let output_dir = temp.path().join("output");
-        reader
+        let stats = reader
             .extract_all(&ExtractOptions::new(&output_dir))
             .await
             .unwrap();
+        assert_eq!(stats.extracted, 1);
+        assert_eq!(
+            std::fs::read(output_dir.join("data.txt")).unwrap(),
+            b"Similar passwords test"
+        );
     }
 
     /// Test 5: All wrong passwords → ThresholdNotMet(2, 0)

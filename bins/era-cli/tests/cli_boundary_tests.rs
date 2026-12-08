@@ -8,12 +8,11 @@
 //!
 //! These tests target gaps identified in existing test coverage.
 
-#![allow(deprecated, unused_imports, dead_code)]
+#![allow(deprecated)]
 
 mod common;
 
 use common::*;
-use predicates::prelude::*;
 use std::fs;
 use std::io::{Read, Seek, Write};
 use tempfile::TempDir;
@@ -511,23 +510,19 @@ mod threshold_mode_cli_tests {
         let temp = TempDir::new().unwrap();
         let input = create_test_file(temp.path(), "test.txt", b"threshold config test");
         let archive = temp.path().join("threshold.era");
-        let out_dir = temp.path().join("out");
         let config_path = temp.path().join("threshold.toml");
 
-        // Threshold mode is not implemented via config - this test documents the gap
-
-        // Create a minimal TOML config (this is the expected format if implemented)
+        // Unknown fields such as `[access]` in TOML config must be rejected strictly
+        // (ArchiveConfig uses deny_unknown_fields; threshold mode is configured via CLI flags).
         let config_content = r#"
 [access]
-# Threshold mode: require 2 of 3 shares to unlock
 policy = "threshold"
 threshold = 2
 "#;
 
         fs::write(&config_path, config_content).unwrap();
 
-        // Try to create with config
-        let binding = era_cmd()
+        let output = era_cmd()
             .args([
                 "create",
                 input.to_str().unwrap(),
@@ -538,29 +533,16 @@ threshold = 2
                 "--config",
                 config_path.to_str().unwrap(),
             ])
-            .assert();
-        let output = binding.get_output();
-
-        if output.status.success() {
-            // Config was accepted - verify extraction
-            era_cmd()
-                .args([
-                    "extract",
-                    "--input",
-                    archive.to_str().unwrap(),
-                    "--output",
-                    out_dir.to_str().unwrap(),
-                    "--password",
-                    "pwd",
-                ])
-                .assert()
-                .success();
-        } else {
-            // Config was rejected - likely threshold not implemented
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            eprintln!("Note: Threshold via config not implemented: {}", stderr);
-            // Skip this test if not implemented
-        }
+            .assert()
+            .failure()
+            .get_output()
+            .clone();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("unknown field") || stderr.contains("parse config"),
+            "TOML config with unknown [access] section must fail cleanly: {stderr}"
+        );
+        assert!(!archive.exists());
     }
 
     #[test]

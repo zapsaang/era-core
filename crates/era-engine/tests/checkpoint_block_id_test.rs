@@ -155,15 +155,16 @@ async fn test_checkpoint_detection_via_footer() {
 
     let footer = reader.footer().expect("Missing footer");
 
-    // The correct way to detect checkpoint in v2.2 is via footer
-    let has_checkpoint = footer.last_checkpoint_offset() > 0;
-
-    println!(
-        "Checkpoint detection via footer: {} (offset={})",
-        has_checkpoint,
-        footer.last_checkpoint_offset()
+    // Finalized archives clear active checkpoint pointers in the footer,
+    // and checkpoint detection relies on footer metadata rather than sidecars.
+    assert_eq!(
+        footer.last_checkpoint_offset(),
+        0,
+        "Finalized archive should have cleared footer last_checkpoint_offset"
     );
-
-    // This test documents the correct detection method
-    // (not checking sidecar files which don't exist in v2.2)
+    assert_eq!(
+        footer.last_checkpoint_block_id(),
+        0,
+        "Finalized archive should have cleared footer last_checkpoint_block_id"
+    );
 }

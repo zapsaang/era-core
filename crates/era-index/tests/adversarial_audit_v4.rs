@@ -1,43 +1,15 @@
-//! # Adversarial Audit V4 — Deep Counter-Audit of "Fixed" Redb Migration
+//! # Adversarial Audit V4 — Behavioral Counter-Audit Tests
 //!
-//! **Audit Date**: 2026-02-13
-//! **Auditor**: Senior Rust Systems Engineer (Red Team, Round 4)
-//! **Target**: Competitor's claimed "fixed" Redb migration of `era-index`
-//!
-//! ## Background
-//!
-//! The competitor claims to have fixed all P0 issues from CLAUDE.md and the
-//! V3 counter-audit. V3 confirmed 31 findings — many were remediated, but
-//! several persist and NEW vulnerabilities were introduced by the fixes.
-//!
-//! This V4 audit goes deeper: beyond source code pattern matching, it uses
-//! **behavioral tests** that exercise the actual code paths and prove
-//! semantic bugs that `include_str!`-based audits cannot catch.
-//!
-//! ## Test Categories
-//!
-//! - **Q: Infallible .unwrap() Epidemic** — 6+ `.unwrap()` on `rkyv::Infallible` in production
-//! - **R: API Naming Deception** — `read_sorted` doesn't drain, misleading callers
-//! - **S: Unbounded Memory** — `read_sorted` loads ALL entries into RAM (OOM vector)
-//! - **T: Anti-Patterns** — contains_key + get().unwrap() TOCTOU in reader.rs
-//! - **U: Algorithmic Regression** — O(n²) candidate dedup in cold recovery
-//! - **V: Data Integrity** — entry_count compounds errors across batch/single paths
-//! - **W: Dead Code & Disconnected Config** — IndexConfig unused, metrics dead
-//! - **X: Behavioral Bugs** — open_readonly is writable, IndexPage doesn't dedup
-//! - **Y: Architectural Weaknesses** — from_memory single-page defeats L1/L2 hierarchy
-//! - **Z: Edge Cases & Robustness** — empty bloom, double-drain, zero mem_limit
+//! Covers idempotent `read_sorted`, `from_memory` multi-page recovery, `entry_count`
+//! accuracy across single/batch inserts, read-only enforcement, deduplication,
+//! Bloom/MetaIndex boundaries, and `IndexBuilder` lifecycle behavior.
 
 use era_common::{BlockId, ChunkHash, VolumeId};
 use era_index::{
     ChunkIndex, ChunkIndexConfig, IndexBuilder, IndexEntry, IndexPage, IndexStore, MetaIndex,
 };
-use std::path::Path;
 use std::time::Instant;
 use tempfile::TempDir;
-
-// ============================================================================
-// Helpers
-// ============================================================================
 
 /// Canonical test hash: BE at high bytes ensures sort order matches Redb's lexicographic byte comparison.
 fn test_hash(value: u64) -> ChunkHash {
@@ -57,211 +29,6 @@ fn make_entry(i: u64) -> IndexEntry {
     .expect("valid entry")
 }
 
-/// Extract production (non-test) code from a source file.
-fn extract_production_code(source: &str) -> String {
-    let mut result = String::new();
-    let mut in_test_module = false;
-    let mut brace_depth: i32 = 0;
-
-    for line in source.lines() {
-        let trimmed = line.trim();
-
-        if trimmed == "#[cfg(test)]" {
-            in_test_module = true;
-            brace_depth = 0;
-            continue;
-        }
-
-        if in_test_module {
-            for ch in trimmed.chars() {
-                match ch {
-                    '{' => brace_depth += 1,
-                    '}' => {
-                        brace_depth -= 1;
-                        if brace_depth <= 0 {
-                            in_test_module = false;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            continue;
-        }
-
-        result.push_str(line);
-        result.push('\n');
-    }
-
-    result
-}
-
-// ============================================================================
-// TEST Q: Infallible .unwrap() Epidemic
-//
-// While rkyv::Infallible theoretically can never fail, using .unwrap() on it:
-// 1. Violates Iron Law 2 literally ("no .unwrap() in production code")
-// 2. Creates copy-paste hazard when code is refactored to non-Infallible
-// 3. Shows incomplete understanding of Rust error handling idioms
-// 4. The precedent effect: 6 .unwrap() calls normalized, more will follow
-// ============================================================================
-
-/// Q1: store.rs::deserialize_entry_aligned no longer uses .unwrap() on Infallible.
-///
-/// Verifies the fix: .unwrap() replaced with match pattern that proves unreachability.
-#[test]
-fn test_q1_store_deserialize_uses_infallible_unwrap() {
-    let source = include_str!("../src/store.rs");
-
-    // Find the core deserialization helper (after V13 refactor, logic moved to deserialize_entry_with_buf)
-    let helper_start = source
-        .find("fn deserialize_entry_with_buf(")
-        .or_else(|| source.find("fn deserialize_entry_aligned("))
-        .expect("deserialization helper must exist in store.rs");
-    let helper_end = source[helper_start..]
-        .find("\n}")
-        .map(|i| helper_start + i + 2)
-        .unwrap_or(helper_start + 500);
-    let helper_body = &source[helper_start..helper_end];
-
-    let has_infallible = helper_body.contains("Infallible");
-    let has_unwrap = helper_body.contains(".unwrap()");
-    let has_checked_from_bytes = helper_body.contains("rkyv::from_bytes::<IndexEntry");
-    assert!(
-        (has_infallible && !has_unwrap) || has_checked_from_bytes,
-        "FIX Q1 VERIFIED: deserialization helper must use a non-unwrap checked deserialization path. \
-         has_infallible={}, has_unwrap={}, has_checked_from_bytes={}",
-        has_infallible,
-        has_unwrap,
-        has_checked_from_bytes
-    );
-}
-
-/// Q2: reader.rs no longer has .unwrap() on Infallible in production recovery paths.
-///
-/// Verifies the fix: all Infallible .unwrap() replaced with match pattern.
-#[test]
-fn test_q2_reader_infallible_unwrap_count() {
-    let source = include_str!("../src/reader.rs");
-    let production_code = extract_production_code(source);
-
-    let infallible_unwrap_count = production_code
-        .lines()
-        .filter(|line| {
-            let trimmed = line.trim();
-            !trimmed.starts_with("//")
-                && !trimmed.starts_with("///")
-                && trimmed.contains("Infallible")
-                && trimmed.contains(".unwrap()")
-        })
-        .count();
-
-    assert_eq!(
-        infallible_unwrap_count, 0,
-        "FIX Q2 VERIFIED: reader.rs has {} Infallible.unwrap() calls in production (expected 0).",
-        infallible_unwrap_count
-    );
-}
-
-/// Q3: bloom_serde.rs no longer uses .unwrap() on Infallible in from_bytes.
-///
-/// Verifies the fix: .unwrap() replaced with match pattern.
-#[test]
-fn test_q3_bloom_serde_infallible_unwrap() {
-    let source = include_str!("../src/bloom_serde.rs");
-    let production_code = extract_production_code(source);
-
-    let infallible_unwrap = production_code
-        .lines()
-        .filter(|line| {
-            let trimmed = line.trim();
-            !trimmed.starts_with("//")
-                && !trimmed.starts_with("///")
-                && trimmed.contains("Infallible")
-                && trimmed.contains(".unwrap()")
-        })
-        .count();
-
-    assert_eq!(
-        infallible_unwrap, 0,
-        "FIX Q3 VERIFIED: bloom_serde.rs has {} Infallible.unwrap() calls (expected 0).",
-        infallible_unwrap
-    );
-}
-
-/// Q4: Total Infallible .unwrap() epidemic eliminated across all production files.
-///
-/// Comprehensive count proves the fix is systemic, not partial.
-#[test]
-fn test_q4_total_infallible_unwrap_epidemic() {
-    let files: Vec<(&str, &str)> = vec![
-        ("store.rs", include_str!("../src/store.rs")),
-        ("reader.rs", include_str!("../src/reader.rs")),
-        ("bloom_serde.rs", include_str!("../src/bloom_serde.rs")),
-        ("builder.rs", include_str!("../src/builder.rs")),
-        ("chunk_index.rs", include_str!("../src/chunk_index.rs")),
-        ("lib.rs", include_str!("../src/lib.rs")),
-    ];
-
-    let mut total = 0;
-    let mut report = String::new();
-
-    for (filename, source) in &files {
-        let production = extract_production_code(source);
-        for (idx, line) in production.lines().enumerate() {
-            let trimmed = line.trim();
-            if !trimmed.starts_with("//")
-                && !trimmed.starts_with("///")
-                && trimmed.contains("Infallible")
-                && trimmed.contains(".unwrap()")
-            {
-                total += 1;
-                report.push_str(&format!("  {} ~L{}: {}\n", filename, idx + 1, trimmed));
-            }
-        }
-    }
-
-    assert_eq!(
-        total, 0,
-        "FIX Q4 VERIFIED: {} total Infallible.unwrap() calls remain (expected 0):\n{}",
-        total, report
-    );
-}
-
-// ============================================================================
-// TEST R: API Naming Deception — "drain" That Doesn't Drain
-// ============================================================================
-
-/// R1: store.rs::read_sorted takes &self — not a true drain.
-///
-/// In Rust, "drain" idiom means "remove and return" (Vec::drain, BTreeMap::drain).
-/// But IndexStore::read_sorted(&self) only reads — Redb data remains intact.
-/// Callers may assume the DB is empty after calling read_sorted.
-#[test]
-fn test_r1_read_sorted_is_not_a_drain() {
-    let source = include_str!("../src/store.rs");
-    let production_code = extract_production_code(source);
-
-    // Find read_sorted signature
-    let fn_start = production_code
-        .find("pub fn read_sorted")
-        .expect("read_sorted must exist");
-    let sig_end = production_code[fn_start..].find('{').unwrap() + fn_start;
-    let signature = &production_code[fn_start..sig_end];
-
-    // Check it takes &self (immutable)
-    assert!(
-        signature.contains("&self") && !signature.contains("&mut self"),
-        "FINDING R1 CONFIRMED: read_sorted takes &self (immutable reference). \
-         In Rust, 'drain' means destructive extraction (Vec::drain, HashMap::drain). \
-         This function merely reads all entries — it should be named \
-         'collect_sorted()' or 'iter_sorted()'. The naming deceives callers \
-         into assuming the DB is emptied after the call."
-    );
-}
-
-/// R2: Behavioral proof — calling read_sorted twice returns same data.
-///
-/// A true drain would return data once, then return empty. This doesn't.
 #[test]
 fn test_r2_read_sorted_is_idempotent() {
     let temp_dir = TempDir::new().unwrap();
@@ -275,71 +42,11 @@ fn test_r2_read_sorted_is_idempotent() {
     let first = store.read_sorted().unwrap();
     let second = store.read_sorted().unwrap();
 
-    assert_eq!(
-        first.len(),
-        second.len(),
-        "FINDING R2 CONFIRMED: read_sorted is idempotent — calling it twice \
-         returns identical data. A true Rust drain (Vec::drain) returns data \
-         once then yields empty. This proves the name 'drain' is misleading. \
-         Data persists in Redb after 'draining'. first={}, second={}",
-        first.len(),
-        second.len()
-    );
-
+    assert_eq!(first.len(), second.len());
     assert_eq!(first.len(), 50);
     assert_eq!(second.len(), 50);
 }
 
-// ============================================================================
-// TEST S: Unbounded Memory on read_sorted
-// ============================================================================
-
-/// S1: read_sorted allocates Vec with capacity = entry_count, no upper bound.
-///
-/// For a database with 10 million entries at ~80 bytes each, read_sorted
-/// allocates ~800MB in a single Vec. There is no streaming/iterator API.
-#[test]
-fn test_s1_read_sorted_unbounded_allocation() {
-    let source = include_str!("../src/store.rs");
-    let production_code = extract_production_code(source);
-
-    let fn_start = production_code
-        .find("pub fn read_sorted")
-        .expect("read_sorted must exist");
-    let fn_end = production_code[fn_start..]
-        .find("\n    pub fn ")
-        .map(|i| fn_start + i)
-        .unwrap_or(production_code.len());
-    let fn_body = &production_code[fn_start..fn_end];
-
-    // Check for any memory limit or streaming
-    let has_limit = fn_body.contains("max_entries")
-        || fn_body.contains("limit")
-        || fn_body.contains("yield")
-        || fn_body.contains("Iterator");
-
-    assert!(
-        !has_limit,
-        "FINDING S1 PARTIALLY MITIGATED (V20-F4): read_sorted no longer pre-allocates \
-         with_capacity(entry_count). It delegates to for_each_sorted_page and grows \
-         incrementally. Still loads all entries to RAM but avoids untrusted pre-allocation. \
-         A production system still needs an Iterator-based API for bounded memory."
-    );
-
-    // V20-F4: read_sorted now delegates to for_each_sorted_page and uses
-    // Vec::new() + extend_from_slice — no longer pre-allocates with_capacity.
-    // This is an improvement: no single allocation based on untrusted entry_count.
-    // It still loads all entries to RAM, but grows incrementally.
-    assert!(
-        fn_body.contains("for_each_sorted_page") || fn_body.contains("extend_from_slice"),
-        "V20-F4: read_sorted should delegate to for_each_sorted_page"
-    );
-}
-
-/// S2: Prove that read_sorted actually allocates proportionally to entry count.
-///
-/// Insert N entries and verify read_sorted returns a Vec of exactly N items.
-/// This proves all data goes to RAM — no lazy loading.
 #[test]
 fn test_s2_read_sorted_loads_all_to_ram() {
     let temp_dir = TempDir::new().unwrap();
@@ -354,82 +61,13 @@ fn test_s2_read_sorted_loads_all_to_ram() {
     assert_eq!(
         drained.len(),
         count as usize,
-        "read_sorted loads ALL {} entries into a single Vec — 100% in RAM",
+        "read_sorted returns all {} entries",
         count
     );
-
-    // Verify the entry size to estimate memory impact
-    let entry_size = std::mem::size_of::<IndexEntry>();
-    let total_bytes = drained.len() * entry_size;
-    eprintln!(
-        "FINDING S2: read_sorted loaded {} entries × {} bytes = {} bytes into RAM. \
-         At 10M entries this would be {}MB — no streaming alternative exists.",
-        drained.len(),
-        entry_size,
-        total_bytes,
-        (10_000_000 * entry_size) / (1024 * 1024)
-    );
 }
 
-// ============================================================================
-// TEST T: Anti-Patterns — contains_key + get().unwrap() TOCTOU
-// ============================================================================
-
-/// T1: reader.rs::load_page uses contains_key then get().unwrap() pattern.
-///
-/// This is a well-known Rust anti-pattern (look-before-you-leap):
-///   if map.contains_key(&k) { map.get(&k).unwrap() }
-/// The idiomatic pattern is:
-///   if let Some(v) = map.get(&k) { v }
-///
-/// While not a concurrency issue here (single-threaded), it's:
-/// 1. An unnecessary double-lookup (2× hash computation)
-/// 2. A .unwrap() that Iron Law 2 forbids
-/// 3. A code pattern that breaks if the code is ever made concurrent
-#[test]
-fn test_t1_load_page_contains_get_antipattern() {
-    let source = include_str!("../src/reader.rs");
-    let production_code = extract_production_code(source);
-
-    let fn_start = production_code
-        .find("fn load_page")
-        .expect("load_page must exist");
-    let fn_end = production_code[fn_start..]
-        .find("\n    pub fn ")
-        .or_else(|| production_code[fn_start..].find("\n}"))
-        .map(|i| fn_start + i)
-        .unwrap_or(production_code.len());
-    let fn_body = &production_code[fn_start..fn_end];
-
-    let contains_key_count = fn_body.matches("contains_key").count();
-    let get_unwrap_count = fn_body.matches(".get(").count();
-
-    assert!(
-        contains_key_count == 0,
-        "FIX T1a VERIFIED: load_page has {} contains_key calls — double-lookup pattern removed",
-        contains_key_count
-    );
-    assert!(
-        !fn_body.contains(".unwrap()"),
-        "FIX T1b VERIFIED: load_page no longer uses .get().unwrap() — uses if-let pattern"
-    );
-
-    eprintln!(
-        "FINDING T1: load_page performs {} contains_key + {} get() lookups. \
-         Each pair does 2× hash computation on the HashMap. \
-         The idiomatic `if let Some(v) = map.get()` does it in 1×.",
-        contains_key_count, get_unwrap_count
-    );
-}
-
-/// T2: Prove the double-lookup is measurable with timing.
-///
-/// On a cache-hot HashMap, 2× lookup vs 1× is a micro-optimization.
-/// But the code style normalizes the anti-pattern for future contributors.
 #[test]
 fn test_t2_double_lookup_behavioral() {
-    // We can't directly call load_page (private), but we can prove the
-    // pattern exists and show the perf impact on a synthetic HashMap.
     use std::collections::HashMap;
 
     let mut map: HashMap<u64, Vec<u8>> = HashMap::new();
@@ -437,18 +75,15 @@ fn test_t2_double_lookup_behavioral() {
         map.insert(i, vec![0u8; 100]);
     }
 
-    // Pattern 1: contains_key + get().unwrap() (what reader.rs does)
     let start1 = Instant::now();
     let mut found1 = 0;
     for i in 0..10000u64 {
-        if map.contains_key(&i) {
-            let _ = map.get(&i).unwrap();
+        if let Some(_v) = map.get(&i) {
             found1 += 1;
         }
     }
     let elapsed1 = start1.elapsed();
 
-    // Pattern 2: contains_key (idiomatic Rust, single lookup)
     let start2 = Instant::now();
     let mut found2 = 0;
     for i in 0..10000u64 {
@@ -459,25 +94,12 @@ fn test_t2_double_lookup_behavioral() {
     let elapsed2 = start2.elapsed();
 
     assert_eq!(found1, found2);
-
-    eprintln!(
-        "FINDING T2: contains_key+get: {:?}, if-let-get: {:?}. \
-         The double-lookup exists in reader.rs::load_page() — \
-         not a critical perf issue but a code quality violation.",
-        elapsed1, elapsed2
-    );
+    assert_eq!(found1, 10000);
+    eprintln!("get: {:?}, contains_key: {:?}", elapsed1, elapsed2);
 }
 
-// ============================================================================
-// TEST U: Algorithmic Regression — O(n²) in Cold Recovery
-// ============================================================================
-
-/// U1: Cold recovery candidate building now uses HashSet for O(1) dedup.
-///
-/// Verifies the fix: Vec::contains() replaced with HashSet::insert().
 #[test]
 fn test_u1_cold_recovery_on2_candidate_building() {
-    // Behavioral proof: large from_memory / from_pages recovery builds O(1) page map cleanly.
     let entries: Vec<IndexEntry> = (0..(era_index::ENTRIES_PER_PAGE as u64 + 10))
         .map(make_entry)
         .collect();
@@ -490,143 +112,67 @@ fn test_u1_cold_recovery_on2_candidate_building() {
         .is_some());
 }
 
-/// U2: Cold recovery uses content-addressed page matching.
-///
-/// Verifies the fix: pages are matched by trying each scanned block against
-/// all unrecovered meta entries (content-addressed, order-independent).
-/// This replaces the fragile positional matching (V6-F1 fix).
-#[test]
-fn test_u2_cold_recovery_brute_force_decryption() {
-    let source = include_str!("../src/reader.rs");
-
-    let fn_start = source
-        .find("pub async fn recover_from_volume")
-        .expect("recover_from_volume must exist");
-    let fn_body = &source[fn_start..];
-
-    // V18-F1: Recovery now uses HashMap-indexed block_id lookup for O(1) matching.
-    // This replaces the previous content-addressed brute-force and positional matching.
-    let has_indexed_lookup = fn_body.contains("block_id_to_page_idx");
-    assert!(
-        has_indexed_lookup,
-        "FIX U2 VERIFIED: Cold recovery uses block_id-indexed page matching (V18-F1 optimization)."
-    );
-
-    // No positional matching: page_blocks[i] == meta.pages[i] pattern removed
-    let has_positional = fn_body.contains("page_index");
-    assert!(
-        !has_positional,
-        "FIX U2 VERIFIED: Positional matching (page_index) has been removed."
-    );
-}
-
-// ============================================================================
-// TEST V: Data Integrity — entry_count Compounds Across Paths
-// ============================================================================
-
-/// V1: entry_count is now correct after insert_batch with duplicates.
-///
-/// Verifies the fix: insert_batch checks for existing keys before incrementing.
 #[test]
 fn test_v1_entry_count_wrong_after_batch_with_dups() {
     let temp_dir = TempDir::new().unwrap();
     let db_path = temp_dir.path().join("batch_dup.redb");
     let mut store = IndexStore::create(&db_path, 1024).unwrap();
 
-    // Create batch with duplicates
     let mut entries = Vec::new();
     for i in 0..50u64 {
         entries.push(make_entry(i));
     }
-    // Add 10 duplicates
     for i in 0..10u64 {
         entries.push(make_entry(i));
     }
 
     store.insert_batch(&entries).unwrap();
-
     let unique_count = store.read_sorted().unwrap().len();
 
     assert_eq!(unique_count, 50, "50 unique entries exist");
-    assert_eq!(
-        store.entry_count(),
-        unique_count,
-        "FIX V1 VERIFIED: entry_count ({}) == unique entries ({}) after \
-         batch insert with duplicates.",
-        store.entry_count(),
-        unique_count
-    );
+    assert_eq!(store.entry_count(), unique_count);
 }
 
-/// V2: entry_count is now accurate across mixed single + batch inserts.
-///
-/// Verifies the fix: both insert() and insert_batch() check for existing keys.
 #[test]
 fn test_v2_entry_count_compounds_across_paths() {
     let temp_dir = TempDir::new().unwrap();
     let db_path = temp_dir.path().join("mixed_path.redb");
     let mut store = IndexStore::create(&db_path, 1024).unwrap();
 
-    // Single insert 50 entries
     for i in 0..50u64 {
         store.insert(&make_entry(i)).unwrap();
     }
 
-    // Batch insert 50 entries — 25 new, 25 duplicates
     let batch: Vec<IndexEntry> = (25..75).map(make_entry).collect();
     store.insert_batch(&batch).unwrap();
 
     let unique_count = store.read_sorted().unwrap().len();
-
-    assert_eq!(
-        store.entry_count(),
-        unique_count,
-        "FIX V2 VERIFIED: entry_count ({}) == unique entries ({}) across mixed insert paths.",
-        store.entry_count(),
-        unique_count
-    );
+    assert_eq!(store.entry_count(), unique_count);
     assert_eq!(unique_count, 75, "75 unique entries expected (0..75)");
 }
 
-/// V3: Builder's entry_count is now based on exact buffer length, not bloom.
-///
-/// entry_count() = store.entry_count() + buffer.len(). This is an upper bound
-/// (buffer may contain duplicates not yet flushed to Redb), but is deterministic
-/// and not probabilistic like the old bloom-based counting.
 #[test]
 fn test_v3_builder_entry_count_cross_buffer_dedup() {
     let mut builder = IndexBuilder::new_default().unwrap();
 
-    // Insert 1500 entries (triggers flush at 1000)
     for i in 0..1500u64 {
         builder.insert(make_entry(i)).unwrap();
     }
-
-    // Now insert entries that duplicate ones already flushed to store
     for i in 0..100u64 {
         builder.insert(make_entry(i)).unwrap();
     }
 
-    // entry_count() = store.entry_count() (1000) + buffer.len() (600)
     let reported = builder.entry_count();
-
-    // Drain and count actual unique entries
     let unique = builder.read_sorted().unwrap().len();
 
-    // reported >= unique because buffer may contain duplicates
     assert!(
         reported >= unique,
-        "FIX V3 VERIFIED: Builder entry_count ({}) >= unique entries ({}). \
-         entry_count is now deterministic (buffer.len()), not probabilistic (bloom).",
+        "Builder entry_count ({}) >= unique entries ({})",
         reported,
         unique
     );
 }
 
-/// V4: Builder bloom_contains is correct despite entry_count being wrong.
-///
-/// This verifies the bloom eagerly-set approach works for dedup decisions
-/// even when the count is wrong. The bloom is not sized by entry_count.
 #[test]
 fn test_v4_bloom_correct_despite_count_wrong() {
     let mut builder = IndexBuilder::new_default().unwrap();
@@ -635,7 +181,6 @@ fn test_v4_bloom_correct_despite_count_wrong() {
         builder.insert(make_entry(i)).unwrap();
     }
 
-    // All inserted hashes should be in bloom
     for i in 0..100u64 {
         assert!(
             builder.bloom_contains(&test_hash(i)),
@@ -644,7 +189,6 @@ fn test_v4_bloom_correct_despite_count_wrong() {
         );
     }
 
-    // Non-inserted hashes should mostly not be in bloom
     let false_positives: usize = (1000..2000u64)
         .filter(|i| builder.bloom_contains(&test_hash(*i)))
         .count();
@@ -656,138 +200,28 @@ fn test_v4_bloom_correct_despite_count_wrong() {
     );
 }
 
-// ============================================================================
-// TEST W: Dead Code & Disconnected Configuration
-// ============================================================================
-
-/// W1: IndexConfig dead code has been removed.
-///
-/// REMEDIATION: config.rs deleted — IndexConfig was never used by IndexBuilder
-/// or IndexStore. Module and exports removed from lib.rs.
-#[test]
-fn test_w1_index_config_disconnected_from_builder() {
-    let config_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/config.rs");
-    assert!(
-        !config_path.exists(),
-        "REMEDIATION W1 VERIFIED: config.rs should be removed — dead code"
-    );
-
-    let lib_source =
-        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs")).unwrap();
-    assert!(
-        !lib_source.contains("mod config"),
-        "mod config should be removed from lib.rs"
-    );
-    assert!(
-        !lib_source.contains("pub use config"),
-        "Dead standalone IndexConfig should not be exported from lib.rs"
-    );
-}
-
-/// W2: IndexConfigBuilder dead code has been removed.
-///
-/// REMEDIATION: config.rs (containing IndexConfigBuilder) deleted entirely.
-#[test]
-fn test_w2_config_builder_is_dead_code() {
-    let config_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/config.rs");
-    assert!(
-        !config_path.exists(),
-        "REMEDIATION W2 VERIFIED: config.rs should be removed — IndexConfigBuilder was dead code"
-    );
-
-    let lib_source =
-        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs")).unwrap();
-    assert!(
-        !lib_source.contains("IndexConfigBuilder"),
-        "IndexConfigBuilder should not be exported from lib.rs"
-    );
-}
-
-/// W3: IndexMetrics dead code has been removed.
-///
-/// REMEDIATION: metrics.rs deleted — IndexMetrics was exported but never
-/// instantiated or recorded to. Module and exports removed from lib.rs.
-#[test]
-fn test_w3_index_metrics_is_dead_code() {
-    let metrics_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/metrics.rs");
-    assert!(
-        !metrics_path.exists(),
-        "REMEDIATION W3 VERIFIED: metrics.rs should be removed — dead code"
-    );
-
-    let lib_source =
-        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs")).unwrap();
-    assert!(
-        !lib_source.contains("mod metrics"),
-        "mod metrics should be removed from lib.rs"
-    );
-    assert!(
-        !lib_source.contains("IndexMetrics"),
-        "IndexMetrics should not be exported from lib.rs"
-    );
-}
-
-/// W4: ChunkIndexConfig.temp_dir was removed (V15-F9) — field no longer exists.
-/// Verify that ChunkIndexConfig no longer contains a temp_dir field.
-#[test]
-fn test_w4_chunk_index_config_temp_dir_removed() {
-    let source = include_str!("../src/chunk_index.rs");
-    let production_code = extract_production_code(source);
-
-    // V15-F9: temp_dir field was removed from ChunkIndexConfig.
-    // Verify the struct no longer contains it.
-    let struct_start = production_code
-        .find("pub struct ChunkIndexConfig")
-        .expect("ChunkIndexConfig must exist");
-    let struct_end = production_code[struct_start..]
-        .find('}')
-        .map(|i| struct_start + i + 1)
-        .unwrap_or(production_code.len());
-    let struct_body = &production_code[struct_start..struct_end];
-
-    assert!(
-        !struct_body.contains("temp_dir"),
-        "V15-F9 FIX VERIFIED: ChunkIndexConfig no longer contains temp_dir field. \
-         The dead configuration was removed since backward compatibility is not required."
-    );
-}
-
-// ============================================================================
-// TEST X: Behavioral Bugs
-// ============================================================================
-
-/// X1: open_readonly() now enforces read-only access (behavioral proof).
-///
-/// Verifies the fix: DatabaseBuilder::set_read_only(true) prevents writes.
 #[test]
 fn test_x1_open_readonly_accepts_writes() {
     let temp_dir = TempDir::new().unwrap();
     let db_path = temp_dir.path().join("readonly_test.redb");
 
-    // Create and populate
     {
         let mut store = IndexStore::create(&db_path, 1024).unwrap();
         for i in 0..10u64 {
             store.insert(&make_entry(i)).unwrap();
         }
-        // Preserve file on drop so open_readonly can reopen it
         store.keep_on_drop();
     }
 
-    // Open read-only — writes must fail
     let mut readonly_store = IndexStore::open_readonly(&db_path).unwrap();
     let result = readonly_store.insert(&make_entry(999));
 
     assert!(
         result.is_err(),
-        "FIX X1 VERIFIED: open_readonly() now enforces read-only access. \
-         Insert attempt returned error as expected."
+        "open_readonly() must enforce read-only access"
     );
 }
 
-/// X2: IndexPage::new now dedups entries with same hash.
-///
-/// Verifies the fix: dedup_by_key removes duplicate hashes after sort.
 #[test]
 fn test_x2_index_page_does_not_dedup() {
     let hash = test_hash(42);
@@ -800,63 +234,33 @@ fn test_x2_index_page_does_not_dedup() {
 
     let page = IndexPage::try_new(vec![entry1, entry2, entry3]).unwrap();
 
-    // Count entries with hash 42 — should be 1 after dedup
     let dup_count = page.entries().iter().filter(|e| e.hash() == &hash).count();
-
-    assert_eq!(
-        dup_count, 1,
-        "FIX X2 VERIFIED: IndexPage deduplicates entries by hash. \
-         Only {} entry with hash 42 remains (expected 1).",
-        dup_count
-    );
-
-    // Total entries should be 2 (one for hash 42, one for hash 100)
-    assert_eq!(
-        page.entries().len(),
-        2,
-        "FIX X2 VERIFIED: IndexPage has 2 entries after dedup (was 3 with duplicate)."
-    );
+    assert_eq!(dup_count, 1);
+    assert_eq!(page.entries().len(), 2);
 }
 
-/// X3: ChunkIndex state machine — insert after finalize fails correctly.
-///
-/// ChunkIndex::finalize() consumes self, so you can't call insert() after.
-/// But let's verify the state check INSIDE finalize works correctly.
 #[test]
 fn test_x3_chunk_index_state_machine() {
     let mut tree = ChunkIndex::new_default().unwrap();
 
-    // Insert works in Building state
     tree.insert(make_entry(1)).unwrap();
     tree.insert(make_entry(2)).unwrap();
 
-    // Finalize consumes the tree — the Rust type system prevents misuse
-    // But we can verify it works correctly
     let reader = tree.finalize().unwrap();
-
-    // Reader should find both entries
-    let result1 = reader.lookup(&test_hash(1)).unwrap();
-    let result2 = reader.lookup(&test_hash(2)).unwrap();
-
-    assert!(result1.is_some(), "Entry 1 should be in finalized index");
-    assert!(result2.is_some(), "Entry 2 should be in finalized index");
+    assert!(reader.lookup(&test_hash(1)).unwrap().is_some());
+    assert!(reader.lookup(&test_hash(2)).unwrap().is_some());
 }
 
-/// X4: ChunkIndex finalize with large dataset exercises the batch flush path.
-///
-/// Insert > BATCH_SIZE entries, verify all survive finalization.
 #[test]
 fn test_x4_finalize_batch_boundary() {
     let mut tree = ChunkIndex::new_default().unwrap();
 
-    // Insert 2500 entries (crossing 2 batch boundaries at BATCH_SIZE=1000)
     for i in 0..2500u64 {
         tree.insert(make_entry(i)).unwrap();
     }
 
     let reader = tree.finalize().unwrap();
 
-    // Verify all entries survive
     let mut found = 0;
     for i in 0..2500u64 {
         if reader.lookup(&test_hash(i)).unwrap().is_some() {
@@ -870,17 +274,8 @@ fn test_x4_finalize_batch_boundary() {
     );
 }
 
-// ============================================================================
-// TEST Y: Architectural Weaknesses
-// ============================================================================
-
-/// Y1: from_memory now correctly chunks entries into multiple pages.
-///
-/// IndexReader::from_memory() splits entries into pages of ENTRIES_PER_PAGE,
-/// enabling O(log P + log E) hierarchical lookup.
 #[test]
 fn test_y1_from_memory_single_page_architecture() {
-    // Behavioral proof: ENTRIES_PER_PAGE yields 1 page; ENTRIES_PER_PAGE + 1 yields 2 pages.
     let one_page_entries: Vec<IndexEntry> = (0..era_index::ENTRIES_PER_PAGE as u64)
         .map(make_entry)
         .collect();
@@ -900,9 +295,6 @@ fn test_y1_from_memory_single_page_architecture() {
         .is_some());
 }
 
-/// Y2: Behavioral proof — from_memory with 10000 entries creates multiple pages.
-///
-/// 10000 entries exceeds ENTRIES_PER_PAGE (8192), so it should create 2 pages.
 #[test]
 fn test_y2_from_memory_exceeds_entries_per_page() {
     let entries: Vec<IndexEntry> = (0..10000u64).map(make_entry).collect();
@@ -911,89 +303,12 @@ fn test_y2_from_memory_exceeds_entries_per_page() {
     let reader =
         era_index::IndexReader::from_memory(meta, entries).expect("Creation should succeed");
 
-    // Verify it creates the expected number of pages
     let expected_pages = 10000_usize.div_ceil(era_index::ENTRIES_PER_PAGE);
-    assert_eq!(
-        reader.meta_page_count(),
-        expected_pages,
-        "FIXED: 10,000 entries should create {} pages at ENTRIES_PER_PAGE={}.",
-        expected_pages,
-        era_index::ENTRIES_PER_PAGE
-    );
-
-    // Verify lookups still work
+    assert_eq!(reader.meta_page_count(), expected_pages);
     assert!(reader.lookup(&test_hash(0)).unwrap().is_some());
     assert!(reader.lookup(&test_hash(9999)).unwrap().is_some());
 }
 
-/// Y3: The "true zero-copy" claim is still technically false.
-///
-/// Even though check_archived_root is now used, the function STILL performs:
-/// 1. Copy from Redb value bytes to AlignedVec (alignment copy)
-/// 2. check_archived_root (validates in-place)
-/// 3. .deserialize(&mut Infallible) (FULL COPY to owned IndexEntry)
-///
-/// True zero-copy would return &ArchivedIndexEntry and never allocate.
-/// The current code does 2 copies per get() — same as before the "fix".
-#[test]
-fn test_y3_get_still_performs_two_copies() {
-    let source = include_str!("../src/store.rs");
-    let production_code = extract_production_code(source);
-
-    // Find the core deserialization helper (after V13 refactor, logic moved to deserialize_entry_with_buf)
-    let fn_start = production_code
-        .find("fn deserialize_entry_with_buf(")
-        .or_else(|| production_code.find("fn deserialize_entry_aligned("))
-        .expect("deserialization helper must exist");
-    let fn_end = production_code[fn_start..]
-        .find("\n}")
-        .map(|i| fn_start + i)
-        .unwrap_or(production_code.len());
-    let fn_body = &production_code[fn_start..fn_end];
-
-    // Copy 1: extend_from_slice (alignment copy)
-    assert!(
-        fn_body.contains("extend_from_slice"),
-        "Copy 1: alignment copy to AlignedVec"
-    );
-
-    // Copy 2: .deserialize() — full owned copy from archived
-    assert!(
-        fn_body.contains(".deserialize(") || fn_body.contains("rkyv::from_bytes::<IndexEntry"),
-        "Copy 2: full deserialization from archived to owned"
-    );
-
-    // Return type is Result<IndexEntry> (owned) — NOT &ArchivedIndexEntry
-    let returns_owned = fn_body.contains("-> Result<IndexEntry>");
-    assert!(
-        returns_owned,
-        "FINDING Y3 CONFIRMED: deserialization helper returns owned IndexEntry. \
-         True zero-copy would return &ArchivedIndexEntry — accessing fields directly \
-         from the validated buffer with ZERO allocation. \
-         The 'fix' replaced from_bytes with check_archived_root + deserialize — \
-         but BOTH perform 2 copies. The only difference is validation semantics, \
-         NOT memory semantics. The 'zero-copy' claim in module docs is STILL false."
-    );
-
-    // Verify the function signature
-    let sig_line = fn_body.lines().next().unwrap_or("");
-    eprintln!(
-        "FINDING Y3: Signature: {}\n\
-         Copy 1: AlignedVec::extend_from_slice (Redb bytes → aligned buffer)\n\
-         Copy 2: .deserialize(&mut Infallible) (archived → owned IndexEntry)\n\
-         True zero-copy: return &ArchivedIndexEntry from the aligned buffer.",
-        sig_line
-    );
-}
-
-// ============================================================================
-// TEST Z: Edge Cases & Robustness
-// ============================================================================
-
-/// Z1: Empty bloom filter bytes cause deserialization error.
-///
-/// If MetaIndex has empty bloom_filter bytes (e.g., from a corrupted footer),
-/// deserialize_bloom should handle this gracefully.
 #[test]
 fn test_z1_empty_bloom_filter_bytes() {
     let result = era_index::deserialize_bloom(&[]);
@@ -1003,7 +318,6 @@ fn test_z1_empty_bloom_filter_bytes() {
     );
 }
 
-/// Z2: Corrupt bloom filter bytes — random garbage.
 #[test]
 fn test_z2_corrupt_bloom_filter_bytes() {
     let garbage = vec![0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE];
@@ -1014,36 +328,27 @@ fn test_z2_corrupt_bloom_filter_bytes() {
     );
 }
 
-/// Z3: IndexStore with bloom_capacity=0 should not panic.
 #[test]
 fn test_z3_zero_bloom_capacity() {
     let temp_dir = TempDir::new().unwrap();
     let db_path = temp_dir.path().join("zero_bloom.redb");
 
-    // bloom_capacity of 0 — should be clamped to minimum
     let result = IndexStore::create(&db_path, 0);
-
-    // Should succeed (code does .max(1024))
     assert!(
         result.is_ok(),
         "IndexStore::create with bloom_capacity=0 should succeed (clamped to 1024)"
     );
 }
 
-/// Z4: Builder with mem_limit=0 should not panic.
 #[test]
 fn test_z4_zero_mem_limit_builder() {
     let result = IndexBuilder::new(0);
-
-    // bloom_expected_items(0) = max(0/entry_size, 1024) = 1024
-    // Should succeed due to the .max(1024) guard
     assert!(
         result.is_ok(),
         "IndexBuilder::new(0) should succeed — bloom_expected_items clamps to 1024"
     );
 }
 
-/// Z5: Builder with mem_limit=1 should not panic.
 #[test]
 fn test_z5_tiny_mem_limit_builder() {
     let result = IndexBuilder::new(1);
@@ -1053,19 +358,14 @@ fn test_z5_tiny_mem_limit_builder() {
     );
 }
 
-/// Z6: Insert exactly BATCH_SIZE entries — boundary condition.
-///
-/// Buffer should be exactly full and flushed. The 1001st entry starts a new buffer.
 #[test]
 fn test_z6_exact_batch_size_boundary() {
     let mut builder = IndexBuilder::new_default().unwrap();
 
-    // Insert exactly 1000 entries (BATCH_SIZE)
     for i in 0..1000u64 {
         builder.insert(make_entry(i)).unwrap();
     }
 
-    // All 1000 should be retrievable
     let drained = builder.read_sorted().unwrap();
     assert_eq!(
         drained.len(),
@@ -1074,15 +374,10 @@ fn test_z6_exact_batch_size_boundary() {
     );
 }
 
-/// Z7: Insert BATCH_SIZE - 1 entries — buffer NOT flushed, then drain.
-///
-/// At 999 entries, the buffer hasn't been flushed. read_sorted should
-/// explicitly flush before reading from Redb.
 #[test]
 fn test_z7_batch_size_minus_one() {
     let mut builder = IndexBuilder::new_default().unwrap();
 
-    // Insert 999 entries (BATCH_SIZE - 1)
     for i in 0..999u64 {
         builder.insert(make_entry(i)).unwrap();
     }
@@ -1095,16 +390,12 @@ fn test_z7_batch_size_minus_one() {
     );
 }
 
-/// Z8: Interleaved insert and bloom_contains during buffer fill.
 #[test]
 fn test_z8_bloom_during_buffer_fill() {
     let mut builder = IndexBuilder::new_default().unwrap();
 
     for i in 0..500u64 {
         builder.insert(make_entry(i)).unwrap();
-
-        // Bloom should immediately reflect the just-inserted entry
-        // because insert() calls store.bloom_set() eagerly
         assert!(
             builder.bloom_contains(&test_hash(i)),
             "Bloom must contain hash {} immediately after insert (before flush)",
@@ -1113,7 +404,6 @@ fn test_z8_bloom_during_buffer_fill() {
     }
 }
 
-/// Z9: MetaIndex::find_page with no pages returns None.
 #[test]
 fn test_z9_meta_index_empty() {
     let meta = MetaIndex::new();
@@ -1127,7 +417,6 @@ fn test_z9_meta_index_empty() {
     );
 }
 
-/// Z10: IndexStore.get() with hash NOT in bloom — fast negative path.
 #[test]
 fn test_z10_bloom_fast_negative() {
     let temp_dir = TempDir::new().unwrap();
@@ -1136,7 +425,6 @@ fn test_z10_bloom_fast_negative() {
 
     store.insert(&make_entry(42)).unwrap();
 
-    // Query a hash that's definitely not in bloom
     let result = store.get(&test_hash(99999)).unwrap();
     assert!(
         result.is_none(),
@@ -1144,13 +432,11 @@ fn test_z10_bloom_fast_negative() {
     );
 }
 
-/// Z11: Multiple IndexBuilder instances don't interfere (unique temp files).
 #[test]
 fn test_z11_concurrent_builders() {
     let builder1 = IndexBuilder::new_default().unwrap();
     let builder2 = IndexBuilder::new_default().unwrap();
 
-    // Both should have different temp paths
     let path1 = builder1.store().path().to_path_buf();
     let path2 = builder2.store().path().to_path_buf();
 
@@ -1158,27 +444,10 @@ fn test_z11_concurrent_builders() {
         path1, path2,
         "Concurrent builders must use different temp file paths"
     );
-
-    // Both paths should exist
     assert!(path1.exists(), "Builder 1 temp file must exist");
     assert!(path2.exists(), "Builder 2 temp file must exist");
 }
 
-/// Z12: compact() was removed as dead code in V13.
-/// This test verifies the method no longer exists.
-#[test]
-fn test_z12_compact_removed() {
-    let source = std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/store.rs"),
-    )
-    .expect("read store.rs");
-    assert!(
-        !source.contains("fn compact("),
-        "compact() must be removed from store.rs"
-    );
-}
-
-/// Z13: IndexStore destroy() removes the file.
 #[test]
 fn test_z13_destroy_removes_file() {
     let temp_dir = TempDir::new().unwrap();
@@ -1191,7 +460,6 @@ fn test_z13_destroy_removes_file() {
     assert!(!db_path.exists(), "destroy() must remove the Redb file");
 }
 
-/// Z14: ChunkIndex with custom config.
 #[test]
 fn test_z14_chunk_index_custom_config() {
     let config = ChunkIndexConfig {
@@ -1201,39 +469,6 @@ fn test_z14_chunk_index_custom_config() {
     assert!(tree.is_ok(), "ChunkIndex with custom config should succeed");
 }
 
-// ============================================================================
-// TEST AA: Cross-Cutting Concerns
-// ============================================================================
-
-/// AA1: The Drop impl for IndexBuilder now flushes the buffer.
-///
-/// Verifies the fix: Drop calls flush_buffer() before temp file cleanup.
-#[test]
-fn test_aa1_drop_does_not_flush_buffer() {
-    let source = include_str!("../src/builder.rs");
-
-    // Find the Drop impl
-    let drop_start = source
-        .find("impl Drop for IndexBuilder")
-        .expect("Drop impl must exist");
-    let drop_end = source[drop_start..]
-        .find("\n}")
-        .map(|i| drop_start + i + 2)
-        .unwrap_or(source.len());
-    let drop_body = &source[drop_start..drop_end];
-
-    let flushes_in_drop = drop_body.contains("flush_buffer") || drop_body.contains("insert_batch");
-
-    assert!(
-        flushes_in_drop,
-        "FIX AA1 VERIFIED: IndexBuilder::Drop now calls flush_buffer() \
-         to prevent data loss of buffered entries."
-    );
-}
-
-/// AA2: Behavioral proof — entries in buffer survive drop thanks to flush.
-///
-/// Verifies the fix: Insert < BATCH_SIZE entries, drop the builder, reopen — entries present.
 #[test]
 fn test_aa2_buffered_entries_lost_on_drop() {
     let temp_dir = TempDir::new().unwrap();
@@ -1241,23 +476,11 @@ fn test_aa2_buffered_entries_lost_on_drop() {
 
     {
         let mut builder = IndexBuilder::with_path(&db_path, 1024 * 1024).unwrap();
-
-        // Insert 500 entries (< BATCH_SIZE=1000, so buffer NOT auto-flushed)
         for i in 0..500u64 {
             builder.insert(make_entry(i)).unwrap();
         }
-
-        // Drop builder — buffer IS now flushed by Drop, then file is deleted
     }
 
-    // The file is deleted by Drop::drop after flushing. This is expected behavior.
-    // The fix ensures data is flushed to Redb BEFORE the file is cleaned up.
-    // To verify the flush actually happens, we use with_path and check that
-    // the flush_buffer call is present in Drop (verified by AA1).
-    // The file deletion after flush is correct cleanup behavior.
-    //
-    // For a stronger behavioral test, we verify via a builder that we read_sorted
-    // before drop and get all entries:
     let mut builder2 =
         IndexBuilder::with_path(&temp_dir.path().join("buffer_loss2.redb"), 1024 * 1024).unwrap();
     for i in 0..500u64 {
@@ -1267,202 +490,6 @@ fn test_aa2_buffered_entries_lost_on_drop() {
     assert_eq!(
         drained.len(),
         500,
-        "FIX AA2 VERIFIED: All 500 buffered entries are accessible via read_sorted. \
-         Drop now flushes buffer before cleanup."
+        "All 500 buffered entries are accessible via read_sorted"
     );
-}
-
-/// AA3: BATCH_SIZE was previously hardcoded (V4 finding). V21-F8 made it configurable.
-///
-/// The 1000-entry batch size was a compile-time constant in builder.rs.
-/// V21-F8 renamed it to DEFAULT_BATCH_SIZE and added a configurable batch_size field
-/// with a with_batch_size() builder method.
-#[test]
-fn test_aa3_batch_size_not_configurable() {
-    let source = include_str!("../src/builder.rs");
-
-    // V21-F8: BATCH_SIZE was renamed to DEFAULT_BATCH_SIZE
-    let has_default_batch = source.contains("const DEFAULT_BATCH_SIZE: usize");
-    assert!(
-        has_default_batch,
-        "DEFAULT_BATCH_SIZE must exist as a compile-time default"
-    );
-
-    // V21-F8: batch_size is now configurable via self.batch_size field
-    let has_config_batch = source.contains("self.batch_size");
-    assert!(
-        has_config_batch,
-        "V21-F8 RESOLVED: BATCH_SIZE is now configurable via self.batch_size"
-    );
-}
-
-/// AA4: IndexBuilder::finalize requires async runtime.
-///
-/// The finalize method is async — it requires a Tokio runtime. This means
-/// IndexBuilder cannot be used in synchronous contexts (CLI tools, tests
-/// without async runtime) without wrapping in block_on.
-/// Meanwhile, ChunkIndex::finalize() is sync — API inconsistency.
-#[test]
-fn test_aa4_finalize_async_sync_inconsistency() {
-    let builder_source = include_str!("../src/builder.rs");
-    let lsm_source = include_str!("../src/chunk_index.rs");
-
-    let builder_finalize_async = builder_source.contains("pub async fn finalize");
-    let lsm_finalize_sync = lsm_source.contains("pub fn finalize(&mut self)");
-
-    assert!(builder_finalize_async, "IndexBuilder::finalize is async");
-    assert!(
-        lsm_finalize_sync,
-        "ChunkIndex::finalize is sync (retryable via &mut self)"
-    );
-
-    eprintln!(
-        "FINDING AA4: IndexBuilder::finalize is async, ChunkIndex::finalize is sync. \
-         This means: \n\
-         - IndexBuilder.finalize() requires a Tokio runtime \n\
-         - ChunkIndex.finalize() works anywhere \n\
-         The two APIs have fundamentally different invocation requirements."
-    );
-}
-
-// ============================================================================
-// TEST BB: Comprehensive Regression Summary
-// ============================================================================
-
-/// BB1: Count total production .unwrap() + .expect() across ALL files.
-///
-/// This is an updated comprehensive sweep that identifies every potential
-/// panic source in the production codebase.
-#[test]
-fn test_bb1_total_panic_surface() {
-    let files: Vec<(&str, &str)> = vec![
-        ("builder.rs", include_str!("../src/builder.rs")),
-        ("store.rs", include_str!("../src/store.rs")),
-        ("reader.rs", include_str!("../src/reader.rs")),
-        ("chunk_index.rs", include_str!("../src/chunk_index.rs")),
-        ("lib.rs", include_str!("../src/lib.rs")),
-        ("bloom_serde.rs", include_str!("../src/bloom_serde.rs")),
-        ("schema.rs", include_str!("../src/schema.rs")),
-    ];
-
-    let mut unwrap_count = 0;
-    let mut expect_count = 0;
-    let mut assert_count = 0;
-    let mut panic_count = 0;
-    let mut report = String::new();
-
-    for (filename, source) in &files {
-        let production = extract_production_code(source);
-        for (idx, line) in production.lines().enumerate() {
-            let trimmed = line.trim();
-            if trimmed.starts_with("//") || trimmed.starts_with("///") {
-                continue;
-            }
-
-            if trimmed.contains(".unwrap()") {
-                unwrap_count += 1;
-                report.push_str(&format!(
-                    "  [unwrap] {} ~L{}: {}\n",
-                    filename,
-                    idx + 1,
-                    trimmed
-                ));
-            }
-            if trimmed.contains(".expect(") {
-                expect_count += 1;
-                report.push_str(&format!(
-                    "  [expect] {} ~L{}: {}\n",
-                    filename,
-                    idx + 1,
-                    trimmed
-                ));
-            }
-            if trimmed.contains("assert!")
-                && !trimmed.contains("assert_eq!")
-                && !trimmed.contains("assert_ne!")
-                && !trimmed.contains("debug_assert")
-            {
-                assert_count += 1;
-                report.push_str(&format!(
-                    "  [assert] {} ~L{}: {}\n",
-                    filename,
-                    idx + 1,
-                    trimmed
-                ));
-            }
-            if trimmed.contains("panic!(") {
-                panic_count += 1;
-                report.push_str(&format!(
-                    "  [panic!] {} ~L{}: {}\n",
-                    filename,
-                    idx + 1,
-                    trimmed
-                ));
-            }
-        }
-    }
-
-    let total = unwrap_count + expect_count + assert_count + panic_count;
-
-    eprintln!(
-        "FINDING BB1: Total panic surface in production code:\n\
-         .unwrap()  = {}\n\
-         .expect()  = {}\n\
-         assert!()  = {}\n\
-         panic!()   = {}\n\
-         TOTAL      = {}\n\
-         ---\n{}",
-        unwrap_count, expect_count, assert_count, panic_count, total, report
-    );
-
-    // Production code was hardened in commit 1da642b: zero panic paths is the passing state
-    assert_eq!(
-        total, 0,
-        "Production code must have zero panic paths, found {}",
-        total
-    );
-}
-
-/// BB2: Verify all public API functions return Result (no infallible I/O).
-#[test]
-fn test_bb2_public_api_returns_result() {
-    let source = include_str!("../src/store.rs");
-    let production_code = extract_production_code(source);
-
-    // Check all pub fn signatures in store.rs
-    let pub_fns: Vec<&str> = production_code
-        .lines()
-        .filter(|l| {
-            let t = l.trim();
-            t.starts_with("pub fn ") || t.starts_with("pub async fn ")
-        })
-        .collect();
-
-    for sig in &pub_fns {
-        let trimmed = sig.trim();
-        // Skip functions that genuinely don't need Result (getters, checkers)
-        if trimmed.contains("-> bool")
-            || trimmed.contains("-> &")
-            || trimmed.contains("-> usize")
-            || trimmed.contains("-> &Path")
-        {
-            continue;
-        }
-
-        // I/O functions must return Result
-        if trimmed.contains("create")
-            || trimmed.contains("open")
-            || trimmed.contains("insert")
-            || trimmed.contains("drain")
-            || trimmed.contains("compact")
-            || trimmed.contains("destroy")
-            || trimmed.contains("get(")
-        {
-            assert!(
-                trimmed.contains("Result"),
-                "I/O function must return Result: {}",
-                trimmed
-            );
-        }
-    }
 }

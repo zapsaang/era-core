@@ -968,22 +968,27 @@ fn v9_f23a_concurrent_lookups() {
     }
     let reader = tree.finalize().unwrap();
 
-    // Spawn multiple threads doing lookups
     let handles: Vec<_> = (0..8)
         .map(|thread_id| {
             let r = reader.clone();
             std::thread::spawn(move || {
+                let mut hits = 0usize;
                 for i in 0..1000u64 {
                     let hash = test_hash(thread_id * 1000 + i);
-                    let _ = r.lookup(&hash);
+                    if r.lookup(&hash).unwrap().is_some() {
+                        hits += 1;
+                    }
                 }
+                hits
             })
         })
         .collect();
 
-    for h in handles {
-        h.join().expect("V9-F23a: Thread should not panic");
-    }
+    let total_hits: usize = handles
+        .into_iter()
+        .map(|h| h.join().expect("V9-F23a: Thread should not panic"))
+        .sum();
+    assert_eq!(total_hits, 8_000);
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -1099,9 +1104,13 @@ fn v9_f26b_discard_idempotent() {
     let db_path = temp.path().join("discard_idem.redb");
 
     let mut store = era_index::IndexStore::create(&db_path, 1024).unwrap();
+    assert!(db_path.exists());
     store.discard().unwrap();
-    // Second discard should not panic
+    assert!(!db_path.exists());
+    // Second discard is idempotent and discarded store rejects further inserts.
     store.discard().unwrap();
+    assert!(!db_path.exists());
+    assert!(store.insert(&make_entry(1)).is_err());
 }
 
 // ═══════════════════════════════════════════════════════════════════════
