@@ -55,17 +55,36 @@ pub struct ChunkRef {
     pub packed_info: Option<PackedChunkInfo>,
 }
 
-impl From<&ChunkRef> for ProtoChunkRef {
-    fn from(c: &ChunkRef) -> Self {
-        Self {
+impl TryFrom<&ChunkRef> for ProtoChunkRef {
+    type Error = era_common::EraError;
+
+    fn try_from(c: &ChunkRef) -> Result<Self, Self::Error> {
+        let packed_info = match &c.packed_info {
+            Some(p) => {
+                let file_index = u32::try_from(p.file_index).map_err(|_| {
+                    era_common::EraError::InvalidFormat("packed file_index exceeds u32".into())
+                })?;
+                let total_files = u32::try_from(p.total_files).map_err(|_| {
+                    era_common::EraError::InvalidFormat("packed total_files exceeds u32".into())
+                })?;
+                if total_files == 0 || file_index >= total_files {
+                    return Err(era_common::EraError::InvalidFormat(format!(
+                        "invalid packed_info: file_index {file_index} >= total_files {total_files}"
+                    )));
+                }
+                Some(ProtoPackedChunkInfo {
+                    file_index,
+                    total_files,
+                })
+            }
+            None => None,
+        };
+        Ok(Self {
             hash: Some(c.hash.into()),
             offset: c.offset,
             length: c.length,
-            packed_info: c.packed_info.as_ref().map(|p| ProtoPackedChunkInfo {
-                file_index: p.file_index as u32,
-                total_files: p.total_files as u32,
-            }),
-        }
+            packed_info,
+        })
     }
 }
 
@@ -73,6 +92,21 @@ impl TryFrom<ProtoChunkRef> for ChunkRef {
     type Error = era_common::EraError;
 
     fn try_from(p: ProtoChunkRef) -> Result<Self, Self::Error> {
+        let packed_info = match p.packed_info {
+            Some(i) => {
+                if i.total_files == 0 || i.file_index >= i.total_files {
+                    return Err(era_common::EraError::Deserialization(format!(
+                        "invalid packed_info: file_index {} >= total_files {}",
+                        i.file_index, i.total_files
+                    )));
+                }
+                Some(PackedChunkInfo {
+                    file_index: i.file_index as usize,
+                    total_files: i.total_files as usize,
+                })
+            }
+            None => None,
+        };
         Ok(Self {
             hash: p
                 .hash
@@ -80,10 +114,7 @@ impl TryFrom<ProtoChunkRef> for ChunkRef {
                 .try_into()?,
             offset: p.offset,
             length: p.length,
-            packed_info: p.packed_info.map(|i| PackedChunkInfo {
-                file_index: i.file_index as usize,
-                total_files: i.total_files as usize,
-            }),
+            packed_info,
         })
     }
 }
@@ -174,6 +205,15 @@ impl FileEntry {
         path: &std::path::Path,
         relative_to: &std::path::Path,
     ) -> std::io::Result<Self> {
+        Self::from_path_with_meta(path, relative_to).map(|(entry, _)| entry)
+    }
+
+    /// Create a file entry from `path` relative to `relative_to`, returning the captured
+    /// `symlink_metadata` so callers can pin subsequent metadata reads to the same inode.
+    pub(crate) fn from_path_with_meta(
+        path: &std::path::Path,
+        relative_to: &std::path::Path,
+    ) -> std::io::Result<(Self, std::fs::Metadata)> {
         let metadata = std::fs::symlink_metadata(path)?;
         let rel = path.strip_prefix(relative_to).map_err(|_| {
             std::io::Error::new(
@@ -211,6 +251,29 @@ impl FileEntry {
             rel.to_path_buf()
         };
 
+        if relative_path.as_os_str().is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("relative archive path cannot be empty: {}", path.display()),
+            ));
+        }
+        for comp in relative_path.components() {
+            if matches!(
+                comp,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            ) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "relative archive path contains disallowed traversal/root component: {}",
+                        relative_path.display()
+                    ),
+                ));
+            }
+        }
+
         #[cfg(unix)]
         let permissions = {
             use std::os::unix::fs::PermissionsExt;
@@ -243,7 +306,7 @@ impl FileEntry {
             None
         };
 
-        Ok(Self {
+        let entry = Self {
             path: relative_path,
             file_type,
             size: if file_type == FileType::File {
@@ -259,7 +322,8 @@ impl FileEntry {
             xattrs: BTreeMap::new(),
             acl: None,
             chunks: Vec::new(),
-        })
+        };
+        Ok((entry, metadata))
     }
 
     /// Create a file entry for a regular file
@@ -306,18 +370,46 @@ impl FileEntry {
     }
 }
 
-impl From<&FileEntry> for ProtoFileEntry {
-    fn from(e: &FileEntry) -> Self {
-        Self {
-            path: e.path.to_string_lossy().into_owned(),
+impl TryFrom<&FileEntry> for ProtoFileEntry {
+    type Error = era_common::EraError;
+
+    fn try_from(e: &FileEntry) -> Result<Self, Self::Error> {
+        let path = e
+            .path
+            .to_str()
+            .ok_or_else(|| {
+                era_common::EraError::InvalidFormat(format!(
+                    "non-UTF-8 file path cannot be encoded losslessly: {}",
+                    e.path.display()
+                ))
+            })?
+            .to_owned();
+        let symlink_target = match &e.symlink_target {
+            Some(target) => Some(
+                target
+                    .to_str()
+                    .ok_or_else(|| {
+                        era_common::EraError::InvalidFormat(format!(
+                            "non-UTF-8 symlink target cannot be encoded losslessly: {}",
+                            target.display()
+                        ))
+                    })?
+                    .to_owned(),
+            ),
+            None => None,
+        };
+        let chunks = e
+            .chunks
+            .iter()
+            .map(ProtoChunkRef::try_from)
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self {
+            path,
             file_type: ProtoFileType::from(e.file_type) as i32,
             size: e.size,
             permissions: e.permissions,
             mtime: e.mtime,
-            symlink_target: e
-                .symlink_target
-                .as_ref()
-                .map(|p| p.to_string_lossy().into_owned()),
+            symlink_target,
             uid: e.uid,
             gid: e.gid,
             xattrs: e
@@ -326,8 +418,8 @@ impl From<&FileEntry> for ProtoFileEntry {
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect(),
             acl: e.acl.clone(),
-            chunks: e.chunks.iter().map(|c| c.into()).collect(),
-        }
+            chunks,
+        })
     }
 }
 
@@ -420,7 +512,7 @@ impl Catalog {
 
     /// Serialize the catalog to bytes
     pub fn to_bytes(&self) -> era_common::Result<Vec<u8>> {
-        let proto: ProtoCatalog = self.into();
+        let proto = ProtoCatalog::try_from(self)?;
         Ok(proto.encode_to_vec())
     }
 
@@ -442,15 +534,22 @@ impl Catalog {
     }
 }
 
-impl From<&Catalog> for ProtoCatalog {
-    fn from(c: &Catalog) -> Self {
-        Self {
-            entries: c.entries.iter().map(|e| e.into()).collect(),
+impl TryFrom<&Catalog> for ProtoCatalog {
+    type Error = era_common::EraError;
+
+    fn try_from(c: &Catalog) -> Result<Self, Self::Error> {
+        let entries = c
+            .entries
+            .iter()
+            .map(ProtoFileEntry::try_from)
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self {
+            entries,
             block_locations: c.block_locations.iter().cloned().map(Into::into).collect(),
             total_size: c.total_size,
             file_count: c.file_count,
             dir_count: c.dir_count,
-        }
+        })
     }
 }
 
@@ -523,5 +622,39 @@ mod tests {
         catalog.add(FileEntry::file(PathBuf::from("one"), 1));
         assert_eq!(catalog.total_size, u64::MAX);
         assert_eq!(catalog.file_count, 2);
+    }
+
+    #[test]
+    fn r5_m11_file_entry_from_path_rejects_parent_dir_traversal() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(dir.path().join("outside.txt"), b"secret").unwrap();
+
+        let escaped = root.join("../outside.txt");
+        assert!(
+            FileEntry::from_path(&escaped, &root).is_err(),
+            "lexical strip_prefix must not permit `..` traversal in relative archive paths"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r5_m12_non_utf8_file_entries_do_not_collide_via_lossy_encoding() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let p1 = PathBuf::from(OsString::from_vec(b"dup_\x80".to_vec()));
+        let p2 = PathBuf::from(OsString::from_vec(b"dup_\x81".to_vec()));
+
+        let mut c1 = Catalog::new();
+        c1.add(FileEntry::file(p1, 5));
+        let mut c2 = Catalog::new();
+        c2.add(FileEntry::file(p2, 5));
+
+        assert!(
+            c1.to_bytes().is_err() && c2.to_bytes().is_err(),
+            "non-UTF-8 paths must fail closed rather than silently colliding via lossy UTF-8"
+        );
     }
 }

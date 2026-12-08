@@ -53,17 +53,16 @@ pub struct DirectoryScanner {
 impl DirectoryScanner {
     /// Create a new directory scanner
     pub fn new(mut options: ScanOptions) -> Result<Self> {
-        let include_globs = options
-            .include_patterns
-            .iter()
-            .map(|p| Pattern::new(p).map_err(|e| EraError::InvalidFormat(e.to_string())))
-            .collect::<Result<Vec<_>>>()?;
-
-        let exclude_globs = options
-            .exclude_patterns
-            .iter()
-            .map(|p| Pattern::new(p).map_err(|e| EraError::InvalidFormat(e.to_string())))
-            .collect::<Result<Vec<_>>>()?;
+        let compile_globs = |raw: &[String]| -> Result<Vec<Pattern>> {
+            raw.iter()
+                .map(|p| {
+                    let normalized = p.strip_prefix("./").unwrap_or(p);
+                    Pattern::new(normalized).map_err(|e| EraError::InvalidFormat(e.to_string()))
+                })
+                .collect()
+        };
+        let include_globs = compile_globs(&options.include_patterns)?;
+        let exclude_globs = compile_globs(&options.exclude_patterns)?;
 
         // Canonicalize root path if possible
         if let Ok(canon) = options.root.canonicalize() {
@@ -124,31 +123,33 @@ impl DirectoryScanner {
             })
     }
 
+    /// Check if a relative path matches any compiled glob pattern.
+    /// Falls back to lossy UTF-8 matching so non-UTF-8 filenames cannot bypass excludes.
+    fn matches_rel_globs(globs: &[Pattern], rel_path: &Path) -> bool {
+        if rel_path.to_str().is_some() {
+            globs.iter().any(|p| p.matches_path(rel_path))
+        } else {
+            let lossy = rel_path.to_string_lossy();
+            globs.iter().any(|p| p.matches(&lossy))
+        }
+    }
+
     /// Check if a relative path should be included based on globs.
     fn should_include(&self, rel_path: &Path) -> bool {
-        let dotted = Path::new(".").join(rel_path);
         // If includes are specified, path must match at least one
-        if !self.include_globs.is_empty() {
-            let matched = self
-                .include_globs
-                .iter()
-                .any(|p| p.matches_path(rel_path) || p.matches_path(&dotted));
-            if !matched {
-                return false;
-            }
+        if !self.include_globs.is_empty() && !Self::matches_rel_globs(&self.include_globs, rel_path)
+        {
+            return false;
         }
 
         // Must not match any excludes
-        !self
-            .exclude_globs
-            .iter()
-            .any(|p| p.matches_path(rel_path) || p.matches_path(&dotted))
+        !Self::matches_rel_globs(&self.exclude_globs, rel_path)
     }
 
     /// Create a FileEntry with full metadata
     fn create_file_entry(&self, path: &Path) -> Result<FileEntry> {
-        // Basic metadata from FileEntry::from_path (using symlink_metadata)
-        let mut entry = FileEntry::from_path(path, &self.options.root).map_err(EraError::Io)?;
+        let (mut entry, lmeta) =
+            FileEntry::from_path_with_meta(path, &self.options.root).map_err(EraError::Io)?;
 
         // Skip xattrs/ACLs for symlinks and eliminate symlink-swap TOCTOU via FD-pinned extraction on Unix.
         if entry.file_type != FileType::Symlink
@@ -156,12 +157,13 @@ impl DirectoryScanner {
         {
             #[cfg(unix)]
             {
-                self.extract_unix_metadata_pinned(path, &mut entry);
+                self.extract_unix_metadata_pinned(path, &lmeta, &mut entry)?;
             }
             #[cfg(not(unix))]
             {
+                let _ = lmeta;
                 if self.options.extract_xattrs {
-                    entry.xattrs = self.extract_xattrs(path);
+                    entry.xattrs = self.extract_xattrs(path)?;
                 }
                 if self.options.extract_acls {
                     entry.acl = self.extract_acls(path);
@@ -173,13 +175,15 @@ impl DirectoryScanner {
     }
 
     #[cfg(unix)]
-    fn extract_unix_metadata_pinned(&self, path: &Path, entry: &mut FileEntry) {
+    fn extract_unix_metadata_pinned(
+        &self,
+        path: &Path,
+        lmeta: &std::fs::Metadata,
+        entry: &mut FileEntry,
+    ) -> Result<()> {
         use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-        let Ok(lmeta) = std::fs::symlink_metadata(path) else {
-            return;
-        };
         if lmeta.file_type().is_symlink() {
-            return;
+            return Ok(());
         }
         let mut opts = std::fs::OpenOptions::new();
         opts.read(true);
@@ -192,13 +196,24 @@ impl DirectoryScanner {
             };
         opts.custom_flags(flags);
         let Ok(file) = opts.open(path) else {
-            return;
+            return Ok(());
         };
         let Ok(fmeta) = file.metadata() else {
-            return;
+            return Ok(());
         };
-        if fmeta.dev() != lmeta.dev() || fmeta.ino() != lmeta.ino() {
-            return;
+        let type_matches = match entry.file_type {
+            FileType::File => fmeta.is_file(),
+            FileType::Directory => fmeta.is_dir(),
+            FileType::Symlink => false,
+        };
+        if !type_matches || fmeta.dev() != lmeta.dev() || fmeta.ino() != lmeta.ino() {
+            return Err(EraError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "file identity or type changed during pinned metadata extraction: {}",
+                    path.display()
+                ),
+            )));
         }
 
         if self.options.extract_xattrs {
@@ -206,10 +221,14 @@ impl DirectoryScanner {
             let mut xattrs = BTreeMap::new();
             if let Ok(iter) = file.list_xattr() {
                 for name in iter {
-                    if let Some(name_str) = name.to_str() {
-                        if let Ok(Some(val)) = file.get_xattr(name_str) {
-                            xattrs.insert(name_str.to_string(), val);
-                        }
+                    let Some(name_str) = name.to_str() else {
+                        return Err(EraError::InvalidFormat(format!(
+                            "non-UTF-8 xattr name on {}",
+                            path.display()
+                        )));
+                    };
+                    if let Ok(Some(val)) = file.get_xattr(name_str) {
+                        xattrs.insert(name_str.to_string(), val);
                     }
                 }
             }
@@ -233,21 +252,26 @@ impl DirectoryScanner {
                 }
             }
         }
+        Ok(())
     }
 
     #[cfg(not(unix))]
-    fn extract_xattrs(&self, path: &Path) -> BTreeMap<String, Vec<u8>> {
+    fn extract_xattrs(&self, path: &Path) -> Result<BTreeMap<String, Vec<u8>>> {
         let mut xattrs = BTreeMap::new();
         if let Ok(iter) = xattr::list(path) {
             for name in iter {
-                if let Some(name_str) = name.to_str() {
-                    if let Ok(Some(val)) = xattr::get(path, name_str) {
-                        xattrs.insert(name_str.to_string(), val);
-                    }
+                let Some(name_str) = name.to_str() else {
+                    return Err(EraError::InvalidFormat(format!(
+                        "non-UTF-8 xattr name on {}",
+                        path.display()
+                    )));
+                };
+                if let Ok(Some(val)) = xattr::get(path, name_str) {
+                    xattrs.insert(name_str.to_string(), val);
                 }
             }
         }
-        xattrs
+        Ok(xattrs)
     }
 
     /// Extract Access Control Lists (ACLs)
@@ -318,7 +342,7 @@ impl FileReader {
 
     /// Set the buffer size
     pub fn with_buffer_size(mut self, size: usize) -> Self {
-        self.buffer_size = size;
+        self.buffer_size = size.max(1);
         self
     }
 
@@ -389,9 +413,16 @@ impl FileReader {
     ) -> Result<std::pin::Pin<Box<dyn Stream<Item = Result<UniqueChunk>> + Send>>> {
         self.chunker_config.validate()?;
         let (file, file_len) = Self::open_regular_file(path).await?;
+        self.read_file_chunked_stream_opened(file, file_len).await
+    }
+
+    pub(crate) async fn read_file_chunked_stream_opened(
+        &self,
+        file: File,
+        file_len: u64,
+    ) -> Result<std::pin::Pin<Box<dyn Stream<Item = Result<UniqueChunk>> + Send>>> {
         let single_chunk_limit = CDC_THRESHOLD.min(self.chunker_config.max_size);
-        if !self.use_cdc || usize::try_from(file_len).is_ok_and(|size| size <= single_chunk_limit) {
-            // Small file: read from the already-opened handle (no double-open TOCTOU).
+        if !self.use_cdc {
             let data = self.read_opened_bytes(file, file_len).await?;
             let chunk = tokio::task::spawn_blocking(move || {
                 let hash = era_crypto::hash(&data);
@@ -404,8 +435,37 @@ impl FileReader {
             })));
         }
 
-        let reader = BufReader::with_capacity(self.buffer_size, file);
-        let streaming = StreamingChunker::new(reader, self.chunker_config.clone());
+        let buf_reader = BufReader::with_capacity(self.buffer_size, file);
+        if usize::try_from(file_len).is_ok_and(|size| size <= single_chunk_limit) {
+            let cap = (file_len as usize)
+                .min(single_chunk_limit)
+                .saturating_add(1);
+            let mut reader = buf_reader;
+            let mut data = Vec::with_capacity(cap);
+            (&mut reader)
+                .take((single_chunk_limit as u64).saturating_add(1))
+                .read_to_end(&mut data)
+                .await
+                .map_err(EraError::Io)?;
+            if data.len() <= single_chunk_limit {
+                let chunk = tokio::task::spawn_blocking(move || {
+                    let hash = era_crypto::hash(&data);
+                    UniqueChunk::new(Bytes::from(data), hash)
+                })
+                .await
+                .map_err(|e| EraError::AsyncError(format!("Hash task failed: {}", e)))?;
+                return Ok(Box::pin(futures::stream::once(async move {
+                    Ok::<UniqueChunk, EraError>(chunk)
+                })));
+            }
+            // Concurrent append grew the file past `single_chunk_limit` after `open()`;
+            // stitch already-read prefix with remaining FD bytes into StreamingChunker.
+            let combined = AsyncReadExt::chain(std::io::Cursor::new(data), reader);
+            let streaming = StreamingChunker::new(combined, self.chunker_config.clone());
+            return Ok(Box::pin(streaming.into_stream()));
+        }
+
+        let streaming = StreamingChunker::new(buf_reader, self.chunker_config.clone());
 
         Ok(Box::pin(streaming.into_stream()))
     }
@@ -686,6 +746,135 @@ mod scanner_tests {
             leaked.is_empty(),
             "host path outside root matched relative glob: {:?}",
             leaked.iter().map(|e| &e.path).collect::<Vec<_>>()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r5_h20_exclude_dotstar_keeps_normal_files_and_filters_non_utf8() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        std::fs::write(root.join("normal.txt"), b"ok").unwrap();
+        std::fs::write(root.join(".hidden.env"), b"secret").unwrap();
+        let non_utf8_secret = OsString::from_vec(b"bad_\x80.secret".to_vec());
+        std::fs::write(root.join(&non_utf8_secret), b"secret").unwrap();
+
+        let dot_scanner = DirectoryScanner::new(ScanOptions {
+            root: root.to_path_buf(),
+            include_patterns: vec![],
+            exclude_patterns: vec![".*".to_string()],
+            extract_xattrs: false,
+            extract_acls: false,
+        })
+        .unwrap();
+        let dot_entries: Vec<FileEntry> = dot_scanner.scan().map(|r| r.unwrap()).collect();
+        assert!(
+            dot_entries
+                .iter()
+                .any(|e| e.path == Path::new("normal.txt")),
+            "exclude `.*` must not drop normal.txt"
+        );
+        assert!(
+            !dot_entries
+                .iter()
+                .any(|e| e.path == Path::new(".hidden.env")),
+            "exclude `.*` must still exclude .hidden.env"
+        );
+
+        let glob_scanner = DirectoryScanner::new(ScanOptions {
+            root: root.to_path_buf(),
+            include_patterns: vec![],
+            exclude_patterns: vec!["*.secret".to_string()],
+            extract_xattrs: false,
+            extract_acls: false,
+        })
+        .unwrap();
+        let glob_entries: Vec<FileEntry> = glob_scanner.scan().map(|r| r.unwrap()).collect();
+        assert!(
+            !glob_entries
+                .iter()
+                .any(|e| e.path.as_os_str() == non_utf8_secret.as_os_str()),
+            "non-UTF-8 filename must not bypass *.secret exclude glob"
+        );
+    }
+
+    #[tokio::test]
+    async fn r5_m14_read_file_chunked_stream_handles_concurrent_growth() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("growing.bin");
+        let initial = vec![0x11u8; 1024];
+        std::fs::write(&path, &initial).unwrap();
+
+        let (file, observed_len) = FileReader::open_regular_file(&path).await.unwrap();
+        assert_eq!(observed_len, 1024);
+
+        // Concurrent append grows the file past CDC_THRESHOLD / max_size (256 KiB).
+        let extra = vec![0x22u8; 512 * 1024];
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap();
+            f.write_all(&extra).unwrap();
+            f.sync_all().unwrap();
+        }
+
+        // Wait until fix extracts `read_file_chunked_stream_opened`; in RED test use
+        // StreamingChunker comparison? No — we test via open helper added for testability.
+        // Wait: to run RED before helper exists, use `read_file_chunked_stream`? Can't inject between open & read without helper.
+        // So we add a minimal pub(crate) seam only after verifying if we want RED first: actually we add the seam together with this test!
+        let reader = FileReader::with_cdc();
+        let mut stream = reader
+            .read_file_chunked_stream_opened(file, observed_len)
+            .await
+            .unwrap();
+        let mut reassembled = Vec::new();
+        let mut max_chunk_len = 0usize;
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.unwrap();
+            max_chunk_len = max_chunk_len.max(chunk.data.len());
+            reassembled.extend_from_slice(&chunk.data);
+        }
+        assert!(
+            max_chunk_len <= ChunkerConfig::default().max_size,
+            "chunk size {max_chunk_len} exceeded CDC max_size after concurrent append"
+        );
+        let mut expected = initial;
+        expected.extend_from_slice(&extra);
+        assert_eq!(reassembled, expected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r5_m09_pinned_metadata_rejects_mismatched_dev_ino_or_type() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        let path_a = root.join("a.txt");
+        let path_b = root.join("b.txt");
+        std::fs::write(&path_a, b"aaa").unwrap();
+        std::fs::write(&path_b, b"bbb").unwrap();
+
+        let (mut entry, _lmeta_a) = FileEntry::from_path_with_meta(&path_a, root).unwrap();
+        let lmeta_b = std::fs::symlink_metadata(&path_b).unwrap();
+        let scanner = DirectoryScanner::new(ScanOptions {
+            root: root.to_path_buf(),
+            include_patterns: vec![],
+            exclude_patterns: vec![],
+            extract_xattrs: true,
+            extract_acls: false,
+        })
+        .unwrap();
+
+        // Opening path_a while pinned lmeta is path_b simulates swap TOCTOU: must reject.
+        assert!(
+            scanner
+                .extract_unix_metadata_pinned(&path_a, &lmeta_b, &mut entry)
+                .is_err(),
+            "extract_unix_metadata_pinned must reject dev/ino mismatch against initial stat"
         );
     }
 }
