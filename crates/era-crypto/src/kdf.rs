@@ -125,11 +125,13 @@ pub fn derive_key(password: &[u8], salt: &Salt, params: &KdfParams) -> Result<De
     )
     .map_err(|e| EraError::InvalidKey(e.to_string()))?;
 
+    let block_count = argon2_params.block_count();
     let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, argon2_params);
 
+    let mut blocks = zeroize::Zeroizing::new(vec![argon2::Block::default(); block_count]);
     let mut key_bytes = zeroize::Zeroizing::new([0u8; 32]);
     argon2
-        .hash_password_into(password, salt.as_bytes(), &mut *key_bytes)
+        .hash_password_into_with_memory(password, salt.as_bytes(), &mut *key_bytes, &mut blocks)
         .map_err(|e| EraError::InvalidKey(e.to_string()))?;
 
     DerivedKey::from_slice(&key_bytes)
@@ -371,5 +373,11 @@ mod tests {
         let err = derive_key(b"password", &salt, &params)
             .expect_err("oversized memory cost must be rejected before allocation");
         assert!(matches!(err, EraError::InvalidKey(_)), "{err:?}");
+    }
+
+    #[test]
+    fn argon2_block_implements_zeroize() {
+        fn assert_zeroize<T: zeroize::Zeroize>() {}
+        assert_zeroize::<argon2::Block>();
     }
 }

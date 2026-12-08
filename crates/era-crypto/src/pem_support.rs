@@ -94,7 +94,13 @@ fn read_bounded_pem_file<P: AsRef<Path>>(path: P) -> Result<zeroize::Zeroizing<S
 
     let file = std::fs::File::open(path.as_ref())
         .map_err(|e| EraError::InvalidFormat(format!("Failed to read PEM file: {}", e)))?;
-    let mut raw = zeroize::Zeroizing::new(Vec::new());
+    let prealloc = file
+        .metadata()
+        .ok()
+        .and_then(|m| usize::try_from(m.len()).ok())
+        .map(|len| len.min(MAX_KEY_FILE_SIZE).saturating_add(1))
+        .unwrap_or(0);
+    let mut raw = zeroize::Zeroizing::new(Vec::with_capacity(prealloc));
     file.take((MAX_KEY_FILE_SIZE + 1) as u64)
         .read_to_end(&mut raw)
         .map_err(|e| EraError::InvalidFormat(format!("Failed to read PEM file: {}", e)))?;
@@ -336,10 +342,13 @@ pub fn export_hybrid_private_key_as_pem(
 
     private_pem.into_contents().zeroize();
 
-    Ok(zeroize::Zeroizing::new(format!(
-        "{}\n{}",
-        *private_encoded, public_encoded
-    )))
+    let mut combined = zeroize::Zeroizing::new(String::with_capacity(
+        private_encoded.len() + 1 + public_encoded.len(),
+    ));
+    combined.push_str(&private_encoded);
+    combined.push('\n');
+    combined.push_str(&public_encoded);
+    Ok(combined)
 }
 
 /// Export hybrid private key as a passphrase-protected custom PEM.
@@ -428,6 +437,13 @@ pub fn load_hybrid_public_key_from_pem_string(pem_content: &str) -> Result<Hybri
     for (tag, contents) in pem_blocks {
         if tag == "ERA HYBRID PUBLIC KEY" {
             set_public_block(&mut public_bytes, contents.as_slice().to_vec())?;
+        } else if PemFormat::from_label(&tag).is_some()
+            || tag == "ERA HYBRID PRIVATE KEY"
+            || tag == ENCRYPTED_HYBRID_PRIVATE_KEY_LABEL
+        {
+            return Err(EraError::InvalidFormat(
+                "Mixed or conflicting key blocks alongside ERA HYBRID PUBLIC KEY".into(),
+            ));
         }
     }
     let bytes = public_bytes.ok_or_else(|| {
@@ -775,9 +791,26 @@ fn decode_encrypted_pkcs8_private_key(
     // pkcs5 allocates memory or burns unbounded CPU.
     validate_pbes2_kdf_params(&encrypted_info.encryption_algorithm)?;
 
-    let decrypted_doc = encrypted_info.decrypt(password.as_bytes()).map_err(|_| {
-        EraError::Decryption("Failed to decrypt PKCS#8 private key (wrong passphrase?)".into())
-    })?;
+    let decrypted_doc = encrypted_info
+        .decrypt(password.as_bytes())
+        .map_err(|err| match err {
+            pkcs8::Error::EncryptedPrivateKey(
+                pkcs5::Error::UnsupportedAlgorithm { .. }
+                | pkcs5::Error::AlgorithmParametersInvalid { .. }
+                | pkcs5::Error::NoPbes1CryptSupport,
+            )
+            | pkcs8::Error::ParametersMalformed => EraError::InvalidFormat(format!(
+                "Unsupported or malformed encrypted PKCS#8 algorithm: {err}"
+            )),
+            pkcs8::Error::EncryptedPrivateKey(
+                pkcs5::Error::DecryptFailed | pkcs5::Error::EncryptFailed,
+            )
+            | pkcs8::Error::Asn1(_)
+            | pkcs8::Error::KeyMalformed
+            | _ => EraError::Decryption(
+                "Failed to decrypt PKCS#8 private key (wrong passphrase?)".into(),
+            ),
+        })?;
 
     extract_private_key_from_pkcs8(decrypted_doc.as_bytes())
 }
@@ -1106,6 +1139,49 @@ mod tests {
 
         let err = decrypt_hybrid_key_file(&payload, "password")
             .expect_err("out-of-bounds KDF params must be rejected before derivation");
+        assert!(matches!(err, EraError::InvalidFormat(_)), "{err:?}");
+    }
+
+    #[test]
+    fn encrypted_pkcs8_pbkdf2_sha1_returns_invalid_format_not_decryption() {
+        use der::Encode;
+
+        let pbes2_params = pkcs5::pbes2::Parameters {
+            kdf: pkcs5::pbes2::Kdf::Pbkdf2(pkcs5::pbes2::Pbkdf2Params {
+                salt: &[0x11; 16],
+                iteration_count: 1000,
+                key_length: None,
+                prf: pkcs5::pbes2::Pbkdf2Prf::HmacWithSha1,
+            }),
+            encryption: pkcs5::pbes2::EncryptionScheme::Aes256Cbc { iv: &[0x22; 16] },
+        };
+        let enc_info = pkcs8::EncryptedPrivateKeyInfo {
+            encryption_algorithm: pkcs5::EncryptionScheme::Pbes2(pbes2_params),
+            encrypted_data: &[0x33; 32],
+        };
+        let der = enc_info
+            .to_der()
+            .expect("valid DER EncryptedPrivateKeyInfo");
+        let pem_str = pem::encode(&pem::Pem::new("ENCRYPTED PRIVATE KEY", der));
+
+        let err = load_private_key_from_pem_string(&pem_str, Some("password"))
+            .expect_err("PBKDF2-HMAC-SHA1 must be rejected as unsupported format");
+        assert!(
+            matches!(err, EraError::InvalidFormat(_)),
+            "expected InvalidFormat for unsupported PBKDF2-HMAC-SHA1, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn load_hybrid_public_key_rejects_mixed_legacy_public_key_block() {
+        let hybrid = HybridKeyPair::generate();
+        let hybrid_pub_pem = export_hybrid_public_key_as_pem(&hybrid.certificate()).unwrap();
+        let legacy = EraKeyPair::generate().unwrap();
+        let legacy_pub_pem = export_public_key_as_pem(&legacy.certificate()).unwrap();
+        let combined = format!("{hybrid_pub_pem}\n{legacy_pub_pem}");
+
+        let err = load_hybrid_public_key_from_pem_string(&combined)
+            .expect_err("mixed ERA HYBRID PUBLIC KEY and PUBLIC KEY blocks must fail");
         assert!(matches!(err, EraError::InvalidFormat(_)), "{err:?}");
     }
 }

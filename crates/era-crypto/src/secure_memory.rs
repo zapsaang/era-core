@@ -185,7 +185,7 @@ impl<const N: usize> fmt::Debug for SecureBuffer<N> {
 /// Similar to `SecureBuffer` but allows allocating any size at runtime.
 /// Uses manual zeroization for secure memory management.
 pub struct SecureBytes {
-    data: Vec<u8>,
+    data: Box<[u8]>,
     is_locked: bool,
     config: SecureMemoryConfig,
 }
@@ -200,15 +200,15 @@ impl SecureBytes {
     pub fn with_config(size: usize, config: SecureMemoryConfig) -> Result<Self, SecureMemoryError> {
         if config.enable_guard_pages {
             return Err(SecureMemoryError::UnsupportedConfig(
-                "guard pages are not supported by Vec-backed SecureBytes".to_string(),
+                "guard pages are not supported by heap-backed SecureBytes".to_string(),
             ));
         }
         if size == 0 {
             return Err(SecureMemoryError::AllocationFailed);
         }
 
-        // Allocate standard Vec
-        let data = vec![0u8; size];
+        // Fixed-length boxed slice ensures zeroization never clears `len` before munlock.
+        let data = vec![0u8; size].into_boxed_slice();
 
         let is_locked = if config.enable_mlock {
             match lock_range(data.as_ptr(), size) {
@@ -260,14 +260,13 @@ impl SecureBytes {
 
 impl Drop for SecureBytes {
     fn drop(&mut self) {
-        // Manually zeroize
-        self.data.zeroize();
+        let locked_len = self.data.len();
+        self.data.as_mut().zeroize();
 
-        // Unlock if locked (decrementing page refcounts)
+        // Unlock if locked (decrementing page refcounts) using the original length.
         if self.is_locked {
-            let _ = unlock_range(self.data.as_ptr(), self.data.len());
+            let _ = unlock_range(self.data.as_ptr(), locked_len);
         }
-        // Vec will deallocate automatically
     }
 }
 
@@ -389,9 +388,8 @@ fn rollback_acquired_pages(
         if let Some(count) = table.get_mut(&rollback_page) {
             if *count > 1 {
                 *count -= 1;
-            } else {
+            } else if os_munlock(rollback_page as *const u8, page_sz).is_ok() {
                 table.remove(&rollback_page);
-                let _ = os_munlock(rollback_page as *const u8, page_sz);
             }
         }
     }
@@ -910,5 +908,64 @@ mod tests {
             "page1 refcount must be rolled back when page2 overflows"
         );
         drop(backing);
+    }
+
+    #[test]
+    fn secure_bytes_drop_releases_page_locks_table_entry() {
+        if !check_mlock_available() {
+            return;
+        }
+        let page_sz = page_size();
+        let mask = !(page_sz - 1);
+        let strict = SecureMemoryConfig {
+            enable_mlock: true,
+            enable_guard_pages: false,
+            strict_mlock: true,
+        };
+        let bytes = SecureBytes::with_config(page_sz * 3, strict).unwrap();
+        assert!(bytes.is_locked());
+        let base_addr = bytes.as_slice().as_ptr() as usize;
+        let owned_mid_page = (base_addr + page_sz - 1) & mask;
+        let owned_mid_page = if owned_mid_page == (base_addr & mask) {
+            owned_mid_page + page_sz
+        } else {
+            owned_mid_page
+        };
+        assert!(owned_mid_page + page_sz <= base_addr + bytes.as_slice().len());
+
+        let before_drop = {
+            let table = page_locks_table()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            table.get(&owned_mid_page).copied().unwrap_or(0)
+        };
+        assert_eq!(before_drop, 1, "owned middle page must be locked once");
+
+        drop(bytes);
+
+        let after_drop = {
+            let table = page_locks_table()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            table.get(&owned_mid_page).copied().unwrap_or(0)
+        };
+        assert_eq!(
+            after_drop, 0,
+            "SecureBytes::drop must decrement PAGE_LOCKS for the locked length before zeroizing"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rollback_acquired_pages_keeps_table_entry_when_munlock_fails() {
+        let mut table = HashMap::new();
+        // Page address 0 fails `libc::munlock(NULL, page_sz)` with ENOMEM on Unix.
+        table.insert(0usize, 1usize);
+        rollback_acquired_pages(&mut table, vec![0usize], page_size());
+        assert_eq!(
+            table.get(&0usize).copied(),
+            Some(1usize),
+            "PAGE_LOCKS entry must stay present when os_munlock fails during rollback"
+        );
     }
 }
