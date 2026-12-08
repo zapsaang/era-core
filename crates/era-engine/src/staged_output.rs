@@ -13,6 +13,17 @@ fn parent_dir_or_dot(path: &Path) -> &Path {
         .unwrap_or_else(|| Path::new("."))
 }
 
+fn canonicalize_path_with_parent(path: &Path) -> Result<PathBuf> {
+    let parent = parent_dir_or_dot(path);
+    let canonical_parent = parent.canonicalize().map_err(EraError::Io)?;
+    let Some(file_name) = path.file_name() else {
+        return Err(EraError::InvalidConfig(
+            "archive volume path has no file name".into(),
+        ));
+    };
+    Ok(canonical_parent.join(file_name))
+}
+
 fn ensure_non_symlink_regular_or_absent(path: &Path, label: &str) -> Result<bool> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => Err(EraError::Security(format!(
@@ -221,8 +232,18 @@ pub fn commit_staged_archive_volumes(
         ));
     }
 
-    let mut known_existing = preexisting_targets.clone();
-    for path in collect_archive_volume_paths(target_base, Some(new_count.max(16))) {
+    let mut known_existing = HashSet::new();
+    for path in preexisting_targets {
+        let canonical = match canonicalize_path_with_parent(path) {
+            Ok(p) => p,
+            Err(err) => {
+                cleanup_staged_archive_files(staging_base);
+                return Err(err);
+            }
+        };
+        known_existing.insert(canonical);
+    }
+    for path in collect_archive_volume_paths(&canonical_target_base, Some(new_count.max(16))) {
         if std::fs::symlink_metadata(&path).is_ok() {
             known_existing.insert(path);
         }
@@ -316,6 +337,8 @@ pub fn commit_staged_archive_volumes(
             }
         }
     }
+
+    sync_parent_dir(&canonical_parent);
 
     let new_target_set: HashSet<PathBuf> = target_paths.into_iter().collect();
     for stale in known_existing {
@@ -426,5 +449,44 @@ mod tests {
         let io_err = remove_stale_volume_path(&blocker.join("child.era"))
             .expect_err("non-NotFound I/O error (ENOTDIR) must propagate");
         assert!(matches!(io_err, EraError::Io(_)), "{io_err:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r5_m25_commit_staged_normalizes_relative_and_symlink_preexisting_targets() {
+        use std::os::unix::fs::symlink;
+
+        let temp = TempDir::new().unwrap();
+        let real_dir = temp.path().join("real_dir");
+        std::fs::create_dir(&real_dir).unwrap();
+        let link_dir = temp.path().join("link_dir");
+        symlink(&real_dir, &link_dir).unwrap();
+
+        // Preexisting target path uses symlink parent `link_dir/arc.era` (non-canonical!),
+        // while committing onto `link_dir/arc.era`.
+        let symlinked_target = link_dir.join("arc.era");
+        let canonical_vol0 = real_dir.join("arc.era");
+        let stale_vol1 = link_dir.join("arc.era.001");
+        std::fs::write(&canonical_vol0, b"old0").unwrap();
+        std::fs::write(&stale_vol1, b"old1").unwrap();
+
+        let mut preexisting = HashSet::new();
+        preexisting.insert(symlinked_target.clone());
+        preexisting.insert(stale_vol1.clone());
+
+        let staged = make_staged_archive_path(&symlinked_target, "m25").unwrap();
+        std::fs::write(era_volume::volume_path(&staged, 0), b"new0").unwrap();
+
+        commit_staged_archive_volumes(&staged, &symlinked_target, &preexisting).unwrap();
+
+        assert!(
+            canonical_vol0.exists(),
+            "R5-M25: newly committed Vol 0 must NOT be deleted when preexisting_targets contains uncanonical parent path"
+        );
+        assert_eq!(std::fs::read(&canonical_vol0).unwrap(), b"new0");
+        assert!(
+            !stale_vol1.exists(),
+            "stale tail .001 must still be removed"
+        );
     }
 }

@@ -119,6 +119,15 @@ impl SmallFilePacker {
         self.buffer.is_empty()
     }
 
+    /// Update POSIX permissions on currently buffered small files using `lookup`.
+    pub fn update_permissions_by_path(&mut self, lookup: impl Fn(&std::path::Path) -> Option<u32>) {
+        for entry in &mut self.buffer {
+            if let Some(mode) = lookup(&entry.path) {
+                entry.permissions = mode;
+            }
+        }
+    }
+
     /// Get the number of buffered files.
     #[cfg(test)]
     pub fn len(&self) -> usize {

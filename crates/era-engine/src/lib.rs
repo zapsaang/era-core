@@ -76,9 +76,12 @@ pub use recovery::{
     RecoverableWriter, RecoveryManager, RecoveryOptions, RecoveryStatus, RecoveryStrategy,
 };
 pub use repack::{
-    repack_archive, repack_archive_with_builder, repack_archive_with_builder_options,
-    repack_archive_with_keypair, repack_archive_with_options, repack_archive_with_passwords,
-    repack_archive_with_private_keys, RepackOptions, RepackStats,
+    repack_archive, repack_archive_from_reader, repack_archive_with_builder,
+    repack_archive_with_builder_options, repack_archive_with_keypair,
+    repack_archive_with_keypair_options, repack_archive_with_options,
+    repack_archive_with_passwords, repack_archive_with_passwords_options,
+    repack_archive_with_private_keys, repack_archive_with_private_keys_options, RepackOptions,
+    RepackStats,
 };
 pub use repair::{
     repair_archive, repair_archive_matrix, repair_archive_with_passwords,

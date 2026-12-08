@@ -1983,6 +1983,31 @@ impl ArchiveWriter {
         .map_err(|e| EraError::AsyncError(format!("Catalog encrypt task failed: {e}")))?
     }
 
+    pub(crate) fn set_entry_permissions_by_path(
+        &mut self,
+        permissions_by_rel_path: &std::collections::HashMap<PathBuf, u32>,
+    ) {
+        if permissions_by_rel_path.is_empty() {
+            return;
+        }
+        let lookup = |path: &Path| -> Option<u32> {
+            let normalized: PathBuf = path
+                .components()
+                .filter(|c| !matches!(c, std::path::Component::CurDir))
+                .collect();
+            permissions_by_rel_path
+                .get(path)
+                .or_else(|| permissions_by_rel_path.get(&normalized))
+                .copied()
+        };
+        for entry in &mut self.catalog.entries {
+            if let Some(mode) = lookup(&entry.path) {
+                entry.permissions = mode;
+            }
+        }
+        self.small_file_packer.update_permissions_by_path(lookup);
+    }
+
     /// Get the archive ID
     pub fn archive_id(&self) -> ArchiveId {
         self.archive_id

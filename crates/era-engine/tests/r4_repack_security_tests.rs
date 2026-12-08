@@ -1,7 +1,9 @@
 use era_common::{ArchiveConfig, CompressionAlgorithm, EraError};
 use era_engine::{
-    repack_archive, repack_archive_with_builder, repack_archive_with_builder_options,
-    repack_archive_with_options, ArchiveReader, ArchiveWriter, ExtractOptions, RepackOptions,
+    repack_archive, repack_archive_from_reader, repack_archive_with_builder,
+    repack_archive_with_builder_options, repack_archive_with_options,
+    repack_archive_with_passwords_options, ArchiveReader, ArchiveWriter, ExtractOptions,
+    RepackOptions,
 };
 use std::fs;
 use std::path::Path;
@@ -280,4 +282,159 @@ async fn r4_h20_repack_enforces_max_output_bytes() {
         "expected Security budget error, got {err:?}"
     );
     assert!(!dst_base.exists());
+}
+
+#[tokio::test]
+async fn r5_m29_repack_convenience_options_enforce_force_and_budget() {
+    let temp = TempDir::new().unwrap();
+    let src_base = temp.path().join("src.era");
+    create_archive(
+        &src_base,
+        "payload.txt",
+        b"0123456789abcdef0123456789abcdef",
+        fast_non_ec_config(),
+    )
+    .await;
+
+    let dst_base = temp.path().join("dst.era");
+    fs::write(&dst_base, b"existing target").unwrap();
+
+    // Without force, existing output must be preserved and rejected.
+    let err = repack_archive_with_passwords_options(
+        &src_base,
+        &dst_base,
+        &[PASSWORD],
+        fast_non_ec_config(),
+        &RepackOptions::new().force(false),
+    )
+    .await
+    .expect_err("repack_archive_with_passwords_options must refuse overwrite without force");
+    assert!(
+        matches!(
+            err,
+            EraError::InvalidConfig(ref m) if m.contains("refusing to overwrite")
+        ),
+        "unexpected error for force=false: {err:?}"
+    );
+    assert_eq!(fs::read(&dst_base).unwrap(), b"existing target");
+
+    // With force=true and insufficient budget, output is rejected and target remains intact.
+    let err = repack_archive_with_passwords_options(
+        &src_base,
+        &dst_base,
+        &[PASSWORD],
+        fast_non_ec_config(),
+        &RepackOptions::new().force(true).max_output_bytes(Some(8)),
+    )
+    .await
+    .expect_err("repack_archive_with_passwords_options must enforce max_output_bytes");
+    assert!(
+        matches!(err, EraError::Security(ref m) if m.contains("budget")),
+        "expected Security budget error, got {err:?}"
+    );
+    assert_eq!(fs::read(&dst_base).unwrap(), b"existing target");
+
+    // With force=true and ample budget, convenience helper succeeds.
+    let stats = repack_archive_with_passwords_options(
+        &src_base,
+        &dst_base,
+        &[PASSWORD],
+        fast_non_ec_config(),
+        &RepackOptions::new()
+            .force(true)
+            .max_output_bytes(Some(1024 * 1024)),
+    )
+    .await
+    .expect(
+        "repack_archive_with_passwords_options with force=true and ample budget should succeed",
+    );
+    assert_eq!(stats.files_repacked, 1);
+
+    let mut reader = ArchiveReader::open(&dst_base, PASSWORD)
+        .await
+        .expect("repacked archive should open");
+    let out_dir = temp.path().join("out");
+    reader
+        .extract_all(&ExtractOptions::new(&out_dir))
+        .await
+        .unwrap();
+    assert_eq!(
+        fs::read(out_dir.join("payload.txt")).unwrap(),
+        b"0123456789abcdef0123456789abcdef"
+    );
+}
+
+#[tokio::test]
+async fn r5_m33_repack_archive_from_reader_avoids_second_unlock() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    struct CountingPasswordProvider {
+        password: String,
+        unlock_calls: Arc<AtomicUsize>,
+    }
+
+    impl era_engine::auth::AuthProvider for CountingPasswordProvider {
+        fn try_unlock(
+            &self,
+            slot: &era_engine::RecipientSlot,
+        ) -> era_common::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
+            self.unlock_calls.fetch_add(1, Ordering::SeqCst);
+            era_engine::auth::PasswordProvider::new(self.password.clone()).try_unlock(slot)
+        }
+    }
+
+    let temp = TempDir::new().unwrap();
+    let src_base = temp.path().join("src.era");
+    create_archive(
+        &src_base,
+        "hello.txt",
+        b"single open repack test",
+        fast_non_ec_config(),
+    )
+    .await;
+
+    let unlock_calls = Arc::new(AtomicUsize::new(0));
+    let reader = ArchiveReader::open_with_providers(
+        &src_base,
+        vec![Box::new(CountingPasswordProvider {
+            password: PASSWORD.to_string(),
+            unlock_calls: Arc::clone(&unlock_calls),
+        })],
+    )
+    .await
+    .expect("source archive should open once");
+    assert_eq!(unlock_calls.load(Ordering::SeqCst), 1);
+
+    let dst_base = temp.path().join("dst_single_open.era");
+    let writer_builder = ArchiveWriter::builder(&dst_base)
+        .password("new-pass")
+        .config(fast_non_ec_config())
+        .enable_erasure(false);
+    let stats =
+        repack_archive_from_reader(reader, &dst_base, writer_builder, &RepackOptions::default())
+            .await
+            .expect("repack_archive_from_reader should succeed without re-opening");
+
+    assert_eq!(stats.files_repacked, 1);
+    assert_eq!(
+        unlock_calls.load(Ordering::SeqCst),
+        1,
+        "repack_archive_from_reader must reuse opened reader without a second KDF/auth unlock"
+    );
+
+    let mut dst_reader = ArchiveReader::open(&dst_base, "new-pass")
+        .await
+        .expect("repacked archive should open with new password");
+    let out_dir = temp.path().join("out");
+    dst_reader
+        .extract_all(&ExtractOptions::new(&out_dir))
+        .await
+        .unwrap();
+    assert_eq!(
+        fs::read(out_dir.join("hello.txt")).unwrap(),
+        b"single open repack test"
+    );
 }

@@ -120,6 +120,7 @@ impl ExtractOptions {
 /// Each block is decrypted with a unique per-block key derived on-the-fly via HKDF.
 pub struct ArchiveReader {
     volume_readers: Vec<VolumeReader<era_storage::LocalStorageReader>>,
+    volume_paths: Vec<PathBuf>,
     /// Indices of each volume in the original multi-volume sequence
     /// e.g., [0, 2] means we have volume 0 and volume 2 (volume 1 is missing)
     volume_indices: Vec<usize>,
@@ -171,6 +172,7 @@ impl ArchiveReader {
     ) -> Self {
         Self {
             volume_readers: discovered.volume_readers,
+            volume_paths: discovered.volume_paths,
             volume_indices: discovered.volume_indices,
             expected_volume_count: discovered.expected_volume_count,
             missing_volume_indices: discovered.missing_volume_indices,
@@ -2360,11 +2362,26 @@ impl ArchiveReader {
             .collect())
     }
 
+    pub fn volume_paths(&self) -> &[PathBuf] {
+        &self.volume_paths
+    }
+
     /// Extract using the provided block iterator
+    #[cfg(test)]
     async fn extract_with_iterator(
         catalog: &Catalog,
         iter: &mut Box<dyn BlockIterator + '_>,
         options: &ExtractOptions,
+    ) -> Result<ExtractStats> {
+        Self::extract_with_iterator_impl(catalog, iter, options, false).await
+    }
+
+    /// Extract using the provided block iterator
+    async fn extract_with_iterator_impl(
+        catalog: &Catalog,
+        iter: &mut Box<dyn BlockIterator + '_>,
+        options: &ExtractOptions,
+        ensure_owner_read_in_output: bool,
     ) -> Result<ExtractStats> {
         let mut stats = ExtractStats::default();
         let mut cumulative_bytes_extracted: u64 = 0;
@@ -2497,7 +2514,11 @@ impl ArchiveReader {
                 }
             }
             if entry.file_type == era_ingest::FileType::File {
-                metadata_candidates.push(entry.clone());
+                let mut candidate = entry.clone();
+                if ensure_owner_read_in_output {
+                    candidate.permissions = (candidate.permissions & 0o777) | 0o400;
+                }
+                metadata_candidates.push(candidate);
             }
         }
 
@@ -3137,6 +3158,21 @@ impl ArchiveReader {
     ///
     /// Each block is decrypted with a unique per-block key derived via HKDF.
     pub async fn extract_all(&mut self, options: &ExtractOptions) -> Result<ExtractStats> {
+        self.extract_all_impl(options, false).await
+    }
+
+    pub(crate) async fn extract_all_for_repack(
+        &mut self,
+        options: &ExtractOptions,
+    ) -> Result<ExtractStats> {
+        self.extract_all_impl(options, true).await
+    }
+
+    async fn extract_all_impl(
+        &mut self,
+        options: &ExtractOptions,
+        ensure_owner_read_in_output: bool,
+    ) -> Result<ExtractStats> {
         info!("Extracting to: {}", options.output_dir.display());
 
         self.preflight_metadata_recovery().await?;
@@ -3186,7 +3222,8 @@ impl ArchiveReader {
             ))
         };
 
-        Self::extract_with_iterator(catalog, &mut iter, options).await
+        Self::extract_with_iterator_impl(catalog, &mut iter, options, ensure_owner_read_in_output)
+            .await
     }
 
     /// Verify the integrity of the archive
