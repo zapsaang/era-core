@@ -206,13 +206,15 @@ impl TryFrom<proto::ErasureCodeConfig> for ErasureCodeConfig {
     fn try_from(proto: proto::ErasureCodeConfig) -> Result<Self, Self::Error> {
         let parsed = Self {
             data_shards: u8::try_from(proto.data_shards).map_err(|_| {
-                crate::EraError::InvalidConfig("data_shards out of range (max 255)".into())
+                crate::EraError::CorruptedHeader("data_shards out of range (max 255)".into())
             })?,
             parity_shards: u8::try_from(proto.parity_shards).map_err(|_| {
-                crate::EraError::InvalidConfig("parity_shards out of range (max 255)".into())
+                crate::EraError::CorruptedHeader("parity_shards out of range (max 255)".into())
             })?,
         };
-        parsed.validate()?;
+        parsed
+            .validate()
+            .map_err(|e| crate::EraError::CorruptedHeader(e.to_string()))?;
         Ok(parsed)
     }
 }
@@ -342,6 +344,20 @@ impl TryFrom<proto::BlockLocation> for BlockLocation {
                         MAX_SHARDS
                     )));
                 }
+                if proto.shard_volumes.len() > MAX_SHARDS {
+                    return Err(crate::EraError::Deserialization(format!(
+                        "shard_volumes length ({}) exceeds maximum {}",
+                        proto.shard_volumes.len(),
+                        MAX_SHARDS
+                    )));
+                }
+                if proto.shard_offsets.len() != proto.shard_volumes.len() {
+                    return Err(crate::EraError::Deserialization(format!(
+                        "shard_offsets length ({}) must equal shard_volumes length ({})",
+                        proto.shard_offsets.len(),
+                        proto.shard_volumes.len()
+                    )));
+                }
                 let shard_volumes: Vec<u16> = proto
                     .shard_volumes
                     .into_iter()
@@ -354,30 +370,7 @@ impl TryFrom<proto::BlockLocation> for BlockLocation {
                         })
                     })
                     .collect::<Result<Vec<_>, _>>()?;
-                if shard_volumes.len() > MAX_SHARDS {
-                    return Err(crate::EraError::Deserialization(format!(
-                        "shard_volumes length ({}) exceeds maximum {}",
-                        shard_volumes.len(),
-                        MAX_SHARDS
-                    )));
-                }
-                if proto.shard_offsets.len() != shard_volumes.len() {
-                    return Err(crate::EraError::Deserialization(format!(
-                        "shard_offsets length ({}) must equal shard_volumes length ({})",
-                        proto.shard_offsets.len(),
-                        shard_volumes.len()
-                    )));
-                }
                 let info: ErasureBlockInfo = ei.try_into()?;
-                let expected_siblings =
-                    usize::from(info.data_shards) + usize::from(info.parity_shards) - 1;
-                if !proto.shard_offsets.is_empty() && proto.shard_offsets.len() != expected_siblings
-                {
-                    return Err(crate::EraError::Deserialization(format!(
-                        "shard_offsets length ({}) must be 0 or total_shards - 1 ({expected_siblings})",
-                        proto.shard_offsets.len()
-                    )));
-                }
                 crate::types::ShardLayout::Erasure {
                     info,
                     shard_offsets: proto.shard_offsets,
@@ -386,13 +379,17 @@ impl TryFrom<proto::BlockLocation> for BlockLocation {
             }
         };
 
-        Ok(Self {
+        let parsed = Self {
             volume_id,
             slot_index: proto.slot_index,
             physical_offset: proto.physical_offset,
             encrypted_size: proto.encrypted_size,
             shard_layout,
-        })
+        };
+        parsed
+            .validate()
+            .map_err(|e| crate::EraError::Deserialization(e.to_string()))?;
+        Ok(parsed)
     }
 }
 
@@ -443,17 +440,17 @@ impl TryFrom<proto::BlockChunkIndex> for BlockChunkIndex {
                 proto.count
             ))
         })?;
+        if usize::from(count) != proto.entries.len() {
+            return Err(crate::EraError::Deserialization(format!(
+                "BlockChunkIndex count ({count}) does not match entries length ({})",
+                proto.entries.len()
+            )));
+        }
         let entries: Vec<_> = proto
             .entries
             .into_iter()
             .map(|e| e.try_into())
             .collect::<Result<Vec<_>, _>>()?;
-        if usize::from(count) != entries.len() {
-            return Err(crate::EraError::Deserialization(format!(
-                "BlockChunkIndex count ({count}) does not match entries length ({})",
-                entries.len()
-            )));
-        }
         Ok(Self { count, entries })
     }
 }
@@ -591,9 +588,9 @@ impl TryFrom<proto::PackingConfig> for PackingConfig {
             flush_threshold: proto.flush_threshold as usize,
         };
         // Untrusted header/config values: reject before any packer allocation.
-        parsed.validate().map_err(|e| {
-            crate::EraError::Deserialization(format!("invalid packing configuration: {e}"))
-        })?;
+        parsed
+            .validate()
+            .map_err(|e| crate::EraError::CorruptedHeader(e.to_string()))?;
         Ok(parsed)
     }
 }
@@ -729,7 +726,7 @@ mod tests {
                 "out-of-range packing config must be rejected: {case:?}"
             ));
             assert!(
-                matches!(err, crate::EraError::Deserialization(_)),
+                matches!(err, crate::EraError::CorruptedHeader(_)),
                 "{err:?}"
             );
         }
@@ -744,8 +741,8 @@ mod tests {
             })
             .expect_err("invalid ErasureCodeConfig must be rejected");
             assert!(
-                matches!(err, crate::EraError::InvalidConfig(_)),
-                "expected InvalidConfig, got: {err:?}"
+                matches!(err, crate::EraError::CorruptedHeader(_)),
+                "expected CorruptedHeader, got: {err:?}"
             );
         }
     }
@@ -897,6 +894,67 @@ mod tests {
         assert!(
             ChunkIndexEntry::try_from(zero_len_entry).is_ok(),
             "empty chunk ChunkIndexEntry (offset 0, length 0) must remain valid"
+        );
+    }
+
+    #[test]
+    fn proto_try_from_rejects_oversized_or_mismatched_lists_before_element_conversion() {
+        let oversized_loc = proto::BlockLocation {
+            volume_id: vec![0x11; 16],
+            slot_index: 0,
+            physical_offset: 4224,
+            encrypted_size: 128,
+            erasure_info: Some(proto::ErasureBlockInfo {
+                data_shards: 4,
+                parity_shards: 2,
+                shard_size: 256,
+                original_len: 1024,
+            }),
+            shard_offsets: vec![4224],
+            shard_volumes: vec![u32::MAX; 10_000],
+        };
+        let loc_err = BlockLocation::try_from(oversized_loc)
+            .expect_err("oversized shard_volumes must be rejected before element conversion");
+        assert!(
+            matches!(&loc_err, crate::EraError::Deserialization(msg) if msg.contains("shard_volumes length")),
+            "expected length check before u16 conversion, got: {loc_err:?}"
+        );
+
+        let oversized_index = proto::BlockChunkIndex {
+            count: 1,
+            entries: vec![
+                proto::ChunkIndexEntry {
+                    hash: vec![0xAA; 3], // invalid hash length
+                    offset: 0,
+                    length: 1,
+                };
+                10_000
+            ],
+        };
+        let idx_err = BlockChunkIndex::try_from(oversized_index)
+            .expect_err("mismatched BlockChunkIndex length must be rejected before entry decode");
+        assert!(
+            matches!(&idx_err, crate::EraError::Deserialization(msg) if msg.contains("does not match entries length")),
+            "expected count/entries length check before entry decode, got: {idx_err:?}"
+        );
+    }
+
+    #[test]
+    fn archive_config_try_from_uses_corrupted_header_consistently() {
+        let mut bad_packing = proto::ArchiveConfig::from(ArchiveConfig::default());
+        bad_packing.packing.as_mut().unwrap().k_factor = 0;
+        let err_pack = ArchiveConfig::try_from(bad_packing).unwrap_err();
+        assert!(
+            matches!(err_pack, crate::EraError::CorruptedHeader(_)),
+            "expected CorruptedHeader for packing config, got: {err_pack:?}"
+        );
+
+        let mut bad_erasure = proto::ArchiveConfig::from(ArchiveConfig::default());
+        bad_erasure.erasure.as_mut().unwrap().data_shards = 0;
+        let err_ec = ArchiveConfig::try_from(bad_erasure).unwrap_err();
+        assert!(
+            matches!(err_ec, crate::EraError::CorruptedHeader(_)),
+            "expected CorruptedHeader for erasure config, got: {err_ec:?}"
         );
     }
 }

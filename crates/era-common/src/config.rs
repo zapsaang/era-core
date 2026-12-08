@@ -16,12 +16,18 @@ pub const MIN_KDF_MEMORY_PER_LANE_KIB: u32 = 8;
 pub const MAX_BLOCK_TARGET_SIZE: usize = 252 * 1024 * 1024;
 /// Minimum volume size (bytes) required to store headers and footers (aligned with `era_volume::MIN_VOLUME_SIZE`).
 pub const MIN_VOLUME_CONFIG_SIZE: u64 = 20_608;
-/// Maximum FastCDC minimum chunk size (64 MiB).
-pub const MAX_CHUNK_MIN_SIZE: usize = 64 * 1024 * 1024;
-/// Maximum FastCDC average chunk size (256 MiB).
-pub const MAX_CHUNK_AVG_SIZE: usize = 256 * 1024 * 1024;
-/// Maximum FastCDC maximum chunk size (1 GiB, fits within `u32`).
-pub const MAX_CHUNK_MAX_SIZE: usize = 1024 * 1024 * 1024;
+/// Minimum FastCDC minimum chunk size (64 B, aligned with `fastcdc::v2020::MINIMUM_MIN`).
+pub const MIN_CHUNK_MIN_SIZE: usize = 64;
+/// Maximum FastCDC minimum chunk size (1 MiB, aligned with `fastcdc::v2020::MINIMUM_MAX`).
+pub const MAX_CHUNK_MIN_SIZE: usize = 1_048_576;
+/// Minimum FastCDC average chunk size (256 B, aligned with `fastcdc::v2020::AVERAGE_MIN`).
+pub const MIN_CHUNK_AVG_SIZE: usize = 256;
+/// Maximum FastCDC average chunk size (4 MiB, aligned with `fastcdc::v2020::AVERAGE_MAX`).
+pub const MAX_CHUNK_AVG_SIZE: usize = 4_194_304;
+/// Minimum FastCDC maximum chunk size (1 KiB, aligned with `fastcdc::v2020::MAXIMUM_MIN`).
+pub const MIN_CHUNK_MAX_SIZE: usize = 1024;
+/// Maximum FastCDC maximum chunk size (16 MiB, aligned with `fastcdc::v2020::MAXIMUM_MAX`).
+pub const MAX_CHUNK_MAX_SIZE: usize = 16_777_216;
 
 /// Main archive configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -159,28 +165,31 @@ impl BlockConfig {
 impl ChunkingConfig {
     /// Validate FastCDC chunk size ordering and bounds.
     pub fn validate(&self) -> crate::Result<()> {
-        if self.min_size == 0 {
-            return Err(crate::EraError::InvalidConfig(
-                "Chunking min_size must be >= 1".into(),
-            ));
-        }
-        if self.min_size > MAX_CHUNK_MIN_SIZE {
-            return Err(crate::EraError::InvalidConfig(format!(
-                "Chunking min_size ({}) exceeds maximum ({MAX_CHUNK_MIN_SIZE})",
-                self.min_size
-            )));
-        }
-        if self.avg_size > MAX_CHUNK_AVG_SIZE {
-            return Err(crate::EraError::InvalidConfig(format!(
-                "Chunking avg_size ({}) exceeds maximum ({MAX_CHUNK_AVG_SIZE})",
-                self.avg_size
-            )));
-        }
-        if self.max_size > MAX_CHUNK_MAX_SIZE {
-            return Err(crate::EraError::InvalidConfig(format!(
-                "Chunking max_size ({}) exceeds maximum ({MAX_CHUNK_MAX_SIZE})",
-                self.max_size
-            )));
+        for (name, size, lower, upper) in [
+            (
+                "min_size",
+                self.min_size,
+                MIN_CHUNK_MIN_SIZE,
+                MAX_CHUNK_MIN_SIZE,
+            ),
+            (
+                "avg_size",
+                self.avg_size,
+                MIN_CHUNK_AVG_SIZE,
+                MAX_CHUNK_AVG_SIZE,
+            ),
+            (
+                "max_size",
+                self.max_size,
+                MIN_CHUNK_MAX_SIZE,
+                MAX_CHUNK_MAX_SIZE,
+            ),
+        ] {
+            if !(lower..=upper).contains(&size) {
+                return Err(crate::EraError::InvalidConfig(format!(
+                    "Chunking {name} ({size}) must be in {lower}..={upper} bytes"
+                )));
+            }
         }
         if self.min_size > self.avg_size {
             return Err(crate::EraError::InvalidConfig(format!(
@@ -539,5 +548,36 @@ mod tests {
             inverted_dist.validate().is_err(),
             "distribution.min_volumes > target_volumes must be rejected"
         );
+    }
+
+    #[test]
+    fn chunking_config_matches_fastcdc_v2020_bounds_and_erasure_defaults() {
+        let too_small = ChunkingConfig {
+            min_size: 1,
+            avg_size: 1,
+            max_size: 1,
+            ..Default::default()
+        };
+        assert!(
+            too_small.validate().is_err(),
+            "min_size=1 below FastCDC MINIMUM_MIN (64) must be rejected"
+        );
+
+        let too_large = ChunkingConfig {
+            min_size: 4096,
+            avg_size: 65536,
+            max_size: 32 * 1024 * 1024,
+            ..Default::default()
+        };
+        assert!(
+            too_large.validate().is_err(),
+            "max_size=32 MiB above FastCDC MAXIMUM_MAX (16 MiB) must be rejected"
+        );
+
+        let partial_erasure: ArchiveConfig =
+            serde_json::from_str(r#"{"erasure":{"data_shards":6}}"#)
+                .expect("partial ErasureCodeConfig JSON should fill default parity_shards");
+        assert_eq!(partial_erasure.erasure.unwrap().data_shards, 6);
+        assert_eq!(partial_erasure.erasure.unwrap().parity_shards, 2);
     }
 }

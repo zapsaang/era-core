@@ -106,7 +106,7 @@ pub struct BlockLocation {
     /// Size of the encrypted block (or first shard if erasure-coded)
     pub encrypted_size: u32,
     /// Shard layout — either `Single` or `Erasure { .. }`.
-    /// Enforced at the type level: no runtime `.validate()` needed.
+    /// Deserialized instances must still pass [`BlockLocation::validate`].
     pub shard_layout: ShardLayout,
 }
 
@@ -207,22 +207,7 @@ impl BlockLocation {
         shard_offsets: Vec<u64>,
         shard_volumes: Vec<u16>,
     ) -> crate::Result<Self> {
-        info.validate()?;
-        if shard_offsets.len() != shard_volumes.len() {
-            return Err(crate::EraError::InvalidConfig(format!(
-                "shard_offsets length ({}) must equal shard_volumes length ({})",
-                shard_offsets.len(),
-                shard_volumes.len()
-            )));
-        }
-        let expected_siblings = usize::from(info.data_shards) + usize::from(info.parity_shards) - 1;
-        if !shard_offsets.is_empty() && shard_offsets.len() != expected_siblings {
-            return Err(crate::EraError::InvalidConfig(format!(
-                "shard_offsets length ({}) must be 0 or total_shards - 1 ({expected_siblings})",
-                shard_offsets.len()
-            )));
-        }
-        Ok(Self {
+        let loc = Self {
             volume_id,
             slot_index,
             physical_offset,
@@ -232,12 +217,44 @@ impl BlockLocation {
                 shard_offsets,
                 shard_volumes,
             },
-        })
+        };
+        loc.validate()?;
+        Ok(loc)
     }
 
     /// Check if this block is erasure-coded.
     pub fn is_erasure_coded(&self) -> bool {
         matches!(self.shard_layout, ShardLayout::Erasure { .. })
+    }
+
+    /// Validate block location and any erasure shard layout invariants.
+    pub fn validate(&self) -> crate::Result<()> {
+        match &self.shard_layout {
+            ShardLayout::Single => Ok(()),
+            ShardLayout::Erasure {
+                info,
+                shard_offsets,
+                shard_volumes,
+            } => {
+                info.validate()?;
+                if shard_offsets.len() != shard_volumes.len() {
+                    return Err(crate::EraError::InvalidConfig(format!(
+                        "shard_offsets length ({}) must equal shard_volumes length ({})",
+                        shard_offsets.len(),
+                        shard_volumes.len()
+                    )));
+                }
+                let expected_siblings =
+                    usize::from(info.data_shards) + usize::from(info.parity_shards) - 1;
+                if !shard_offsets.is_empty() && shard_offsets.len() != expected_siblings {
+                    return Err(crate::EraError::InvalidConfig(format!(
+                        "shard_offsets length ({}) must be 0 or total_shards - 1 ({expected_siblings})",
+                        shard_offsets.len()
+                    )));
+                }
+                Ok(())
+            }
+        }
     }
 
     /// Get erasure info, if this block is erasure-coded.
@@ -297,7 +314,7 @@ pub struct BlockChunkIndex {
 
 /// Configuration for erasure coding
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct ErasureCodeConfig {
     /// Number of data shards
     pub data_shards: u8,
@@ -579,6 +596,34 @@ mod tests {
     fn block_header_verify_mismatched_length() {
         let header = BlockHeader::new(BlockType::Data, 10, 0);
         assert!(!header.verify(b"short"));
+    }
+
+    #[test]
+    fn deserialized_block_location_with_zero_data_shards_fails_validate() {
+        let json = r#"{
+            "volume_id": "00000000-0000-0000-0000-000000000000",
+            "slot_index": 0,
+            "physical_offset": 4224,
+            "encrypted_size": 128,
+            "shard_layout": {
+                "Erasure": {
+                    "info": {
+                        "data_shards": 0,
+                        "parity_shards": 2,
+                        "shard_size": 1024,
+                        "original_len": 0
+                    },
+                    "shard_offsets": [],
+                    "shard_volumes": []
+                }
+            }
+        }"#;
+        let loc: super::BlockLocation =
+            serde_json::from_str(json).expect("JSON deserializes structurally");
+        assert!(
+            loc.validate().is_err(),
+            "BlockLocation::validate() must reject data_shards = 0"
+        );
     }
 }
 
