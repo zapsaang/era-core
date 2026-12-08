@@ -9,7 +9,8 @@ use era_common::{
     EraError, ErasureCodeConfig, MatrixBlockLocation, MatrixDistributionConfig, MatrixShardEntry,
     Result, ShardHeader, VolumeId,
 };
-use era_storage::StorageBackend;
+use era_storage::{StorageBackend, StorageReader, StorageWriter};
+use rand::RngCore;
 use std::collections::{HashMap, HashSet};
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
@@ -169,11 +170,29 @@ pub struct ExistingAppendVolume {
     pub block_count: u32,
 }
 
+struct Phase1DropGuard<'a, B: StorageBackend> {
+    backend: &'a B,
+    pending_staged: HashSet<PathBuf>,
+    active: bool,
+}
+
+impl<B: StorageBackend> Drop for Phase1DropGuard<'_, B> {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        for staged in self.pending_staged.drain() {
+            self.backend.remove_sync_on_drop(&staged);
+        }
+    }
+}
+
 struct Phase2DropGuard<'a, B: StorageBackend> {
     backend: &'a B,
     snapshots: Vec<(PathBuf, PathBuf)>,
     published_new: Vec<PathBuf>,
     remaining_staged: HashSet<PathBuf>,
+    journal_path: Option<PathBuf>,
     overwritten_count: usize,
     active: bool,
 }
@@ -196,7 +215,117 @@ impl<B: StorageBackend> Drop for Phase2DropGuard<'_, B> {
             for staged in self.remaining_staged.drain() {
                 self.backend.remove_sync_on_drop(&staged);
             }
+            if let Some(ref journal) = self.journal_path {
+                self.backend.remove_sync_on_drop(journal);
+            }
         }
+    }
+}
+
+const FINALIZE_JOURNAL_MAGIC: &[u8; 8] = b"ERAJRNL1";
+
+#[derive(Debug)]
+struct FinalizeJournal {
+    snapshots: Vec<(PathBuf, PathBuf)>,
+    new_entries: Vec<(PathBuf, PathBuf)>,
+    existing_entries: Vec<(PathBuf, PathBuf)>,
+}
+
+impl FinalizeJournal {
+    fn encode(&self) -> Result<Vec<u8>> {
+        fn push_path_pairs(out: &mut Vec<u8>, pairs: &[(PathBuf, PathBuf)]) -> Result<()> {
+            let count = u32::try_from(pairs.len())
+                .map_err(|_| EraError::InvalidConfig("finalize journal list overflow".into()))?;
+            out.extend_from_slice(&count.to_le_bytes());
+            for (a, b) in pairs {
+                let a_str = a.to_str().ok_or_else(|| {
+                    EraError::InvalidConfig("non-UTF-8 path in finalize journal".into())
+                })?;
+                let b_str = b.to_str().ok_or_else(|| {
+                    EraError::InvalidConfig("non-UTF-8 path in finalize journal".into())
+                })?;
+                let a_len = u32::try_from(a_str.len()).map_err(|_| {
+                    EraError::InvalidConfig("finalize journal path too long".into())
+                })?;
+                let b_len = u32::try_from(b_str.len()).map_err(|_| {
+                    EraError::InvalidConfig("finalize journal path too long".into())
+                })?;
+                out.extend_from_slice(&a_len.to_le_bytes());
+                out.extend_from_slice(a_str.as_bytes());
+                out.extend_from_slice(&b_len.to_le_bytes());
+                out.extend_from_slice(b_str.as_bytes());
+            }
+            Ok(())
+        }
+
+        let mut out = Vec::with_capacity(256);
+        out.extend_from_slice(FINALIZE_JOURNAL_MAGIC);
+        push_path_pairs(&mut out, &self.snapshots)?;
+        push_path_pairs(&mut out, &self.new_entries)?;
+        push_path_pairs(&mut out, &self.existing_entries)?;
+        Ok(out)
+    }
+
+    fn decode(data: &[u8]) -> Result<Self> {
+        fn read_u32(data: &[u8], pos: &mut usize) -> Result<u32> {
+            let slice = data
+                .get(*pos..*pos + 4)
+                .ok_or_else(|| EraError::CorruptedHeader("truncated finalize journal".into()))?;
+            *pos += 4;
+            Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+        }
+
+        fn read_path(data: &[u8], pos: &mut usize) -> Result<PathBuf> {
+            let len = usize::try_from(read_u32(data, pos)?)
+                .map_err(|_| EraError::CorruptedHeader("invalid journal path length".into()))?;
+            let slice = data
+                .get(*pos..*pos + len)
+                .ok_or_else(|| EraError::CorruptedHeader("truncated journal path".into()))?;
+            *pos += len;
+            let s = std::str::from_utf8(slice).map_err(|_| {
+                EraError::CorruptedHeader("non-UTF-8 path in finalize journal".into())
+            })?;
+            Ok(PathBuf::from(s))
+        }
+
+        fn read_pairs(data: &[u8], pos: &mut usize) -> Result<Vec<(PathBuf, PathBuf)>> {
+            let count = usize::try_from(read_u32(data, pos)?)
+                .map_err(|_| EraError::CorruptedHeader("invalid journal pair count".into()))?;
+            if count > MAX_MANIFEST_VOLUMES {
+                return Err(EraError::CorruptedHeader(
+                    "finalize journal pair count exceeds MAX_MANIFEST_VOLUMES".into(),
+                ));
+            }
+            let mut out = Vec::with_capacity(count);
+            for _ in 0..count {
+                let a = read_path(data, pos)?;
+                let b = read_path(data, pos)?;
+                out.push((a, b));
+            }
+            Ok(out)
+        }
+
+        if data.len() < FINALIZE_JOURNAL_MAGIC.len()
+            || &data[..FINALIZE_JOURNAL_MAGIC.len()] != FINALIZE_JOURNAL_MAGIC
+        {
+            return Err(EraError::CorruptedHeader(
+                "invalid finalize journal magic".into(),
+            ));
+        }
+        let mut pos = FINALIZE_JOURNAL_MAGIC.len();
+        let snapshots = read_pairs(data, &mut pos)?;
+        let new_entries = read_pairs(data, &mut pos)?;
+        let existing_entries = read_pairs(data, &mut pos)?;
+        if pos != data.len() {
+            return Err(EraError::CorruptedHeader(
+                "trailing bytes in finalize journal".into(),
+            ));
+        }
+        Ok(Self {
+            snapshots,
+            new_entries,
+            existing_entries,
+        })
     }
 }
 
@@ -212,6 +341,53 @@ impl<B: StorageBackend> Drop for VolumePool<B> {
 }
 
 impl<B: StorageBackend> VolumePool<B> {
+    /// Return the sibling finalize-recovery journal filename for `base_path`.
+    pub fn finalize_journal_filename(base_path: &Path) -> Result<PathBuf> {
+        let vol0 = crate::volume_path(base_path, 0);
+        let vol0_name = extract_filename(&vol0)?;
+        Ok(PathBuf::from(format!(".{vol0_name}.era-finalize-journal")))
+    }
+
+    /// Roll back an interrupted Phase-2 multi-volume append recorded in the
+    /// sibling finalize journal, restoring any overwritten existing volumes from
+    /// rollback snapshots and removing uncommitted new/staged volumes.
+    ///
+    /// Returns `Ok(true)` if an interrupted Phase-2 journal was found and rolled
+    /// back, or `Ok(false)` if no journal exists.
+    pub async fn recover_interrupted_finalize(backend: &B, base_path: &Path) -> Result<bool> {
+        let journal_path = Self::finalize_journal_filename(base_path)?;
+        if !backend.exists(&journal_path).await {
+            return Ok(false);
+        }
+        let reader = backend.open_read(&journal_path).await?;
+        let raw = reader.read_all_from(0).await?;
+        drop(reader);
+        let journal = FinalizeJournal::decode(&raw)?;
+
+        for (target, snap) in journal.snapshots.iter().rev() {
+            if backend.exists(snap).await {
+                backend.rename_replace(snap, target).await?;
+            }
+        }
+        for (target, staged) in &journal.new_entries {
+            if backend.exists(target).await {
+                backend.delete(target).await?;
+            }
+            if backend.exists(staged).await {
+                let _ = backend.delete(staged).await;
+            }
+        }
+        for (_, staged) in &journal.existing_entries {
+            if backend.exists(staged).await {
+                let _ = backend.delete(staged).await;
+            }
+        }
+        if backend.exists(&journal_path).await {
+            backend.delete(&journal_path).await?;
+        }
+        Ok(true)
+    }
+
     /// Create a new volume pool.
     ///
     /// # Errors
@@ -691,15 +867,38 @@ impl<B: StorageBackend> VolumePool<B> {
             new_sequences.push(next_sequence);
         }
 
-        let old_writers = std::mem::replace(&mut self.writers, new_writers);
-        let old_sequences = std::mem::replace(&mut self.sequences, new_sequences);
-        for (seq, old_writer) in old_sequences.into_iter().zip(old_writers) {
-            self.stats
-                .volume_sizes
-                .push((seq, old_writer.current_size()));
-            let retired = old_writer.close_for_later_finalize().await?;
-            self.retired_volumes.push((seq, retired));
+        let mut old_writers = std::mem::take(&mut self.writers);
+        let mut old_sequences = std::mem::take(&mut self.sequences);
+        let mut newly_retired = Vec::with_capacity(volume_count);
+        let mut newly_sized = Vec::with_capacity(volume_count);
+
+        while !old_writers.is_empty() {
+            let seq = old_sequences.remove(0);
+            let old_writer = old_writers.remove(0);
+            let size = old_writer.current_size();
+            match old_writer.close_for_later_finalize().await {
+                Ok(retired) => {
+                    newly_sized.push((seq, size));
+                    newly_retired.push((seq, retired));
+                }
+                Err(err) => {
+                    self.retired_volumes.extend(newly_retired);
+                    self.stats.volume_sizes.extend(newly_sized);
+                    self.writers = old_writers;
+                    self.sequences = old_sequences;
+                    drop(new_writers);
+                    for path in created_files {
+                        let _ = self.backend.delete(&path).await;
+                    }
+                    return Err(err);
+                }
+            }
         }
+
+        self.writers = new_writers;
+        self.sequences = new_sequences;
+        self.retired_volumes.extend(newly_retired);
+        self.stats.volume_sizes.extend(newly_sized);
         self.active_canonical_slot = 0;
 
         self.stats.volume_count = usize::from(new_total);
@@ -1530,15 +1729,19 @@ impl<B: StorageBackend> VolumePool<B> {
             // `pending_staged` BEFORE any async I/O so partial Phase 1 failure leaks nothing.
             // Phase 2 publishes all newly created volumes BEFORE overwriting existing files,
             // and never deletes published new volumes once any existing file has been overwritten.
-            let mut pending_staged: HashSet<PathBuf> = HashSet::new();
+            let mut phase1_guard = Phase1DropGuard {
+                backend: &self.backend,
+                pending_staged: HashSet::new(),
+                active: true,
+            };
             for writer in &writers {
                 if let Some(staged) = writer.staged_path() {
-                    pending_staged.insert(staged.to_path_buf());
+                    phase1_guard.pending_staged.insert(staged.to_path_buf());
                 }
             }
             for (_, state) in &retired_volumes {
                 if let Some(ref staged) = state.staged_path {
-                    pending_staged.insert(staged.clone());
+                    phase1_guard.pending_staged.insert(staged.clone());
                 }
             }
 
@@ -1547,6 +1750,7 @@ impl<B: StorageBackend> VolumePool<B> {
 
             let mut writers_iter = writers.into_iter().enumerate();
             let mut retired_iter = retired_volumes.into_iter();
+            let pending_staged = &mut phase1_guard.pending_staged;
             let phase1_res: Result<()> = async {
                 for (i, mut writer) in &mut writers_iter {
                     let size = writer.current_size();
@@ -1622,7 +1826,9 @@ impl<B: StorageBackend> VolumePool<B> {
             if let Err(err) = phase1_res {
                 drop(writers_iter);
                 drop(retired_iter);
-                for staged in pending_staged {
+                let to_delete = std::mem::take(&mut phase1_guard.pending_staged);
+                phase1_guard.active = false;
+                for staged in to_delete {
                     let _ = self.backend.delete(&staged).await;
                 }
                 return Err(err);
@@ -1642,37 +1848,85 @@ impl<B: StorageBackend> VolumePool<B> {
                 }
             }
 
+            // Hand staged cleanup ownership directly from Phase 1 to Phase 2 guard.
+            phase1_guard.pending_staged.clear();
+            phase1_guard.active = false;
+
             let mut guard = Phase2DropGuard {
                 backend: &self.backend,
                 snapshots: Vec::with_capacity(existing_entries.len()),
                 published_new: Vec::with_capacity(new_entries.len()),
                 remaining_staged,
+                journal_path: None,
                 overwritten_count: 0,
                 active: true,
             };
 
+            let journal_path = Self::finalize_journal_filename(&self.config.base_path)?;
             let phase2_res: Result<()> = async {
                 static ROLLBACK_SEQ: std::sync::atomic::AtomicU64 =
                     std::sync::atomic::AtomicU64::new(0);
                 let pid = std::process::id();
                 for (target, _) in &existing_entries {
-                    let seq = ROLLBACK_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let snap_path = PathBuf::from(format!(
-                        "{}.era-rollback.{}.{}",
-                        target.to_string_lossy(),
-                        pid,
-                        seq
-                    ));
-                    self.backend
-                        .snapshot_for_rollback(target, &snap_path)
-                        .await?;
+                    let mut created_snap = None;
+                    for attempt in 0..16u8 {
+                        let seq = ROLLBACK_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let rand_suffix = rand::rngs::OsRng.next_u64();
+                        let snap_path = PathBuf::from(format!(
+                            "{}.era-rollback.{}.{}.{rand_suffix:016x}",
+                            target.to_string_lossy(),
+                            pid,
+                            seq
+                        ));
+                        match self.backend.snapshot_for_rollback(target, &snap_path).await {
+                            Ok(()) => {
+                                created_snap = Some(snap_path);
+                                break;
+                            }
+                            Err(EraError::Io(ref e))
+                                if e.kind() == std::io::ErrorKind::AlreadyExists
+                                    && attempt < 15 =>
+                            {
+                                continue;
+                            }
+                            Err(EraError::PermissionDenied { .. }) if attempt < 15 => {
+                                continue;
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    }
+                    let snap_path = created_snap.ok_or_else(|| {
+                        EraError::Io(std::io::Error::new(
+                            std::io::ErrorKind::AlreadyExists,
+                            "exhausted attempts creating rollback snapshot path",
+                        ))
+                    })?;
                     guard.snapshots.push((target.clone(), snap_path));
                 }
 
+                // Persist the Phase-2 intent journal before publishing any volume so
+                // a process crash mid-Phase-2 can deterministically roll back via
+                // `recover_interrupted_finalize`.
+                if !existing_entries.is_empty()
+                    && (!new_entries.is_empty() || existing_entries.len() > 1)
+                {
+                    let journal = FinalizeJournal {
+                        snapshots: guard.snapshots.clone(),
+                        new_entries: new_entries.clone(),
+                        existing_entries: existing_entries.clone(),
+                    };
+                    let encoded = journal.encode()?;
+                    guard.journal_path = Some(journal_path.clone());
+                    let mut jw = self.backend.create(&journal_path).await?;
+                    jw.append(&encoded).await?;
+                    jw.sync().await?;
+                    jw.close().await?;
+                }
+
                 for (target, staged) in &new_entries {
+                    guard.published_new.push(target.clone());
                     self.backend.rename_replace(staged, target).await?;
                     guard.remaining_staged.remove(staged);
-                    guard.published_new.push(target.clone());
                 }
                 for (target, staged) in &existing_entries {
                     self.backend.rename_replace(staged, target).await?;
@@ -1701,12 +1955,18 @@ impl<B: StorageBackend> VolumePool<B> {
                     for staged in &guard.remaining_staged {
                         let _ = self.backend.delete(staged).await;
                     }
+                    if let Some(ref jp) = guard.journal_path {
+                        let _ = self.backend.delete(jp).await;
+                    }
                 }
                 guard.active = false;
                 return Err(err);
             }
 
             guard.active = false;
+            if let Some(ref jp) = guard.journal_path {
+                let _ = self.backend.delete(jp).await;
+            }
             for (_, snap) in &guard.snapshots {
                 let _ = self.backend.delete(snap).await;
             }
@@ -2899,5 +3159,134 @@ mod tests {
             2,
             "VolumePool::open_append must populate append_start_positions for all volumes"
         );
+    }
+
+    #[tokio::test]
+    async fn r5_m07_rotate_volumes_error_on_second_close_preserves_unretired_writers() {
+        use era_storage::{LocalStorageReader, LocalStorageWriter, StorageMetadata};
+
+        #[derive(Clone)]
+        struct FailSecondCloseBackend {
+            inner: LocalStorageBackend,
+            close_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        }
+
+        struct FailSecondCloseWriter {
+            inner: LocalStorageWriter,
+            close_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        }
+
+        #[async_trait::async_trait]
+        impl era_storage::StorageWriter for FailSecondCloseWriter {
+            async fn append(&mut self, data: &[u8]) -> Result<u64> {
+                self.inner.append(data).await
+            }
+            async fn write_at(&mut self, offset: u64, data: &[u8]) -> Result<()> {
+                self.inner.write_at(offset, data).await
+            }
+            async fn sync(&mut self) -> Result<()> {
+                self.inner.sync().await
+            }
+            async fn sync_data(&mut self) -> Result<()> {
+                self.inner.sync_data().await
+            }
+            fn current_size(&self) -> u64 {
+                self.inner.current_size()
+            }
+            fn staged_path(&self) -> Option<&Path> {
+                self.inner.staged_path()
+            }
+            async fn truncate(&mut self, size: u64) -> Result<()> {
+                self.inner.truncate(size).await
+            }
+            async fn close(self) -> Result<()> {
+                self.inner.close().await
+            }
+            async fn close_without_commit(self) -> Result<Option<PathBuf>> {
+                let n = self
+                    .close_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if n == 1 {
+                    return Err(EraError::Io(std::io::Error::other(
+                        "injected second close failure",
+                    )));
+                }
+                self.inner.close_without_commit().await
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl StorageBackend for FailSecondCloseBackend {
+            type Writer = FailSecondCloseWriter;
+            type Reader = LocalStorageReader;
+
+            async fn create(&self, path: &Path) -> Result<Self::Writer> {
+                Ok(FailSecondCloseWriter {
+                    inner: self.inner.create(path).await?,
+                    close_calls: std::sync::Arc::clone(&self.close_calls),
+                })
+            }
+            async fn create_exclusive(&self, path: &Path) -> Result<Self::Writer> {
+                Ok(FailSecondCloseWriter {
+                    inner: self.inner.create_exclusive(path).await?,
+                    close_calls: std::sync::Arc::clone(&self.close_calls),
+                })
+            }
+            async fn rename_replace(&self, from: &Path, to: &Path) -> Result<()> {
+                self.inner.rename_replace(from, to).await
+            }
+            async fn create_staged_replace(&self, target: &Path) -> Result<Self::Writer> {
+                Ok(FailSecondCloseWriter {
+                    inner: self.inner.create_staged_replace(target).await?,
+                    close_calls: std::sync::Arc::clone(&self.close_calls),
+                })
+            }
+            async fn open_append(&self, path: &Path) -> Result<Self::Writer> {
+                Ok(FailSecondCloseWriter {
+                    inner: self.inner.open_append(path).await?,
+                    close_calls: std::sync::Arc::clone(&self.close_calls),
+                })
+            }
+            async fn open_read(&self, path: &Path) -> Result<Self::Reader> {
+                self.inner.open_read(path).await
+            }
+            async fn exists(&self, path: &Path) -> bool {
+                self.inner.exists(path).await
+            }
+            async fn delete(&self, path: &Path) -> Result<()> {
+                self.inner.delete(path).await
+            }
+            async fn stat(&self, path: &Path) -> Result<StorageMetadata> {
+                self.inner.stat(path).await
+            }
+            fn remove_sync_on_drop(&self, path: &Path) {
+                self.inner.remove_sync_on_drop(path);
+            }
+        }
+
+        let temp_dir = TempDir::new().unwrap();
+        let backend = FailSecondCloseBackend {
+            inner: LocalStorageBackend::new(temp_dir.path()),
+            close_calls: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        };
+        let config = VolumePoolConfig::new(temp_dir.path().join("rot_err"), 3);
+        let mut pool = VolumePool::create(backend, config, create_test_header())
+            .await
+            .unwrap();
+
+        let err = pool
+            .rotate_volumes()
+            .await
+            .expect_err("second close failure must fail rotate_volumes");
+        assert!(matches!(err, EraError::Io(_)), "{err:?}");
+        assert_eq!(
+            pool.sequences,
+            vec![2],
+            "unretired slot 2 must remain in active pool rather than being lost"
+        );
+        assert_eq!(pool.writers.len(), 1);
+        assert_eq!(pool.retired_volumes.len(), 1);
+        assert_eq!(pool.stats.volume_sizes.len(), 1);
+        assert_eq!(pool.stats.volume_count, 3);
     }
 }

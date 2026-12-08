@@ -48,13 +48,15 @@ pub(crate) struct RetiredVolumeState {
     last_index_block_id: u32,
     last_manifest_offset: u64,
     last_manifest_block_id: u32,
+    on_disk_needs_rewrite: bool,
     pub(crate) staged_path: Option<PathBuf>,
     staged_base_offset: Option<u64>,
 }
 
 impl RetiredVolumeState {
     pub(crate) fn has_stale_metadata_pointers(&self) -> bool {
-        self.checkpoint_cleared
+        self.on_disk_needs_rewrite
+            || self.checkpoint_cleared
             || self.last_catalog_offset != 0
             || self.last_index_offset != 0
             || self.last_manifest_offset != 0
@@ -67,6 +69,13 @@ impl RetiredVolumeState {
         retained_end: u64,
         block_count: u32,
     ) -> Self {
+        let on_disk_needs_rewrite = footer.has_catalog_location()
+            || footer.has_index()
+            || footer.has_manifest()
+            || footer.last_checkpoint_offset() != 0
+            || footer.last_checkpoint_block_id() != 0
+            || footer.data_end_offset() != retained_end
+            || footer.block_count() != block_count;
         let (last_checkpoint_offset, last_checkpoint_block_id) =
             if footer.last_checkpoint_offset() < retained_end {
                 (
@@ -121,6 +130,7 @@ impl RetiredVolumeState {
             last_index_block_id,
             last_manifest_offset,
             last_manifest_block_id,
+            on_disk_needs_rewrite,
             staged_path: None,
             staged_base_offset: None,
         }
@@ -1213,6 +1223,7 @@ impl<W: StorageWriter> VolumeWriter<W> {
             last_index_block_id: self.last_index_block_id,
             last_manifest_offset: self.last_manifest_offset,
             last_manifest_block_id: self.last_manifest_block_id,
+            on_disk_needs_rewrite: false,
             staged_path,
             staged_base_offset: self.staged_base_offset,
         })

@@ -28,12 +28,15 @@ enum FailureMode {
     NthRenameReplace(usize),
     /// Fail on the N-th rename_replace call and all subsequent rename_replace calls (simulates restore failure).
     FailFromRenameReplace(usize),
+    /// Yield `Poll::Pending` once when reopening `.era-tmp` during Phase 1.
+    YieldOnceOnStagedOpenAppend,
 }
 
 #[derive(Default)]
 struct FaultState {
     mode: Option<FailureMode>,
     rename_calls: usize,
+    yielded_once: bool,
     ops: Vec<String>,
 }
 
@@ -227,6 +230,36 @@ impl StorageBackend for RecordingFaultBackend {
     }
 
     async fn open_append(&self, path: &Path) -> Result<Self::Writer> {
+        let should_yield = {
+            let mut state = self.state.lock().unwrap();
+            if path.to_string_lossy().contains(".era-tmp")
+                && matches!(state.mode, Some(FailureMode::YieldOnceOnStagedOpenAppend))
+                && !state.yielded_once
+            {
+                state.yielded_once = true;
+                true
+            } else {
+                false
+            }
+        };
+        if should_yield {
+            struct YieldOnce(bool);
+            impl std::future::Future for YieldOnce {
+                type Output = ();
+                fn poll(
+                    mut self: std::pin::Pin<&mut Self>,
+                    _cx: &mut std::task::Context<'_>,
+                ) -> std::task::Poll<()> {
+                    if self.0 {
+                        std::task::Poll::Ready(())
+                    } else {
+                        self.0 = true;
+                        std::task::Poll::Pending
+                    }
+                }
+            }
+            YieldOnce(false).await;
+        }
         let should_fail = path.to_string_lossy().contains(".era-tmp")
             && matches!(
                 self.state.lock().unwrap().mode,
@@ -897,6 +930,351 @@ async fn r4_h03_non_ec_multi_volume_append_without_rotation_clears_retired_stale
         !r0_after.footer().unwrap().has_catalog_location(),
         "retired vol0 must clear stale catalog pointer even without volume rotation"
     );
+}
+
+#[tokio::test]
+async fn r5_h03_retired_volume_with_retained_end_below_catalog_clears_stale_pointers() {
+    let temp = TempDir::new().unwrap();
+    let backend = RecordingFaultBackend::new(temp.path());
+    let base_path = temp.path().join("r5_h03.era");
+    let pool_cfg = VolumePoolConfig::new(&base_path, 2);
+
+    let (v0_hdr, v0_ftr, v1_hdr, v1_ftr, v0_data_only_end) = {
+        let mut pool = VolumePool::create(backend.clone(), pool_cfg.clone(), test_header())
+            .await
+            .unwrap();
+        let (data_loc, _) = pool
+            .write_canonical_block_to_slot(0, &test_block(0, 0x11, 2048), BlockType::Data)
+            .await
+            .unwrap();
+        let data_only_end = data_loc.physical_offset + u64::from(data_loc.encrypted_size);
+        let (loc0, _) = pool
+            .write_canonical_block_to_slot(0, &test_block(1, 0x12, 1024), BlockType::Catalog)
+            .await
+            .unwrap();
+        let (loc1, _) = pool
+            .write_canonical_block_to_slot(1, &test_block(2, 0x22, 1024), BlockType::Catalog)
+            .await
+            .unwrap();
+        pool.finalize_with_catalogs(
+            &[
+                (loc0.physical_offset, loc0.encrypted_size, 1),
+                (loc1.physical_offset, loc1.encrypted_size, 2),
+            ],
+            None,
+        )
+        .await
+        .unwrap();
+
+        let r0 = VolumeReader::open(&backend, Path::new("r5_h03.era"))
+            .await
+            .unwrap();
+        let r1 = VolumeReader::open(&backend, Path::new("r5_h03.era.001"))
+            .await
+            .unwrap();
+        (
+            r0.header().clone(),
+            r0.footer().unwrap().clone(),
+            r1.header().clone(),
+            r1.footer().unwrap().clone(),
+            data_only_end,
+        )
+    };
+    assert!(v0_data_only_end <= v0_ftr.catalog_offset());
+
+    // Exact engine call pattern: retained_end <= catalog_offset without volume rotation.
+    let mut pool = VolumePool::open_append_non_ec_at(
+        backend.clone(),
+        pool_cfg,
+        vec![
+            era_volume::ExistingAppendVolume {
+                header: v0_hdr,
+                footer: v0_ftr.clone(),
+                retained_end: v0_data_only_end,
+                block_count: 1,
+            },
+            era_volume::ExistingAppendVolume {
+                header: v1_hdr,
+                footer: v1_ftr.clone(),
+                retained_end: DATA_REGION_START,
+                block_count: 0,
+            },
+        ],
+        vec![v0_data_only_end, DATA_REGION_START],
+    )
+    .await
+    .unwrap();
+    let (new_cat, _) = pool
+        .write_canonical_block_to_slot(0, &test_block(3, 0x33, 1024), BlockType::Catalog)
+        .await
+        .unwrap();
+    pool.finalize_with_catalogs(
+        &[(new_cat.physical_offset, new_cat.encrypted_size, 3)],
+        None,
+    )
+    .await
+    .unwrap();
+
+    let r0_after = VolumeReader::open(&backend, Path::new("r5_h03.era"))
+        .await
+        .unwrap();
+    let f0_after = r0_after.footer().unwrap();
+    assert!(
+        !f0_after.has_catalog_location(),
+        "retired vol0 must clear stale catalog pointer when retained_end <= catalog_offset"
+    );
+    assert_eq!(f0_after.data_end_offset(), v0_data_only_end);
+}
+
+#[tokio::test]
+async fn r5_h04_phase1_pending_cancel_and_rollback_collision() {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::task::{Context, Poll, Waker};
+
+    // Part A: cancelling Phase 1 while Pending must leave zero .era-tmp files.
+    {
+        let temp = TempDir::new().unwrap();
+        let backend = RecordingFaultBackend::new(temp.path());
+        let base_path = temp.path().join("r5_h04_cancel.era");
+        let pool_cfg = VolumePoolConfig::new(&base_path, 1).with_max_size(MIN_VOLUME_SIZE);
+
+        let mut header = test_header();
+        header.set_total_volumes(1);
+        {
+            let mut pool = VolumePool::create(backend.clone(), pool_cfg.clone(), header.clone())
+                .await
+                .unwrap();
+            pool.write_canonical_block(&test_block(0, 0x11, 10_000), BlockType::Data)
+                .await
+                .unwrap();
+            pool.finalize().await.unwrap();
+        }
+        let r0 = VolumeReader::open(&backend, Path::new("r5_h04_cancel.era"))
+            .await
+            .unwrap();
+        let f0 = r0.footer().unwrap().clone();
+        let h0 = r0.header().clone();
+        drop(r0);
+
+        let mut pool = VolumePool::open_append_single(
+            backend.clone(),
+            pool_cfg,
+            h0,
+            &f0,
+            vec![f0.data_end_offset()],
+        )
+        .await
+        .unwrap();
+        pool.write_canonical_block(&test_block(1, 0x22, 12_000), BlockType::Data)
+            .await
+            .unwrap();
+
+        backend.set_mode(FailureMode::YieldOnceOnStagedOpenAppend);
+        let mut fut = Box::pin(pool.finalize());
+        let mut cx = Context::from_waker(Waker::noop());
+        let poll = Pin::as_mut(&mut fut).poll(&mut cx);
+        assert!(
+            matches!(poll, Poll::Pending),
+            "expected Pending inside Phase 1, got {poll:?}"
+        );
+        drop(fut);
+
+        let leftover = list_tmp_files(temp.path());
+        assert!(
+            leftover.is_empty(),
+            "dropping finalize() during Phase 1 Pending must clean up all .era-tmp files: {leftover:?}"
+        );
+    }
+
+    // Part B: pre-existing `.era-rollback.{pid}.{seq}` collision must not fail Phase 2.
+    {
+        let temp = TempDir::new().unwrap();
+        let backend = RecordingFaultBackend::new(temp.path());
+        let base_path = temp.path().join("r5_h04_collide.era");
+        let pool_cfg = VolumePoolConfig::new(&base_path, 1).with_max_size(MIN_VOLUME_SIZE);
+
+        let mut header = test_header();
+        header.set_total_volumes(1);
+        {
+            let mut pool = VolumePool::create(backend.clone(), pool_cfg.clone(), header.clone())
+                .await
+                .unwrap();
+            pool.write_canonical_block(&test_block(0, 0x11, 10_000), BlockType::Data)
+                .await
+                .unwrap();
+            pool.finalize().await.unwrap();
+        }
+        let r0 = VolumeReader::open(&backend, Path::new("r5_h04_collide.era"))
+            .await
+            .unwrap();
+        let f0 = r0.footer().unwrap().clone();
+        let h0 = r0.header().clone();
+        drop(r0);
+
+        let mut pool = VolumePool::open_append_single(
+            backend.clone(),
+            pool_cfg,
+            h0,
+            &f0,
+            vec![f0.data_end_offset()],
+        )
+        .await
+        .unwrap();
+        pool.write_canonical_block(&test_block(1, 0x22, 12_000), BlockType::Data)
+            .await
+            .unwrap();
+
+        let pid = std::process::id();
+        for seq in 0..32 {
+            let planted = temp
+                .path()
+                .join(format!("r5_h04_collide.era.era-rollback.{pid}.{seq}"));
+            std::fs::write(planted, b"pre-existing-collision").unwrap();
+        }
+
+        pool.finalize()
+            .await
+            .expect("Phase 2 must use unpredictable rollback names and retry past collisions");
+    }
+
+    // Part C: simulated crash after publishing new volume `.001` before overwriting `vol0`.
+    {
+        let temp = TempDir::new().unwrap();
+        let backend = RecordingFaultBackend::new(temp.path());
+        let base_path = temp.path().join("r5_h04_crash.era");
+        let pool_cfg = VolumePoolConfig::new(&base_path, 1).with_max_size(MIN_VOLUME_SIZE);
+
+        let mut header = test_header();
+        header.set_total_volumes(1);
+        {
+            let mut pool = VolumePool::create(backend.clone(), pool_cfg.clone(), header.clone())
+                .await
+                .unwrap();
+            pool.write_canonical_block(&test_block(0, 0x11, 10_000), BlockType::Data)
+                .await
+                .unwrap();
+            pool.finalize().await.unwrap();
+        }
+        let baseline_vol0 = std::fs::read(&base_path).unwrap();
+
+        let r0 = VolumeReader::open(&backend, Path::new("r5_h04_crash.era"))
+            .await
+            .unwrap();
+        let f0 = r0.footer().unwrap().clone();
+        let h0 = r0.header().clone();
+        drop(r0);
+
+        #[derive(Clone)]
+        struct CaptureCrashStateBackend {
+            inner: LocalStorageBackend,
+            snapshot_dir: std::path::PathBuf,
+            root_dir: std::path::PathBuf,
+            renames: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        }
+        #[async_trait::async_trait]
+        impl StorageBackend for CaptureCrashStateBackend {
+            type Writer = LocalStorageWriter;
+            type Reader = LocalStorageReader;
+            async fn create(&self, path: &Path) -> Result<Self::Writer> {
+                self.inner.create(path).await
+            }
+            async fn create_exclusive(&self, path: &Path) -> Result<Self::Writer> {
+                self.inner.create_exclusive(path).await
+            }
+            async fn rename_replace(&self, from: &Path, to: &Path) -> Result<()> {
+                let n = self
+                    .renames
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if n == 1 {
+                    for entry in std::fs::read_dir(&self.root_dir).unwrap() {
+                        let entry = entry.unwrap();
+                        if entry.file_type().unwrap().is_file() {
+                            std::fs::copy(entry.path(), self.snapshot_dir.join(entry.file_name()))
+                                .unwrap();
+                        }
+                    }
+                    return Err(EraError::Io(std::io::Error::other("simulated SIGKILL")));
+                }
+                self.inner.rename_replace(from, to).await
+            }
+            async fn create_staged_replace(&self, target: &Path) -> Result<Self::Writer> {
+                self.inner.create_staged_replace(target).await
+            }
+            async fn open_append(&self, path: &Path) -> Result<Self::Writer> {
+                self.inner.open_append(path).await
+            }
+            async fn open_read(&self, path: &Path) -> Result<Self::Reader> {
+                self.inner.open_read(path).await
+            }
+            async fn exists(&self, path: &Path) -> bool {
+                self.inner.exists(path).await
+            }
+            async fn delete(&self, path: &Path) -> Result<()> {
+                self.inner.delete(path).await
+            }
+            async fn stat(&self, path: &Path) -> Result<StorageMetadata> {
+                self.inner.stat(path).await
+            }
+            async fn snapshot_for_rollback(&self, src: &Path, dst: &Path) -> Result<()> {
+                self.inner.snapshot_for_rollback(src, dst).await
+            }
+            fn remove_sync_on_drop(&self, path: &Path) {
+                self.inner.remove_sync_on_drop(path);
+            }
+        }
+
+        let crash_dir = TempDir::new().unwrap();
+        let run_dir = TempDir::new().unwrap();
+        std::fs::copy(&base_path, run_dir.path().join("r5_h04_crash.era")).unwrap();
+        let crash_backend = CaptureCrashStateBackend {
+            inner: LocalStorageBackend::new(run_dir.path()),
+            snapshot_dir: crash_dir.path().to_path_buf(),
+            root_dir: run_dir.path().to_path_buf(),
+            renames: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        };
+        let crash_cfg = VolumePoolConfig::new(run_dir.path().join("r5_h04_crash.era"), 1)
+            .with_max_size(MIN_VOLUME_SIZE);
+        let mut crash_pool = VolumePool::open_append_single(
+            crash_backend,
+            crash_cfg,
+            h0.clone(),
+            &f0,
+            vec![f0.data_end_offset()],
+        )
+        .await
+        .unwrap();
+        crash_pool
+            .write_canonical_block(&test_block(1, 0x22, 12_000), BlockType::Data)
+            .await
+            .unwrap();
+        let _ = crash_pool.finalize().await;
+
+        assert!(crash_dir.path().join("r5_h04_crash.era").exists());
+        assert!(crash_dir.path().join("r5_h04_crash.era.001").exists());
+
+        let recovered_backend = LocalStorageBackend::new(crash_dir.path());
+        let recovered = VolumePool::recover_interrupted_finalize(
+            &recovered_backend,
+            &crash_dir.path().join("r5_h04_crash.era"),
+        )
+        .await
+        .unwrap();
+        assert!(recovered, "interrupted Phase 2 journal must be recovered");
+        assert!(
+            !crash_dir.path().join("r5_h04_crash.era.001").exists(),
+            "uncommitted published new volume `.001` must be removed by recovery"
+        );
+        assert_eq!(
+            std::fs::read(crash_dir.path().join("r5_h04_crash.era")).unwrap(),
+            baseline_vol0,
+            "recovery must leave original vol0 byte-identical"
+        );
+        let reopened = VolumeReader::open(&recovered_backend, Path::new("r5_h04_crash.era"))
+            .await
+            .unwrap();
+        assert_eq!(reopened.header().total_volumes(), 1);
+    }
 }
 
 #[tokio::test]
