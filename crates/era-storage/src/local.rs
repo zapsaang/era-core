@@ -102,7 +102,9 @@ async fn link_no_follow(src: &Path, dst: &Path) -> std::io::Result<()> {
     })?;
 
     tokio::task::spawn_blocking(move || {
-        // Flag 0 ensures linkat never follows a symlink at `src` or `dst`.
+        // SAFETY: `c_src` and `c_dst` are valid NUL-terminated CStrings alive for this
+        // blocking call, `AT_FDCWD` resolves paths relative to cwd, and flag `0` forbids
+        // following symlinks at either endpoint.
         let rc = unsafe {
             libc::linkat(
                 libc::AT_FDCWD,
@@ -230,6 +232,9 @@ impl LocalStorageBackend {
             .map_err(|e| map_open_error(e, full_src))?;
         let src_len = verify_opened_regular_file(&src_file, full_src).await?;
 
+        // Declare cleanup guard before opening `writer` so `writer` always drops and
+        // closes its OS handle before `StagedCleanupGuard` removes the temp file.
+        let mut guard = StagedCleanupGuard(None);
         let (tmp_rel, mut writer) = {
             let mut last_err = None;
             let mut created = None;
@@ -266,7 +271,7 @@ impl LocalStorageBackend {
         };
 
         let full_tmp = self.resolve_path(&tmp_rel);
-        let mut guard = StagedCleanupGuard(Some(full_tmp.clone()));
+        guard.0 = Some(full_tmp.clone());
 
         let mut src_reader = tokio::io::BufReader::new(src_file);
         let mut buf = vec![0u8; 256 * 1024];
@@ -1068,7 +1073,8 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn create_staged_replace_retries_past_planted_symlink_and_empty_write_preserves_size() {
+    async fn create_staged_replace_ignores_predictable_legacy_symlink_and_empty_write_preserves_size(
+    ) {
         let temp_dir = TempDir::new().unwrap();
         let backend = LocalStorageBackend::new(temp_dir.path());
 
@@ -1082,7 +1088,13 @@ mod tests {
         let mut writer = backend
             .create_staged_replace(Path::new("target.era"))
             .await
-            .expect("create_staged_replace must avoid or retry past planted temp symlinks");
+            .expect(
+                "create_staged_replace must use randomized path immune to predictable symlinks",
+            );
+        assert!(
+            std::fs::symlink_metadata(&planted).is_ok(),
+            "predictable symlink must remain untouched"
+        );
         writer.write_at(1000, &[]).await.unwrap();
         assert_eq!(
             writer.current_size(),

@@ -868,25 +868,63 @@ impl<B: StorageBackend> VolumePool<B> {
             new_sequences.push(next_sequence);
         }
 
-        let mut old_writers = std::mem::take(&mut self.writers);
-        let mut old_sequences = std::mem::take(&mut self.sequences);
-        let mut newly_retired = Vec::with_capacity(volume_count);
-        let mut newly_sized = Vec::with_capacity(volume_count);
+        for writer in &mut self.writers {
+            if let Err(err) = writer.sync_writer().await {
+                drop(new_writers);
+                for path in created_files {
+                    let _ = self.backend.delete(&path).await;
+                }
+                return Err(err);
+            }
+        }
 
-        while !old_writers.is_empty() {
-            let seq = old_sequences.remove(0);
-            let old_writer = old_writers.remove(0);
+        struct RotateRollbackGuard<'a, B: StorageBackend> {
+            pool: &'a mut VolumePool<B>,
+            old_writers: Vec<VolumeWriter<B::Writer>>,
+            old_sequences: Vec<u16>,
+            newly_retired: Vec<(u16, RetiredVolumeState)>,
+            newly_sized: Vec<(u16, u64)>,
+            committed: bool,
+        }
+
+        impl<B: StorageBackend> Drop for RotateRollbackGuard<'_, B> {
+            fn drop(&mut self) {
+                if !self.committed {
+                    self.pool
+                        .retired_volumes
+                        .extend(std::mem::take(&mut self.newly_retired));
+                    self.pool
+                        .stats
+                        .volume_sizes
+                        .extend(std::mem::take(&mut self.newly_sized));
+                    self.pool.writers = std::mem::take(&mut self.old_writers);
+                    self.pool.sequences = std::mem::take(&mut self.old_sequences);
+                }
+            }
+        }
+
+        let old_writers = std::mem::take(&mut self.writers);
+        let old_sequences = std::mem::take(&mut self.sequences);
+        let mut rot_guard = RotateRollbackGuard {
+            pool: self,
+            old_writers,
+            old_sequences,
+            newly_retired: Vec::with_capacity(volume_count),
+            newly_sized: Vec::with_capacity(volume_count),
+            committed: false,
+        };
+
+        while !rot_guard.old_writers.is_empty() {
+            let seq = rot_guard.old_sequences.remove(0);
+            let old_writer = rot_guard.old_writers.remove(0);
             let size = old_writer.current_size();
             match old_writer.close_for_later_finalize().await {
                 Ok(retired) => {
-                    newly_sized.push((seq, size));
-                    newly_retired.push((seq, retired));
+                    rot_guard.newly_sized.push((seq, size));
+                    rot_guard.newly_retired.push((seq, retired));
                 }
                 Err(err) => {
-                    self.retired_volumes.extend(newly_retired);
-                    self.stats.volume_sizes.extend(newly_sized);
-                    self.writers = old_writers;
-                    self.sequences = old_sequences;
+                    drop(rot_guard);
                     drop(new_writers);
                     for path in created_files {
                         let _ = self.backend.delete(&path).await;
@@ -895,6 +933,11 @@ impl<B: StorageBackend> VolumePool<B> {
                 }
             }
         }
+
+        let newly_retired = std::mem::take(&mut rot_guard.newly_retired);
+        let newly_sized = std::mem::take(&mut rot_guard.newly_sized);
+        rot_guard.committed = true;
+        drop(rot_guard);
 
         self.writers = new_writers;
         self.sequences = new_sequences;
@@ -1917,8 +1960,8 @@ impl<B: StorageBackend> VolumePool<B> {
                         existing_entries: existing_entries.clone(),
                     };
                     let encoded = journal.encode()?;
+                    let mut jw = self.backend.create_exclusive(&journal_path).await?;
                     guard.journal_path = Some(journal_path.clone());
-                    let mut jw = self.backend.create(&journal_path).await?;
                     jw.append(&encoded).await?;
                     jw.sync().await?;
                     jw.close().await?;
@@ -3243,6 +3286,102 @@ mod tests {
         assert_eq!(pool.retired_volumes.len(), 1);
         assert_eq!(pool.stats.volume_sizes.len(), 1);
         assert_eq!(pool.stats.volume_count, 3);
+    }
+
+    #[tokio::test]
+    async fn r5_m07_finalize_rejects_unrecovered_journal_file() {
+        use era_common::{BlockId, BlockType, EncryptedMacroBlock};
+        use era_storage::{LocalStorageBackend, StorageBackend, StorageWriter};
+
+        let temp_dir = TempDir::new().unwrap();
+        let base_path = temp_dir.path().join("journal_collision.era");
+        let journal_name =
+            VolumePool::<LocalStorageBackend>::finalize_journal_filename(&base_path).unwrap();
+
+        let backend = LocalStorageBackend::new(temp_dir.path());
+        let config = VolumePoolConfig::new(&base_path, 1);
+        let mut pool = VolumePool::create(backend.clone(), config, create_test_header())
+            .await
+            .unwrap();
+        let blk = EncryptedMacroBlock {
+            block_id: BlockId::new(0),
+            data: bytes::Bytes::from(vec![0x11u8; 4096]),
+            original_size: 4096,
+            compressed_size: 4096,
+            chunk_count: 1,
+        };
+        pool.write_canonical_block(&blk, BlockType::Data)
+            .await
+            .unwrap();
+        pool.finalize().await.unwrap();
+
+        let vr = crate::VolumeReader::open(&backend, base_path.file_name().unwrap().as_ref())
+            .await
+            .unwrap();
+        let footer = vr.footer().unwrap().clone();
+        let retained_end = footer.data_end_offset();
+        let existing = vec![ExistingAppendVolume {
+            header: vr.header().clone(),
+            footer,
+            retained_end,
+            block_count: 1,
+        }];
+        drop(vr);
+
+        let mut append_pool = VolumePool::open_append_non_ec_at(
+            backend.clone(),
+            VolumePoolConfig::new(&base_path, 1),
+            existing,
+            vec![retained_end],
+        )
+        .await
+        .unwrap();
+        let blk2 = EncryptedMacroBlock {
+            block_id: BlockId::new(1),
+            data: bytes::Bytes::from(vec![0x22u8; 4096]),
+            original_size: 4096,
+            compressed_size: 4096,
+            chunk_count: 1,
+        };
+        append_pool
+            .write_canonical_block(&blk2, BlockType::Data)
+            .await
+            .unwrap();
+        // Force a 2-entry Phase-2 journal condition by adding a second volume via rotate.
+        append_pool.rotate_volumes().await.unwrap();
+        let blk3 = EncryptedMacroBlock {
+            block_id: BlockId::new(2),
+            data: bytes::Bytes::from(vec![0x33u8; 4096]),
+            original_size: 4096,
+            compressed_size: 4096,
+            chunk_count: 1,
+        };
+        append_pool
+            .write_canonical_block(&blk3, BlockType::Data)
+            .await
+            .unwrap();
+
+        // Plant an unrecovered crash journal beside the archive.
+        let mut jw = backend.create(&journal_name).await.unwrap();
+        jw.append(b"sentinel-crash-journal").await.unwrap();
+        jw.close().await.unwrap();
+
+        let err = append_pool
+            .finalize()
+            .await
+            .expect_err("Phase-2 finalize must not silently overwrite an unrecovered journal");
+        assert!(
+            matches!(err, EraError::Io(_) | EraError::IntegrityError(_)),
+            "{err:?}"
+        );
+        let preserved = backend
+            .open_read(&journal_name)
+            .await
+            .unwrap()
+            .read_all_from(0)
+            .await
+            .unwrap();
+        assert_eq!(preserved.as_ref(), b"sentinel-crash-journal");
     }
 
     #[tokio::test]

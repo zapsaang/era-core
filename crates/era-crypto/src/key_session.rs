@@ -808,4 +808,27 @@ mod tests {
             "2-of-2 Shamir shares of zero MK must emit 0x00 bytes with probability 1/256 per byte"
         );
     }
+
+    #[test]
+    fn shamir_split_and_reconstruct_reject_invalid_bounds_and_lengths() {
+        let mk = [0x42u8; 32];
+        assert!(
+            split_master_key(&mk, 1, 2).is_err(),
+            "split_master_key must reject threshold < 2"
+        );
+        assert!(
+            split_master_key(&mk, 3, 2).is_err(),
+            "split_master_key must reject total_shares < threshold"
+        );
+
+        let shares = split_master_key(&mk, 2, 3).unwrap();
+        assert!(
+            reconstruct_master_key(&shares[..1], 2).is_err(),
+            "reconstruct_master_key must reject fewer than threshold shares"
+        );
+        assert!(
+            reconstruct_master_key(&[vec![1u8; 32], vec![2u8; 32]], 2).is_err(),
+            "reconstruct_master_key must reject share length != 33"
+        );
+    }
 }

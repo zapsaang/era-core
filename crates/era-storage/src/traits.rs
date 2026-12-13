@@ -171,11 +171,13 @@ pub trait StorageBackend: Send + Sync {
             }
         };
 
-        let mut writer = self.create_exclusive(&tmp_dst).await?;
+        // Declare drop guard before opening `writer` so `writer` closes before delete on error.
         let mut guard = SnapshotDropGuard {
             backend: self,
-            path: Some(tmp_dst.clone()),
+            path: None,
         };
+        let mut writer = self.create_exclusive(&tmp_dst).await?;
+        guard.path = Some(tmp_dst.clone());
 
         let mut offset = 0u64;
         while offset < total {

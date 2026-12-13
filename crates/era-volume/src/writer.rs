@@ -1222,6 +1222,11 @@ impl<W: StorageWriter> VolumeWriter<W> {
         superheader_digest(&self.header)
     }
 
+    /// Flush and sync buffered writes before retiring a volume writer.
+    pub(crate) async fn sync_writer(&mut self) -> Result<()> {
+        self.writer.sync().await
+    }
+
     /// Close the underlying writer handle while preserving state for deferred finalization.
     pub(crate) async fn close_for_later_finalize(self) -> Result<RetiredVolumeState> {
         let staged_path = self.writer.close_without_commit().await?;

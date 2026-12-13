@@ -333,6 +333,8 @@ impl<R: StorageReader> VolumeReader<R> {
         location: &BlockLocation,
         erasure_info: &ErasureBlockInfo,
     ) -> Result<Vec<(usize, Option<Bytes>)>> {
+        erasure_info.validate()?;
+
         fn advance_after_corrupt_shard(
             offset: u64,
             shard_size: u32,
@@ -545,6 +547,14 @@ impl<R: StorageReader> VolumeReader<R> {
     ) -> Result<Vec<BlockLocation>> {
         const SCAN_WINDOW_BYTES: usize = 256 * 1024;
 
+        let miss_step = |misses: u64| -> u64 {
+            if misses >= MAX_CONSECUTIVE_SCAN_MISSES {
+                BlockHeader::SIZE as u64
+            } else {
+                1
+            }
+        };
+
         let (start_offset, end_offset) = self.data_region();
         let mut current_offset = start_offset;
         let mut found_blocks = Vec::new();
@@ -596,11 +606,9 @@ impl<R: StorageReader> VolumeReader<R> {
                     }
                     _ => {
                         consecutive_misses += 1;
-                        if consecutive_misses >= MAX_CONSECUTIVE_SCAN_MISSES {
-                            current_offset += BlockHeader::SIZE as u64;
-                        } else {
-                            current_offset += 1;
-                        }
+                        current_offset = buf_end.saturating_add(miss_step(consecutive_misses));
+                        buf.clear();
+                        buf_start = current_offset;
                         continue;
                     }
                 }
@@ -691,7 +699,7 @@ impl<R: StorageReader> VolumeReader<R> {
             }
 
             consecutive_misses += 1;
-            current_offset += 1;
+            current_offset = current_offset.saturating_add(miss_step(consecutive_misses));
         }
 
         tracing::info!(
@@ -1170,6 +1178,108 @@ mod tests {
             "oversized BlockHeader false match must not jump +16 over adjacent valid IndexManifest"
         );
         assert_eq!(found_real[0].physical_offset, real_off as u64);
+
+        // Case D: after MAX_CONSECUTIVE_SCAN_MISSES, coarse stepping advances by BlockHeader::SIZE (16).
+        // A valid IndexManifest at +1 past threshold is stepped over, while +16 is discovered.
+        let mut coarse_vol =
+            vec![0xFFu8; DATA_REGION_START as usize + (MAX_CONSECUTIVE_SCAN_MISSES as usize) + 128];
+        let threshold_off = DATA_REGION_START as usize + MAX_CONSECUTIVE_SCAN_MISSES as usize;
+        let missed_hdr = BlockHeader::new(
+            BlockType::IndexManifest,
+            payload.len() as u32,
+            era_common::compute_shard_crc(payload),
+        );
+        coarse_vol[threshold_off + 1..threshold_off + 1 + BlockHeader::SIZE]
+            .copy_from_slice(&missed_hdr.to_bytes());
+        coarse_vol[threshold_off + 1 + BlockHeader::SIZE
+            ..threshold_off + 1 + BlockHeader::SIZE + payload.len()]
+            .copy_from_slice(payload);
+        let vr_coarse_skip = VolumeReader {
+            reader: CountingReader {
+                data: coarse_vol.clone(),
+                bytes_read: Arc::new(AtomicUsize::new(0)),
+                read_calls: Arc::new(AtomicUsize::new(0)),
+            },
+            header: make_test_header(),
+            footer: None,
+            header_recovered_from_backup: false,
+            footer_recovered_from_backup: false,
+        };
+        let skipped = vr_coarse_skip
+            .scan_for_typed_blocks(BlockType::IndexManifest)
+            .await
+            .unwrap();
+        assert!(
+            skipped.is_empty(),
+            "scan must step by +16 once consecutive_misses reaches MAX_CONSECUTIVE_SCAN_MISSES"
+        );
+
+        let aligned_off = threshold_off - 1 + BlockHeader::SIZE;
+        let mut aligned_vol =
+            vec![0xFFu8; DATA_REGION_START as usize + (MAX_CONSECUTIVE_SCAN_MISSES as usize) + 128];
+        aligned_vol[aligned_off..aligned_off + BlockHeader::SIZE]
+            .copy_from_slice(&missed_hdr.to_bytes());
+        aligned_vol
+            [aligned_off + BlockHeader::SIZE..aligned_off + BlockHeader::SIZE + payload.len()]
+            .copy_from_slice(payload);
+        let vr_coarse_hit = VolumeReader {
+            reader: CountingReader {
+                data: aligned_vol,
+                bytes_read: Arc::new(AtomicUsize::new(0)),
+                read_calls: Arc::new(AtomicUsize::new(0)),
+            },
+            header: make_test_header(),
+            footer: None,
+            header_recovered_from_backup: false,
+            footer_recovered_from_backup: false,
+        };
+        let hit = vr_coarse_hit
+            .scan_for_typed_blocks(BlockType::IndexManifest)
+            .await
+            .unwrap();
+        assert_eq!(hit.len(), 1);
+        assert_eq!(hit[0].physical_offset, aligned_off as u64);
+    }
+
+    #[tokio::test]
+    async fn r5_h15_read_erasure_shards_validates_erasure_info() {
+        use era_common::{BlockLocation, ErasureBlockInfo, VolumeId};
+        use era_storage::MemoryStorageBackend;
+
+        let backend = MemoryStorageBackend::new();
+        let path = Path::new("invalid_ec_info.era");
+        let writer = VolumeWriter::create(&backend, path, make_test_header())
+            .await
+            .unwrap();
+        writer.finalize().await.unwrap();
+        let vr = VolumeReader::open(&backend, path).await.unwrap();
+        let loc = BlockLocation::single(VolumeId::new(), 0, DATA_REGION_START, 0);
+
+        for invalid in [
+            ErasureBlockInfo {
+                data_shards: 0,
+                parity_shards: 2,
+                shard_size: 64,
+                original_len: 0,
+            },
+            ErasureBlockInfo {
+                data_shards: 2,
+                parity_shards: 2,
+                shard_size: 0,
+                original_len: 0,
+            },
+            ErasureBlockInfo {
+                data_shards: 200,
+                parity_shards: 56,
+                shard_size: 64,
+                original_len: 64,
+            },
+        ] {
+            assert!(
+                vr.read_erasure_shards(&loc, &invalid).await.is_err(),
+                "read_erasure_shards must reject invalid ErasureBlockInfo: {invalid:?}"
+            );
+        }
     }
 
     #[tokio::test]

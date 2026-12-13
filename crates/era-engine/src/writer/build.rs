@@ -202,6 +202,11 @@ async fn prepare_append_state(
                 "Invalid output path",
             )))?;
     let base_str = base_filename.to_string_lossy();
+    let _ = VolumePool::<LocalStorageBackend>::recover_interrupted_finalize(
+        backend,
+        Path::new(base_str.as_ref()),
+    )
+    .await?;
     ensure_no_stale_cow_tmp_files(output_dir, base_str.as_ref()).await?;
     let vol0_reader =
         VolumeReader::<era_storage::LocalStorageReader>::open(backend, Path::new(base_filename))
