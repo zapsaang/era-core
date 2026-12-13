@@ -93,9 +93,10 @@ fn resid_high02_cli_non_ec_header_plus_data_damage_error_does_not_mention_erasur
         .assert()
         .success();
 
-    let original_header = fs::read(&archive).unwrap()[..HEADER_SIZE].to_vec();
     corrupt_header_magic(&archive);
     corrupt_volume_data(&archive);
+    let damaged_snapshot = fs::read(&archive).unwrap();
+    let bak_path = archive.with_extension("era.bak");
 
     let repair_assert = era_cmd()
         .args([
@@ -108,9 +109,13 @@ fn resid_high02_cli_non_ec_header_plus_data_damage_error_does_not_mention_erasur
         .assert()
         .failure();
     assert_eq!(
-        &fs::read(&archive).unwrap()[..HEADER_SIZE],
-        original_header,
-        "non-EC repair --force must still restore authenticated primary header even when data is damaged"
+        fs::read(&archive).unwrap(),
+        damaged_snapshot,
+        "R5-L09: non-EC repair --force with unrecoverable data damage must fail before creating .era.bak or partial metadata writes"
+    );
+    assert!(
+        !bak_path.exists(),
+        "R5-L09: failed non-EC repair must not create .era.bak"
     );
     let combined = format!(
         "{}\n{}",

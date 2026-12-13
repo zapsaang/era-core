@@ -1198,12 +1198,6 @@ pub async fn repair_archive_with_providers(
     let salt = *header.salt();
     let epoch = header.epoch_id();
 
-    if erasure_config.is_none() && verify_stats.as_ref().is_some_and(|stats| !stats.is_ok()) {
-        return Err(EraError::IntegrityError(
-            "Non-erasure archive has damage beyond its recoverable headers".into(),
-        ));
-    }
-
     // Create backup if requested
     if options.create_backup && !options.dry_run {
         let backup_path = path.with_extension("era.bak");
