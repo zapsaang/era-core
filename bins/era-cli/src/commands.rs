@@ -1103,8 +1103,20 @@ fn collect_create_inputs(
             let stored_path = path.file_name().map(PathBuf::from).ok_or_else(|| {
                 anyhow::anyhow!("Input file path has no valid file name: {}", path.display())
             })?;
+            // Resolve an explicitly named CLI file symlink once to its target regular file so
+            // engine/ingest `O_NOFOLLOW` leaf opens succeed while keeping `stored_path` as the link name.
+            let disk_path = if std::fs::symlink_metadata(path)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false)
+            {
+                path.canonicalize().with_context(|| {
+                    format!("Failed to resolve symlink input '{}'", path.display())
+                })?
+            } else {
+                path.to_path_buf()
+            };
             validate_and_register_create_entry(
-                path.to_path_buf(),
+                disk_path,
                 stored_path,
                 &mut seen_stored_paths,
                 &mut files_to_process,
