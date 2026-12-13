@@ -35,8 +35,8 @@ mod volume_count_boundary_tests {
         let input = create_test_file(temp.path(), "test.txt", b"volumes zero test");
         let archive = temp.path().join("vol0.era");
 
-        // Create with --volumes 0 - should not crash
-        let binding = era_cmd()
+        // Create with --volumes 0 - converted to --volumes 1 via .max(1)
+        era_cmd()
             .args([
                 "create",
                 input.to_str().unwrap(),
@@ -47,20 +47,11 @@ mod volume_count_boundary_tests {
                 "--volumes",
                 "0",
             ])
-            .assert();
-        let output = binding.get_output();
+            .assert()
+            .success();
 
-        // The command either succeeds (converted to --volumes 1) or fails with a proper error
-        // Both are acceptable - the key is it shouldn't panic or crash
-        if output.status.success() {
-            // If it succeeds, verify we got exactly 1 volume (0 -> 1 conversion)
-            let count = count_volume_files(&archive);
-            assert_eq!(count, 1, "--volumes 0 should create exactly 1 volume");
-        } else {
-            // If it fails, it should be with a clear error message, not a crash
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            eprintln!("Note: --volumes 0 failed with: {}", stderr);
-        }
+        let count = count_volume_files(&archive);
+        assert_eq!(count, 1, "--volumes 0 should create exactly 1 volume");
     }
 
     /// Test that --volumes 1 works correctly (baseline).

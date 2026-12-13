@@ -931,23 +931,12 @@ fn test_v7_f11a_bloom_yes_store_no_during_buffer() {
         "Bloom must contain the entry"
     );
 
-    // But store.get() doesn't find it (it's in the buffer, not Redb)
+    // Entry is in the buffer (< BATCH_SIZE), not flushed to Redb yet
     let store_result = builder.store().get(&test_hash(42)).unwrap();
-
-    // This documents the consistency window
-    if store_result.is_none() {
-        eprintln!(
-            "V7-F11: CONFIRMED — bloom says entry exists, but store.get() returns None. \
-             Entry is in the buffer, not yet flushed to Redb. This is a consistency \
-             window where bloom_contains()==true but actual lookup would fail if store \
-             were queried directly (bypassing the buffer)."
-        );
-    } else {
-        eprintln!(
-            "V7-F11: Entry found in store despite being in buffer. \
-             Buffer may have been flushed eagerly."
-        );
-    }
+    assert!(
+        store_result.is_none(),
+        "V7-F11: single entry below BATCH_SIZE must still reside in buffer, not Redb"
+    );
 }
 
 // ============================================================================

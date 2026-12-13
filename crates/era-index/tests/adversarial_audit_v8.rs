@@ -447,36 +447,18 @@ fn f6a_from_memory_with_pre_populated_meta() {
     // Entries that should map to pages starting after the existing one
     let entries: Vec<IndexEntry> = (1000..1100).map(make_entry).collect();
 
-    // from_memory will add pages to the already-populated meta
-    let result = IndexReader::from_memory(meta, entries);
-
-    // This might succeed (if the new pages come after the existing one)
-    // but creates a fragile state. The existing page at block 99 has no
-    // corresponding embedded_pages entry, so lookups will fail.
-    match result {
-        Ok(reader) => {
-            // The reader has pages from the input meta + new pages.
-            // But lookups for hashes 0-999 will fail because there's
-            // no embedded page for block 99.
-            let result = reader.lookup(&test_hash(500));
-            // This should fail or return None since block 99 has no data
-            match result {
-                Ok(None) => {
-                    // Expected - the page exists in meta but has no embedded data
-                    // This is a silent data loss scenario
-                }
-                Ok(Some(_)) => {
-                    panic!("Should not find data for a phantom page");
-                }
-                Err(_) => {
-                    // Also acceptable - error accessing phantom page
-                }
-            }
-        }
-        Err(_) => {
-            // If ordering fails, that's also valid behavior
-        }
-    }
+    // from_memory clears caller-supplied meta pages and builds only from entries
+    let reader = IndexReader::from_memory(meta, entries)
+        .expect("from_memory clears pre-existing meta pages and builds from entries");
+    assert_eq!(reader.meta_page_count(), 1);
+    assert!(
+        reader.lookup(&test_hash(500)).unwrap().is_none(),
+        "Pre-existing phantom page hashes must not remain lookupable"
+    );
+    assert!(
+        reader.lookup(&test_hash(1050)).unwrap().is_some(),
+        "Entries supplied to from_memory must be lookupable"
+    );
 }
 
 #[test]

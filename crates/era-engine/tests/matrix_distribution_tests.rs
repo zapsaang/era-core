@@ -381,41 +381,23 @@ async fn test_matrix_distribution_fault_tolerance() {
     assert!(!vol2_path.exists(), "Volume 2 should be deleted");
     assert!(!vol4_path.exists(), "Volume 4 should be deleted");
 
-    // Attempt to read and extract - should succeed with 4 remaining volumes
-    // Note: This tests the reader's ability to handle missing volumes gracefully
-    let reader_result = ArchiveReader::open(&base_path, "").await;
+    // Attempt to read and extract - MUST succeed with 4 remaining volumes (4+2 RS parity)
+    let mut reader = ArchiveReader::open(&base_path, "")
+        .await
+        .expect("Failed to open archive with 2 missing volumes under 4+2 RS matrix distribution");
+    let files = reader.list_files().await.expect("Failed to list files");
+    assert_eq!(files.len(), 1);
 
-    // The reader should either succeed with graceful degradation or return a clear error
-    match reader_result {
-        Ok(mut reader) => {
-            let files = reader.list_files().await.expect("Failed to list files");
-            assert_eq!(files.len(), 1);
+    let extract_dir = temp_dir.path().join("extract");
+    let options = ExtractOptions::new(&extract_dir);
+    reader
+        .extract_all(&options)
+        .await
+        .expect("Extraction must succeed with 2 missing volumes under 4+2 RS matrix distribution");
 
-            let extract_dir = temp_dir.path().join("extract");
-            let options = ExtractOptions::new(&extract_dir);
-
-            match reader.extract_all(&options).await {
-                Ok(_) => {
-                    let extracted_path = extract_dir.join("fault_test.bin");
-                    let extracted_data =
-                        fs::read(&extracted_path).expect("Failed to read extracted file");
-                    assert_eq!(extracted_data, data, "Extracted data mismatch");
-                    println!("✅ Successfully recovered data with 2 missing volumes!");
-                }
-                Err(e) => {
-                    // If extraction fails, it should be a clear erasure error
-                    println!("⚠️ Extraction failed as expected (graceful degradation not yet implemented): {}", e);
-                }
-            }
-        }
-        Err(e) => {
-            // Reader may fail to open if it can't handle missing volumes
-            println!(
-                "⚠️ Reader failed to open (expected if graceful degradation not implemented): {}",
-                e
-            );
-        }
-    }
+    let extracted_path = extract_dir.join("fault_test.bin");
+    let extracted_data = fs::read(&extracted_path).expect("Failed to read extracted file");
+    assert_eq!(extracted_data, data, "Extracted data mismatch");
 }
 
 /// Test shard size validation

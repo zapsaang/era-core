@@ -385,34 +385,19 @@ fn v9_f10a_from_memory_with_nonempty_meta() {
         .unwrap();
     assert_eq!(meta.pages().len(), 1);
 
-    // Now create entries that will add more pages
+    // Now create entries; from_memory clears stale meta pages before building
     let entries: Vec<IndexEntry> = (100..200).map(make_entry).collect();
-    let reader = IndexReader::from_memory(meta, entries);
-
-    match reader {
-        Ok(r) => {
-            let page_count = r.meta_page_count();
-            println!(
-                "V9-F10a: from_memory with non-empty meta created {} pages",
-                page_count
-            );
-            // With non-empty meta, new pages are appended. The pre-existing
-            // page (hash 0..50) has no backing embedded_pages entry, so lookups
-            // may fail for hashes routed to that phantom page.
-            // This is a correctness concern if from_memory is called incorrectly.
-            if page_count > 1 {
-                // Check if phantom page's hashes are routable
-                let result = r.lookup(&test_hash(25));
-                println!("V9-F10a: Lookup for phantom page hash 25: {:?}", result);
-            }
-        }
-        Err(e) => {
-            println!(
-                "V9-F10a: from_memory correctly rejected non-empty meta: {}",
-                e
-            );
-        }
-    }
+    let reader = IndexReader::from_memory(meta, entries)
+        .expect("V9-F10a: from_memory must clear pre-existing meta pages");
+    assert_eq!(reader.meta_page_count(), 1);
+    assert!(
+        reader.lookup(&test_hash(25)).unwrap().is_none(),
+        "V9-F10a: phantom page hash must not exist after from_memory clears meta"
+    );
+    assert!(
+        reader.lookup(&test_hash(150)).unwrap().is_some(),
+        "V9-F10a: entry in slice must exist"
+    );
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -484,21 +469,14 @@ fn v9_f12c_empty_finalize() {
     // The read_sorted_pages produces empty Vec for empty store -> no pages to add
     // from_pages with empty pages list should work
     let mut tree = ChunkIndex::new_default().unwrap();
-    let result = tree.finalize();
-    // An empty index should finalize successfully (0 pages, empty bloom)
-    match &result {
-        Ok(reader) => {
-            let lookup = reader.lookup(&test_hash(999)).unwrap();
-            assert!(
-                lookup.is_none(),
-                "V9-F12c: Lookup in empty index should return None"
-            );
-            println!("V9-F12c: Empty finalize succeeded, lookups return None");
-        }
-        Err(e) => {
-            println!("V9-F12c: Empty finalize returned error: {}", e);
-        }
-    }
+    let reader = tree
+        .finalize()
+        .expect("V9-F12c: empty index finalize should succeed");
+    let lookup = reader.lookup(&test_hash(999)).unwrap();
+    assert!(
+        lookup.is_none(),
+        "V9-F12c: Lookup in empty index should return None"
+    );
 }
 
 // ═══════════════════════════════════════════════════════════════════════

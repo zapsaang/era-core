@@ -890,7 +890,9 @@ fn extract_test_and_helper_bodies(source: &str) -> ExtractedFunctions {
             .map(|i| i + 1)
             .unwrap_or(0);
         let prefix_attrs = &stripped[lookback_start..fn_start];
-        let is_test = (prefix_attrs.contains("#[test]") || prefix_attrs.contains("::test]"))
+        let is_test = (prefix_attrs.contains("#[test]")
+            || prefix_attrs.contains("::test]")
+            || prefix_attrs.contains("::test("))
             && !prefix_attrs.contains("should_panic");
         let rest_name = stripped[fn_start + 3..].trim_start();
         let name_len = rest_name
@@ -970,10 +972,23 @@ fn all_integration_tests_have_a_failure_channel() {
                     continue;
                 }
                 let masked = strip_rust_lexical(body, true);
-                if behavioral_names
-                    .iter()
-                    .any(|helper| helper != name && masked.contains(&format!("{helper}(")))
-                {
+                if behavioral_names.iter().any(|helper| {
+                    if helper == name {
+                        return false;
+                    }
+                    let needle = format!("{helper}(");
+                    let mut search_from = 0usize;
+                    while let Some(rel) = masked[search_from..].find(&needle) {
+                        let start = search_from + rel;
+                        let prev_is_ident =
+                            start > 0 && is_identifier_byte(masked.as_bytes()[start - 1]);
+                        if !prev_is_ident {
+                            return true;
+                        }
+                        search_from = start + needle.len();
+                    }
+                    false
+                }) {
                     fn_channels.insert(name.clone(), FailureChannel::Behavioral);
                     changed = true;
                 }
@@ -1242,13 +1257,27 @@ mod meta_gates {
             );
 
             if block.contains("matrix:") && block.contains("actions/upload-artifact@") {
-                let artifact_names: Vec<&str> = block
-                    .lines()
-                    .map(str::trim)
-                    .filter_map(|line| line.strip_prefix("name:"))
-                    .map(str::trim)
-                    .filter(|name| name.contains("artifacts"))
-                    .collect();
+                let mut artifact_names: Vec<&str> = Vec::new();
+                let mut in_upload_with = false;
+                for line in block.lines() {
+                    let trimmed = line.trim();
+                    let indent = indentation(line);
+                    if trimmed.starts_with("- ") {
+                        in_upload_with = false;
+                    }
+                    if trimmed.contains("actions/upload-artifact@") {
+                        in_upload_with = true;
+                        continue;
+                    }
+                    if in_upload_with && indent <= 6 && !trimmed.is_empty() {
+                        in_upload_with = false;
+                    }
+                    if in_upload_with {
+                        if let Some(name) = trimmed.strip_prefix("name:").map(str::trim) {
+                            artifact_names.push(name);
+                        }
+                    }
+                }
                 assert!(
                     !artifact_names.is_empty(),
                     "fuzz workflow job {job} must name uploaded artifact sets"
@@ -1291,16 +1320,21 @@ mod meta_gates {
         let should_match = [
             "era keygen -t x25519",
             "era keygen -tx25519",
+            "era keygen -vt x25519",
             "era keygen -t=x25519",
             "era keygen -t \"x25519\"",
             "era keygen -t 'x25519'",
+            "era keygen \"-t\" \"x25519\"",
             "era keygen --key-type x25519",
             "era keygen --key-type='x25519'",
             "era keygen --key-type \"x25519\"",
             "era keygen --allow-legacy-x25519 -t hybrid",
             "era create -c pub.pem -o out.era dir/",
+            "era create -vc pub.pem -o out.era dir/",
             "era create -c=pub.pem -o out.era dir/",
             "era create -cpub.pem -o out.era dir/",
+            "era create -c-bad.pem -o out.era dir/",
+            "era create \"-c\" pub.pem -o out.era dir/",
             "era create -o out.era dir/ -c",
             "era create --certificate pub.pem -o out.era dir/",
             "era create --certificate=pub.pem -o out.era dir/",
@@ -1313,6 +1347,9 @@ mod meta_gates {
             "era create --hybrid-certificate=pub.pem -o out.era dir/",
             "era repack --hybrid-certificate pub.pem -i in.era -o out.era",
             "era create -C era.toml -o out.era dir/",
+            "bash -c 'era create --hybrid-certificate pub.pem -o out.era dir/'",
+            "tar -czf backup.tar.gz deploy/",
+            "wc -c deploy/archive.era",
         ];
 
         let run_rg = |sample: &str| -> bool {

@@ -398,3 +398,46 @@ fn r4_l09_repair_help_documents_force_and_exit_code_2() {
         }
     }
 }
+
+#[test]
+fn r1_audit_repack_rejects_underpopulated_threshold_before_unlocking_source() {
+    let temp = TempDir::new().unwrap();
+    let key_base = temp.path().join("src_key");
+    era_cmd()
+        .args([
+            "keygen",
+            "--no-passphrase",
+            "-f",
+            key_base.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+
+    let non_archive = temp.path().join("not_an_archive.era");
+    std::fs::write(&non_archive, b"definitely-not-a-valid-archive").unwrap();
+    let out_archive = temp.path().join("out.era");
+
+    // Passing -k with --threshold 2 --shares 2 and no --dest-* credentials leaves 0 threshold
+    // destination credentials; repack must fail early on threshold validation BEFORE opening source.
+    let assert = era_cmd()
+        .args([
+            "repack",
+            "--input",
+            non_archive.to_str().unwrap(),
+            "--output",
+            out_archive.to_str().unwrap(),
+            "-k",
+            key_base.to_str().unwrap(),
+            "--threshold",
+            "2",
+            "--shares",
+            "2",
+        ])
+        .assert()
+        .failure();
+    let stderr = String::from_utf8_lossy(&assert.get_output().stderr);
+    assert!(
+        stderr.contains("Threshold") || stderr.contains("requires"),
+        "expected early threshold validation error before reading archive, got:\n{stderr}"
+    );
+}

@@ -2480,6 +2480,7 @@ pub async fn repack(args: RepackArgs<'_>) -> Result<()> {
         );
     }
     if threshold.is_some() {
+        validate_threshold_structure(threshold, shares, certificate_path.is_some())?;
         check_threshold_duplicates(dest_password, &[])?;
         if !dest_password.is_empty()
             || certificate_path.is_some()
@@ -2526,6 +2527,14 @@ pub async fn repack(args: RepackArgs<'_>) -> Result<()> {
 
     let resolved_creds = ResolvedAuthCredentials::resolve(passwords, key_paths, key_passphrase)?;
     let effective_passwords = &resolved_creds.passwords;
+    if threshold.is_some()
+        && dest_password.is_empty()
+        && dest_certificate.is_none()
+        && dest_hybrid_certs.is_empty()
+    {
+        validate_threshold_args(threshold, shares, effective_passwords.len(), 0, false)?;
+        check_threshold_duplicates(effective_passwords, &[])?;
+    }
 
     let reader = ArchiveReader::open_with_providers(input, resolved_creds.build_providers())
         .await
@@ -2734,25 +2743,62 @@ pub async fn keygen(
     };
 
     // Stage both private and public keys first so invalid destinations cannot orphan a private key.
-    let priv_tmp =
-        stage_file_atomic_no_follow(&priv_path, priv_pem.as_bytes(), Some(0o600), "private key")?;
+    let priv_backup_tmp = if priv_preexisted {
+        let existing_priv = Zeroizing::new(
+            std::fs::read(&priv_path)
+                .with_context(|| format!("Failed to read existing {}", priv_path.display()))?,
+        );
+        Some(stage_file_atomic_no_follow(
+            &priv_path,
+            &existing_priv,
+            Some(0o600),
+            "private key backup",
+        )?)
+    } else {
+        None
+    };
+    let priv_tmp = match stage_file_atomic_no_follow(
+        &priv_path,
+        priv_pem.as_bytes(),
+        Some(0o600),
+        "private key",
+    ) {
+        Ok(tmp) => tmp,
+        Err(err) => {
+            if let Some(backup) = &priv_backup_tmp {
+                let _ = std::fs::remove_file(backup);
+            }
+            return Err(err);
+        }
+    };
     let pub_tmp =
         match stage_file_atomic_no_follow(&pub_path, pub_pem.as_bytes(), None, "public key") {
             Ok(tmp) => tmp,
             Err(err) => {
                 let _ = std::fs::remove_file(&priv_tmp);
+                if let Some(backup) = &priv_backup_tmp {
+                    let _ = std::fs::remove_file(backup);
+                }
                 return Err(err);
             }
         };
     if let Err(err) = commit_staged_file(&priv_tmp, &priv_path, "private key") {
         let _ = std::fs::remove_file(&pub_tmp);
+        if let Some(backup) = &priv_backup_tmp {
+            let _ = std::fs::remove_file(backup);
+        }
         return Err(err);
     }
     if let Err(err) = commit_staged_file(&pub_tmp, &pub_path, "public key") {
-        if !priv_preexisted {
+        if let Some(backup) = priv_backup_tmp {
+            let _ = commit_staged_file(&backup, &priv_path, "private key backup");
+        } else {
             let _ = std::fs::remove_file(&priv_path);
         }
         return Err(err);
+    }
+    if let Some(backup) = &priv_backup_tmp {
+        let _ = std::fs::remove_file(backup);
     }
 
     println!(

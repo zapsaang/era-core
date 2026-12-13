@@ -40,8 +40,8 @@
 
 use era_common::{BlockId, ChunkHash, VolumeId};
 use era_index::{
-    BloomFilterData, IndexBuilder, IndexEntry, IndexLocation, IndexPage, IndexReader, IndexStore,
-    MetaIndex, ENTRIES_PER_PAGE,
+    BloomFilterData, IndexBuilder, IndexEntry, IndexPage, IndexReader, IndexStore, MetaIndex,
+    ENTRIES_PER_PAGE,
 };
 use tempfile::TempDir;
 
@@ -76,15 +76,6 @@ fn make_entry_at(hash_val: u64, block: u64, offset: u32, length: u32) -> IndexEn
         length,
     )
     .expect("valid entry")
-}
-
-// Suppress unused import warnings for items required by audit spec
-#[allow(dead_code)]
-const _EPP: usize = ENTRIES_PER_PAGE;
-#[allow(dead_code)]
-fn _use_imports() {
-    let _ = std::mem::size_of::<IndexLocation>();
-    let _ = std::mem::size_of::<BloomFilterData>();
 }
 
 // ═══════════════════════════════════════════════════════════════════════
