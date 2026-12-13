@@ -133,7 +133,7 @@ cd fuzz && cargo +nightly fuzz run fuzz_footer_parse -- -max_total_time=60
 - `crates/era-storage/src/cache/` is planned but does not exist in the working tree.
 - `crates/era-packing/src/{integration_performance_tests.rs,test_helpers.rs}` are test code living in src/ (cfg(test)-gated); `test_helpers.rs` is the fixture source for this crate's own cfg(test) modules (not cross-crate). `crates/era-engine/src/block_iter/multi_volume_session_tests.rs` is a third test-only source file.
 - `crates/era-engine/src/checkpoint.rs`: `commit()`, `sync()`, `save()`, `with_hmac_key()`, `load_or_create()`, and `load_or_create_with_key()` DEPRECATED (v2.2+) → use `CheckpointManager::new()` + `commit_to_volume()`.
-- Only `unsafe` in workspace src: `crates/era-crypto/src/secure_memory.rs` (mlock/prctl).
+- `unsafe` in workspace `src/`: `crates/era-crypto/src/secure_memory.rs` (`mlock`/`prctl`) and `crates/era-storage/src/local.rs` (Unix `libc::linkat` with `// SAFETY:` invariant).
 - No `[workspace.lints]`, no clippy.toml/rustfmt.toml/deny.toml — enforcement is CI's `-D warnings` only. `rust-toolchain.toml` tracks `stable` matching `.github/workflows/ci.yml`.
 - `doc_gen/` is archival; last content update 2026-09-24 (`c25b7da` regenerated the AGENTS knowledge base).
 - CI is reproducibility-pinned: cargo build/lint/test commands use `--locked`, test jobs set `ulimit -n 1024`, and every job has `timeout-minutes`. `crates/era-engine/tests/hygiene_guards_test.rs` enforces the CI/README invariants, zero constant-true/tautological assertions across test suites, and zero `allow`/`expect` suppression of `dead_code`/`unused*`/`warnings`/`clippy::all` in production `src/`.

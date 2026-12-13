@@ -7,8 +7,8 @@ Async storage backend abstraction. L1. Only dep: era-common.
 | File | LOC | Purpose |
 |------|-----|---------|
 | `lib.rs` | 14 | facade, re-exports |
-| `traits.rs` | 347 | `StorageBackend`/`StorageReader`/`StorageWriter` async traits (incl. `staged_path`) |
-| `local.rs` | 1151 | filesystem backend (`pread`, `O_NOFOLLOW`/`O_NONBLOCK`, staged atomic replace) |
+| `traits.rs` | 349 | `StorageBackend`/`StorageReader`/`StorageWriter` async traits (incl. `staged_path`) |
+| `local.rs` | 1163 | filesystem backend (`pread`, `O_NOFOLLOW`/`O_NONBLOCK`, staged atomic replace) |
 | `memory.rs` | 620 | in-memory backend (tests) |
 
 ## NOTES

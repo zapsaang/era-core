@@ -339,7 +339,7 @@ Password recipient slots derive their wrapping key with Argon2id and AEAD-wrap t
 | Password KDF | Argon2id | Configurable memory/time cost |
 | Hybrid KEM | X25519 + ML-KEM-768 | Hybrid classical/PQ key establishment; ML-KEM-768 supplies the PQ component |
 | Content hashing | BLAKE3 | 256-bit output |
-| Secret sharing | Shamir's (sharks crate) | T-of-N threshold |
+| Secret sharing | Shamir's Secret Sharing (constant-time GF(256)) | T-of-N threshold |
 | Shard integrity | CRC32 | Per-shard verification |
 | RNG | OsRng only | No thread_rng in any code path |
 
@@ -574,8 +574,7 @@ Licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE).
 
 - [RustCrypto](https://github.com/RustCrypto) — cryptographic primitives
 - [Tokio](https://tokio.rs) — async runtime
-- [sharks](https://github.com/c0dearm/sharks) — Shamir's Secret Sharing
-- [reed-solomon-simd](https://github.com/AndersTrier/reed-solomon-simd) — erasure coding
+- [reed-solomon-simd](https://github.com/AndersTrier/reed-solomon-simd) — erasure coding (constant-time GF(256) Shamir secret sharing is implemented in-house in `era-crypto`)
 - [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) — fuzzing infrastructure
 - [rkyv](https://github.com/rkyv/rkyv) — zero-copy serialization
 

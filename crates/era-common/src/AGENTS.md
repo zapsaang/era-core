@@ -11,11 +11,10 @@ Shared types, EraError, Result, protobuf codegen, config types. L0. Bottom of st
 | `conversion.rs` | 958 | bounded protobuf `From`/`TryFrom` conversions |
 | `error.rs` | 220 | `EraError` (37 variants), most cross-cut type in workspace |
 | `serde.rs` | 41 | bounded `deserialize_proto` helpers |
-| `build.rs` | 9 | prost codegen over `proto/` |
 
 ## PROTO
 
-`proto/era_common.proto` (272 LOC), compiled by `build.rs` into OUT_DIR. Schema changes require `cargo build` regen.
+`proto/era_common.proto` (272 LOC), compiled by `../build.rs` (6 LOC) into OUT_DIR. Schema changes require `cargo build` regen.
 
 ## TYPES/ SUBDIR
 

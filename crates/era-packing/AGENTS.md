@@ -4,7 +4,7 @@ k-Bounded Best-Fit MacroBlock packing with resilient AEAD unpacking. L3.
 
 ## SURFACES
 - `src/AGENTS.md` — `MacroBlockBuilder`, `SessionBlockBuilder`, `StagingPool`, `ResilientBlockUnpacker` internals
-- `tests/` — vulnerability and resilience test coverage (2 files, 407 LOC: `key_reuse_vulnerability.rs` 178, `resilience_tests.rs` 229)
+- `tests/` — vulnerability and resilience test coverage (2 files, 512 LOC: `key_reuse_vulnerability.rs` 178, `resilience_tests.rs` 334)
 - `benches/packing_bench.rs` — packing efficiency benchmarks
 
 ## STRUCTURE
@@ -23,7 +23,7 @@ era-packing/src/
 ├── stripe.rs                       # Stripe layout
 ├── unpacker.rs                     # ResilientBlockUnpacker
 ├── erasure_unpacker.rs             # Erasure-aware unpacker
-├── test_helpers.rs                 # Cross-crate test fixtures
+├── test_helpers.rs                 # cfg(test) test fixtures for era-packing
 └── integration_performance_tests.rs # In-src integration test module
 ```
 

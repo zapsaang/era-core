@@ -21,8 +21,8 @@ Audit numbering is workspace-global (not per-crate):
 
 | File | LOC | Coverage |
 |------|-----|----------|
-| `tests/adversarial_audit_v2.rs` | 156 | erasure/compression edge cases |
-| `tests/adversarial_audit_v9.rs` | 284 | splicing, corruption scenarios |
+| `tests/adversarial_audit_v2.rs` | 155 | erasure/compression edge cases |
+| `tests/adversarial_audit_v9.rs` | 279 | splicing, corruption scenarios |
 
 ## BENCHES
 
