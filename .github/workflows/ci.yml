@@ -112,7 +112,8 @@ jobs:
           sudo -E apt-get install -y --no-install-recommends \
             build-essential \
             protobuf-compiler \
-            libacl1-dev
+            libacl1-dev \
+            ripgrep
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
