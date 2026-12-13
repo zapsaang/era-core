@@ -27,8 +27,8 @@ use era_common::{
     ErasureCodeConfig, Result, ShardHeader,
 };
 use era_crypto::{build_aad, AeadContext, XChaCha20Poly1305Context, NONCE_SIZE};
-use era_storage::LocalStorageBackend;
-use era_volume::{Footer, VolumeReader, DATA_REGION_START, HEADER_SIZE};
+use era_storage::{LocalStorageBackend, StorageBackend};
+use era_volume::{Footer, VolumePool, VolumeReader, DATA_REGION_START, HEADER_SIZE};
 use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -974,6 +974,58 @@ pub async fn repair_archive_with_private_keys(
     repair_archive_with_providers(path, providers, options).await
 }
 
+pub(crate) fn normalize_base_volume_filename(
+    path: &Path,
+    base_filename: &std::ffi::OsStr,
+) -> PathBuf {
+    let is_backup = path.extension().is_some_and(|ext| ext == "bak");
+    let volume_filename = if is_backup {
+        path.file_stem().unwrap_or(base_filename)
+    } else {
+        base_filename
+    };
+    let base_str = volume_filename.to_string_lossy();
+    if base_str.ends_with(".era") {
+        PathBuf::from(volume_filename)
+    } else if let Some(idx) = base_str.rfind(".era.") {
+        PathBuf::from(&base_str[..idx + 4])
+    } else {
+        PathBuf::from(volume_filename)
+    }
+}
+
+/// Inspect or recover an interrupted Phase-2 multi-volume finalize journal for `path`.
+///
+/// Returns `Ok(Some(journal_path))` if a sibling `.era-finalize-journal` exists
+/// (rolling back pre-append snapshots and deleting uncommitted staged/new targets
+/// when `apply` is `true`), or `Ok(None)` when no journal exists.
+pub async fn recover_interrupted_finalize_for_archive(
+    path: &Path,
+    apply: bool,
+) -> Result<Option<PathBuf>> {
+    if path.extension().is_some_and(|ext| ext == "bak") {
+        return Ok(None);
+    }
+    let parent_dir = path.parent().unwrap_or(Path::new("."));
+    let backend = LocalStorageBackend::new(parent_dir);
+    let base_filename = path.file_name().unwrap_or_default();
+    let normalized_base = normalize_base_volume_filename(path, base_filename);
+    let journal_name =
+        VolumePool::<LocalStorageBackend>::finalize_journal_filename(&normalized_base)?;
+    if !backend.exists(&journal_name).await {
+        return Ok(None);
+    }
+    if apply {
+        VolumePool::<LocalStorageBackend>::recover_interrupted_finalize(&backend, &normalized_base)
+            .await?;
+    }
+    Ok(Some(parent_dir.join(journal_name)))
+}
+
+pub(crate) async fn inspect_interrupted_finalize_journal(path: &Path) -> Result<Option<PathBuf>> {
+    recover_interrupted_finalize_for_archive(path, false).await
+}
+
 pub async fn repair_archive_with_providers(
     path: &Path,
     providers: Vec<Box<dyn crate::auth::AuthProvider>>,
@@ -981,6 +1033,28 @@ pub async fn repair_archive_with_providers(
 ) -> Result<RepairStats> {
     let cancel_flag = Arc::new(AtomicBool::new(false));
     info!("Starting archive repair: {}", path.display());
+
+    let journal_repairs =
+        match recover_interrupted_finalize_for_archive(path, !options.dry_run).await? {
+            Some(journal_path) if options.dry_run => {
+                return Ok(RepairStats {
+                    headers_repaired: 1,
+                    errors: vec![format!(
+                        "Dry run: would roll back interrupted Phase-2 finalize journal '{}'",
+                        journal_path.display()
+                    )],
+                    ..Default::default()
+                });
+            }
+            Some(journal_path) => {
+                info!(
+                    "Rolled back interrupted Phase-2 finalize journal: {}",
+                    journal_path.display()
+                );
+                1u64
+            }
+            None => 0u64,
+        };
 
     // Open archive for reading first
     let parent_dir = path.parent().unwrap_or(Path::new("."));
@@ -994,10 +1068,12 @@ pub async fn repair_archive_with_providers(
 
     // If the archive is multi-volume, use matrix-aware repair
     if header.total_volumes() > 1 {
-        return Box::pin(repair_archive_matrix_with_providers(
+        let mut stats = Box::pin(repair_archive_matrix_with_providers(
             path, providers, None, options,
         ))
-        .await;
+        .await?;
+        stats.headers_repaired = stats.headers_repaired.saturating_add(journal_repairs);
+        return Ok(stats);
     }
 
     let needs_header = volume_needs_header_repair(&volume_reader).await;
@@ -1007,6 +1083,12 @@ pub async fn repair_archive_with_providers(
         Err(_) => true,
     };
     if erasure_config.is_none() && !needs_header && !needs_footer {
+        if journal_repairs > 0 {
+            return Ok(RepairStats {
+                headers_repaired: journal_repairs,
+                ..Default::default()
+            });
+        }
         return Err(EraError::ErasureError(
             "Archive does not use erasure coding - repair not available".into(),
         ));
@@ -1144,7 +1226,9 @@ pub async fn repair_archive_with_providers(
     let headers_repaired = if options.dry_run {
         0
     } else {
-        u64::try_from(header_repairs.len()).unwrap_or(u64::MAX)
+        u64::try_from(header_repairs.len())
+            .unwrap_or(u64::MAX)
+            .saturating_add(journal_repairs)
     };
     let footers_repaired = if options.dry_run {
         0

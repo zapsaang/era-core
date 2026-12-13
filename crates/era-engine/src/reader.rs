@@ -229,6 +229,16 @@ impl ArchiveReader {
         let backend = LocalStorageBackend::new(parent_dir);
         let base_filename = path.file_name().unwrap_or_default();
 
+        if let Some(journal_path) =
+            crate::repair::inspect_interrupted_finalize_journal(path).await?
+        {
+            return Err(EraError::IntegrityError(format!(
+                "Interrupted Phase-2 finalize journal '{}' detected for archive {}; run repair or append recovery before reading",
+                journal_path.display(),
+                path.display()
+            )));
+        }
+
         // 1. Try to open the specified file first (could be any volume)
         let first_reader = VolumeReader::open(&backend, Path::new(base_filename)).await?;
 
@@ -257,24 +267,9 @@ impl ArchiveReader {
             MAX_SCAN.max(opening_scan_count.saturating_add(scan_tolerance))
         };
 
-        // 4. Build the base path for volume 0 (strip any .NNN suffix)
+        // 4. Build the base path for volume 0 (strip any .NNN/.bak suffix)
         let is_backup = path.extension().is_some_and(|ext| ext == "bak");
-        let volume_filename = if is_backup {
-            path.file_stem().unwrap_or(base_filename)
-        } else {
-            base_filename
-        };
-        let base_str = volume_filename.to_string_lossy();
-        let base_path = if base_str.ends_with(".era") {
-            PathBuf::from(volume_filename)
-        } else {
-            let s = base_str.to_string();
-            if let Some(idx) = s.rfind(".era.") {
-                PathBuf::from(&s[..idx + 4])
-            } else {
-                PathBuf::from(volume_filename)
-            }
-        };
+        let base_path = crate::repair::normalize_base_volume_filename(path, base_filename);
 
         // 5. Scan for all available volumes
         let mut found_readers = Vec::new();

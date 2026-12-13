@@ -6,6 +6,7 @@ use era_engine::{
     MIN_ARCHIVE_VOLUME_SIZE,
 };
 use std::fs;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -324,4 +325,153 @@ async fn r2_02_unlock_header_session_async_offloads_to_blocking_pool() {
     ))];
     let err = ArchiveReader::open_with_providers(&archive_path, wrong_providers).await;
     assert!(err.is_err(), "wrong password must be rejected");
+}
+
+#[tokio::test]
+async fn r2_audit_open_reports_interrupted_phase2_finalize_journal_and_repair_recovers() {
+    use era_engine::{repair_archive_with_passwords, ExtractOptions, RepairOptions};
+    use era_storage::{LocalStorageBackend, StorageBackend, StorageWriter};
+    use era_volume::VolumePool;
+
+    fn encode_journal(
+        snapshots: &[(PathBuf, PathBuf)],
+        new_entries: &[(PathBuf, PathBuf)],
+        existing_entries: &[(PathBuf, PathBuf)],
+    ) -> Vec<u8> {
+        let mut out = Vec::from(&b"ERAJRNL1"[..]);
+        for group in [snapshots, new_entries, existing_entries] {
+            out.extend_from_slice(&(group.len() as u32).to_le_bytes());
+            for (a, b) in group {
+                let sa = a.to_str().unwrap().as_bytes();
+                let sb = b.to_str().unwrap().as_bytes();
+                out.extend_from_slice(&(sa.len() as u32).to_le_bytes());
+                out.extend_from_slice(sa);
+                out.extend_from_slice(&(sb.len() as u32).to_le_bytes());
+                out.extend_from_slice(sb);
+            }
+        }
+        out
+    }
+
+    let temp_dir = TempDir::new().unwrap();
+    let archive_path = temp_dir.path().join("phase2_interrupted.era");
+    let extract_dir = temp_dir.path().join("extracted");
+
+    {
+        let mut writer = ArchiveWriter::builder(&archive_path)
+            .password(PASSWORD)
+            .enable_erasure(false)
+            .enable_cdc(false)
+            .enable_small_file_packing(false)
+            .build()
+            .await
+            .unwrap();
+        writer
+            .add_bytes("payload.bin", b"interrupted phase2 recovery payload")
+            .await
+            .unwrap();
+        writer.finalize().await.unwrap();
+    }
+
+    // Plant an interrupted Phase-2 state matching a crash after publishing `.001`
+    // and before updating `vol 0`: create rollback snapshot of `vol 0`, write a stale
+    // `.001` volume (and dummy non-empty file), and write a valid `.era-finalize-journal`.
+    let backend = LocalStorageBackend::new(temp_dir.path());
+    let vol0 = PathBuf::from("phase2_interrupted.era");
+    let snap = PathBuf::from("phase2_interrupted.era.era-rollback.99999.0");
+    let vol1 = PathBuf::from("phase2_interrupted.era.001");
+    let journal_name =
+        VolumePool::<LocalStorageBackend>::finalize_journal_filename(&archive_path).unwrap();
+
+    backend.snapshot_for_rollback(&vol0, &snap).await.unwrap();
+    {
+        // Write valid header with total_volumes=2 on vol 1 so unguarded discover_volumes
+        // would hit a manifest volume count mismatch rather than reporting the journal.
+        let reader0 = era_volume::VolumeReader::open(&backend, &vol0)
+            .await
+            .unwrap();
+        let mut h1 = reader0.header().clone();
+        h1.set_volume_sequence(1);
+        h1.set_total_volumes(2);
+        drop(reader0);
+        let mut vw1 = backend.create(&vol1).await.unwrap();
+        vw1.append(&h1.to_bytes().unwrap()).await.unwrap();
+        vw1.close().await.unwrap();
+    }
+
+    let encoded_journal = encode_journal(
+        &[(vol0.clone(), snap.clone())],
+        &[(
+            vol1.clone(),
+            PathBuf::from(".phase2_interrupted.era.001.era-tmp.staged"),
+        )],
+        &[],
+    );
+    let mut jw = backend.create_exclusive(&journal_name).await.unwrap();
+    jw.append(&encoded_journal).await.unwrap();
+    jw.sync().await.unwrap();
+    jw.close().await.unwrap();
+
+    // Read-only open must NOT mutate files and must surface the interrupted finalize journal clearly.
+    let err = match ArchiveReader::open(&archive_path, PASSWORD).await {
+        Ok(_) => panic!("ArchiveReader::open must detect interrupted Phase-2 finalize journal"),
+        Err(e) => e,
+    };
+    let msg = err.to_string();
+    assert!(
+        msg.contains("journal") || msg.contains("finalize"),
+        "expected clear interrupted-finalize journal error, got: {msg}"
+    );
+    assert!(
+        backend.exists(&journal_name).await && backend.exists(&vol1).await,
+        "read-only open must not silently delete journal/volumes"
+    );
+
+    // Dry-run repair must report pending recovery without mutating the journal.
+    let dry_stats = repair_archive_with_passwords(
+        &archive_path,
+        &[PASSWORD],
+        RepairOptions {
+            dry_run: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("dry-run repair must inspect interrupted finalize journal cleanly");
+    assert!(
+        dry_stats.headers_repaired >= 1,
+        "dry-run repair must report pending journal rollback: {dry_stats:?}"
+    );
+    assert!(
+        backend.exists(&journal_name).await,
+        "dry-run repair must not remove finalize journal"
+    );
+
+    // Real repair must roll back the interrupted Phase-2 state so reads succeed again.
+    let repair_stats = repair_archive_with_passwords(
+        &archive_path,
+        &[PASSWORD],
+        RepairOptions {
+            dry_run: false,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("repair must recover interrupted Phase-2 finalize journal");
+    assert!(repair_stats.headers_repaired >= 1, "{repair_stats:?}");
+    assert!(!backend.exists(&journal_name).await);
+    assert!(!backend.exists(&vol1).await);
+    assert!(!backend.exists(&snap).await);
+
+    let mut reader = ArchiveReader::open(&archive_path, PASSWORD)
+        .await
+        .expect("archive must open cleanly after finalize journal recovery");
+    reader
+        .extract_all(&ExtractOptions::new(&extract_dir))
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read(extract_dir.join("payload.bin")).unwrap(),
+        b"interrupted phase2 recovery payload"
+    );
 }

@@ -573,7 +573,10 @@ impl<R: StorageReader> VolumeReader<R> {
             end_offset
         );
 
-        while current_offset + BlockHeader::SIZE as u64 <= end_offset {
+        while current_offset
+            .checked_add(BlockHeader::SIZE as u64)
+            .is_some_and(|end| end <= end_offset)
+        {
             if found_blocks.len() >= MAX_SCAN_RESULTS {
                 tracing::warn!(
                     "Scan hit MAX_SCAN_RESULTS ({}) limit at offset {}, stopping",
@@ -595,8 +598,9 @@ impl<R: StorageReader> VolumeReader<R> {
             let cursor = (current_offset - buf_start) as usize;
             if buf.len().saturating_sub(cursor) < BlockHeader::SIZE {
                 let buf_end = buf_start + buf.len() as u64;
-                let avail = end_offset.saturating_sub(buf_end) as usize;
-                let to_read = avail.min(SCAN_WINDOW_BYTES);
+                let to_read = end_offset
+                    .saturating_sub(buf_end)
+                    .min(SCAN_WINDOW_BYTES as u64) as usize;
                 if to_read == 0 {
                     break;
                 }

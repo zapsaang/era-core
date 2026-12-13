@@ -1339,6 +1339,15 @@ mod meta_gates {
             "era create --certificate pub.pem -o out.era dir/",
             "era create --certificate=pub.pem -o out.era dir/",
             "era repack -i in.era -o out.era --certificate",
+            "bash -c 'era create -c pub.pem -o out.era dir/'",
+            "bash -c 'era keygen -t x25519'",
+            "$(era create -c pub.pem -o out.era dir/)",
+            "(era keygen -t x25519)",
+            "\"era\" create -c pub.pem -o out.era dir/",
+            "'era' keygen -t x25519",
+            "era keygen \"--key-type\" \"x25519\"",
+            "era keygen '--key-type' x25519",
+            "era create -p \"foo&bar\" -c pub.pem -o out.era dir/",
         ];
         let should_not_match = [
             "era keygen -t hybrid",
@@ -1350,6 +1359,10 @@ mod meta_gates {
             "bash -c 'era create --hybrid-certificate pub.pem -o out.era dir/'",
             "tar -czf backup.tar.gz deploy/",
             "wc -c deploy/archive.era",
+            "tar -C /tmp/era -czf backup.tar.gz .",
+            "rsync -av build/era -c dst/",
+            "era create --hybrid-certificate pub.pem -o out.era -p \"-c\" dir/",
+            "era create -o out.era -- -c",
         ];
 
         let run_rg = |sample: &str| -> bool {

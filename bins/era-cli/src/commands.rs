@@ -179,6 +179,19 @@ fn commit_staged_file(tmp_path: &Path, target: &Path, label: &str) -> Result<()>
     Ok(())
 }
 
+/// Restore a pre-existing file from a staged backup without deleting the backup on failure.
+fn restore_staged_backup(backup_path: &Path, target: &Path, label: &str) -> Result<()> {
+    validate_existing_volume_target(target, label)?;
+    std::fs::rename(backup_path, target).with_context(|| {
+        format!(
+            "Failed to restore {label} from backup {} to {}",
+            backup_path.display(),
+            target.display()
+        )
+    })?;
+    Ok(())
+}
+
 /// Get password from user with a professional prompt
 ///
 /// If password is provided via CLI argument, use it directly (for scripting).
@@ -1951,6 +1964,25 @@ pub async fn repair(
     }
 
     if !status.recovery_needed {
+        if let Some(journal_path) =
+            era_engine::recover_interrupted_finalize_for_archive(archive, force)
+                .await
+                .context("Failed to inspect interrupted Phase-2 finalize journal")?
+        {
+            if !force {
+                info!(
+                    "⚠️  Interrupted Phase-2 finalize journal detected: {}",
+                    journal_path.display()
+                );
+                info!("Run with --force to roll back to the pre-append archive state.");
+                return Ok(RepairOutcome::DryRunPending);
+            }
+            info!(
+                "✅ Rolled back interrupted Phase-2 finalize journal: {}",
+                journal_path.display()
+            );
+        }
+
         info!("Archive appears complete. Running verification...");
         info!("");
 
@@ -2188,7 +2220,10 @@ pub async fn repair(
     }
 
     // Clear checkpoint footer pointer so subsequent opens default to StartFresh
-    manager.cleanup().context("Failed to clean up checkpoint")?;
+    tokio::task::spawn_blocking(move || manager.cleanup())
+        .await
+        .context("Failed to join checkpoint cleanup task")?
+        .context("Failed to clean up checkpoint")?;
 
     info!("✅ Checkpoint discarded. You can now create a new archive.");
 
@@ -2744,10 +2779,33 @@ pub async fn keygen(
 
     // Stage both private and public keys first so invalid destinations cannot orphan a private key.
     let priv_backup_tmp = if priv_preexisted {
-        let existing_priv = Zeroizing::new(
-            std::fs::read(&priv_path)
-                .with_context(|| format!("Failed to read existing {}", priv_path.display()))?,
-        );
+        use std::io::Read;
+        validate_existing_volume_target(&priv_path, "private key")?;
+        let mut existing_file = std::fs::File::open(&priv_path)
+            .with_context(|| format!("Failed to open existing {}", priv_path.display()))?;
+        let meta = existing_file
+            .metadata()
+            .with_context(|| format!("Failed to stat existing {}", priv_path.display()))?;
+        if !meta.file_type().is_file() {
+            bail!(
+                "Refusing to back up non-regular private key '{}'",
+                priv_path.display()
+            );
+        }
+        const MAX_KEY_BACKUP_BYTES: u64 = 1024 * 1024;
+        if meta.len() > MAX_KEY_BACKUP_BYTES {
+            bail!(
+                "Existing private key '{}' exceeds maximum backup size ({} > {} bytes)",
+                priv_path.display(),
+                meta.len(),
+                MAX_KEY_BACKUP_BYTES
+            );
+        }
+        let mut existing_priv = Zeroizing::new(Vec::with_capacity(meta.len() as usize));
+        existing_file
+            .read_to_end(&mut existing_priv)
+            .with_context(|| format!("Failed to read existing {}", priv_path.display()))?;
+        drop(existing_file);
         Some(stage_file_atomic_no_follow(
             &priv_path,
             &existing_priv,
@@ -2766,7 +2824,12 @@ pub async fn keygen(
         Ok(tmp) => tmp,
         Err(err) => {
             if let Some(backup) = &priv_backup_tmp {
-                let _ = std::fs::remove_file(backup);
+                if let Err(rm_err) = std::fs::remove_file(backup) {
+                    warn!(
+                        "Failed to clean up temporary private key backup {}: {rm_err}",
+                        backup.display()
+                    );
+                }
             }
             return Err(err);
         }
@@ -2777,7 +2840,12 @@ pub async fn keygen(
             Err(err) => {
                 let _ = std::fs::remove_file(&priv_tmp);
                 if let Some(backup) = &priv_backup_tmp {
-                    let _ = std::fs::remove_file(backup);
+                    if let Err(rm_err) = std::fs::remove_file(backup) {
+                        warn!(
+                            "Failed to clean up temporary private key backup {}: {rm_err}",
+                            backup.display()
+                        );
+                    }
                 }
                 return Err(err);
             }
@@ -2785,20 +2853,38 @@ pub async fn keygen(
     if let Err(err) = commit_staged_file(&priv_tmp, &priv_path, "private key") {
         let _ = std::fs::remove_file(&pub_tmp);
         if let Some(backup) = &priv_backup_tmp {
-            let _ = std::fs::remove_file(backup);
+            if let Err(rm_err) = std::fs::remove_file(backup) {
+                warn!(
+                    "Failed to clean up temporary private key backup {}: {rm_err}",
+                    backup.display()
+                );
+            }
         }
         return Err(err);
     }
     if let Err(err) = commit_staged_file(&pub_tmp, &pub_path, "public key") {
         if let Some(backup) = priv_backup_tmp {
-            let _ = commit_staged_file(&backup, &priv_path, "private key backup");
-        } else {
-            let _ = std::fs::remove_file(&priv_path);
+            if let Err(restore_err) = restore_staged_backup(&backup, &priv_path, "private key") {
+                return Err(anyhow::anyhow!(
+                    "{err}; failed to restore original private key (backup preserved at '{}'): {restore_err}",
+                    backup.display()
+                ));
+            }
+        } else if let Err(rm_err) = std::fs::remove_file(&priv_path) {
+            warn!(
+                "Failed to remove partial private key {}: {rm_err}",
+                priv_path.display()
+            );
         }
         return Err(err);
     }
     if let Some(backup) = &priv_backup_tmp {
-        let _ = std::fs::remove_file(backup);
+        if let Err(rm_err) = std::fs::remove_file(backup) {
+            warn!(
+                "Failed to clean up temporary private key backup {}: {rm_err}",
+                backup.display()
+            );
+        }
     }
 
     println!(
@@ -3859,5 +3945,27 @@ mod tests {
             0,
             "failed create must clean up all created volumes after dropping writer"
         );
+    }
+
+    #[test]
+    fn r2_audit_restore_staged_backup_preserves_backup_on_failure() {
+        let temp_dir = TempDir::new().unwrap();
+        let backup = temp_dir.path().join(".id_era.era-tmp.backup");
+        let target_dir = temp_dir.path().join("id_era");
+        fs::write(&backup, b"ORIGINAL-PRIVATE-KEY").unwrap();
+        // Make target a directory so validate_existing_volume_target refuses to overwrite it.
+        fs::create_dir(&target_dir).unwrap();
+
+        let err = restore_staged_backup(&backup, &target_dir, "private key")
+            .expect_err("restoring over non-regular target must fail");
+        assert!(
+            err.to_string().contains("non-regular"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            backup.exists(),
+            "restore failure must preserve the backup file rather than deleting it"
+        );
+        assert_eq!(fs::read(&backup).unwrap(), b"ORIGINAL-PRIVATE-KEY");
     }
 }

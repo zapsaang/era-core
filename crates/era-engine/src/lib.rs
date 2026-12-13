@@ -79,8 +79,9 @@ pub use repack::{
     RepackStats,
 };
 pub use repair::{
-    repair_archive, repair_archive_matrix, repair_archive_with_passwords,
-    repair_archive_with_private_keys, repair_archive_with_providers, RepairOptions, RepairStats,
+    recover_interrupted_finalize_for_archive, repair_archive, repair_archive_matrix,
+    repair_archive_with_passwords, repair_archive_with_private_keys, repair_archive_with_providers,
+    RepairOptions, RepairStats,
 };
 pub use staged_output::{
     cleanup_staged_archive_files, commit_staged_archive_volumes, make_staged_archive_path,

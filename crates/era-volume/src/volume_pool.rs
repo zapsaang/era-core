@@ -367,6 +367,11 @@ impl<B: StorageBackend> VolumePool<B> {
         for (target, snap) in journal.snapshots.iter().rev() {
             if backend.exists(snap).await {
                 backend.rename_replace(snap, target).await?;
+                if backend.exists(snap).await {
+                    // POSIX `rename` is a no-op when `snap` and `target` still hardlink
+                    // the same un-overwritten inode; remove the redundant snapshot link.
+                    backend.delete(snap).await?;
+                }
             }
         }
         for (target, staged) in &journal.new_entries {
@@ -379,7 +384,7 @@ impl<B: StorageBackend> VolumePool<B> {
         }
         for (_, staged) in &journal.existing_entries {
             if backend.exists(staged).await {
-                let _ = backend.delete(staged).await;
+                backend.delete(staged).await?;
             }
         }
         if backend.exists(&journal_path).await {
@@ -882,6 +887,9 @@ impl<B: StorageBackend> VolumePool<B> {
             pool: &'a mut VolumePool<B>,
             old_writers: Vec<VolumeWriter<B::Writer>>,
             old_sequences: Vec<u16>,
+            // `new_writers` is declared before `created_files` so Drop closes OS handles first.
+            new_writers: Vec<VolumeWriter<B::Writer>>,
+            created_files: Vec<PathBuf>,
             newly_retired: Vec<(u16, RetiredVolumeState)>,
             newly_sized: Vec<(u16, u64)>,
             committed: bool,
@@ -890,6 +898,10 @@ impl<B: StorageBackend> VolumePool<B> {
         impl<B: StorageBackend> Drop for RotateRollbackGuard<'_, B> {
             fn drop(&mut self) {
                 if !self.committed {
+                    self.new_writers.clear();
+                    for path in self.created_files.drain(..) {
+                        self.pool.backend.remove_sync_on_drop(&path);
+                    }
                     self.pool
                         .retired_volumes
                         .extend(std::mem::take(&mut self.newly_retired));
@@ -909,6 +921,8 @@ impl<B: StorageBackend> VolumePool<B> {
             pool: self,
             old_writers,
             old_sequences,
+            new_writers,
+            created_files,
             newly_retired: Vec::with_capacity(volume_count),
             newly_sized: Vec::with_capacity(volume_count),
             committed: false,
@@ -918,22 +932,13 @@ impl<B: StorageBackend> VolumePool<B> {
             let seq = rot_guard.old_sequences.remove(0);
             let old_writer = rot_guard.old_writers.remove(0);
             let size = old_writer.current_size();
-            match old_writer.close_for_later_finalize().await {
-                Ok(retired) => {
-                    rot_guard.newly_sized.push((seq, size));
-                    rot_guard.newly_retired.push((seq, retired));
-                }
-                Err(err) => {
-                    drop(rot_guard);
-                    drop(new_writers);
-                    for path in created_files {
-                        let _ = self.backend.delete(&path).await;
-                    }
-                    return Err(err);
-                }
-            }
+            let retired = old_writer.close_for_later_finalize().await?;
+            rot_guard.newly_sized.push((seq, size));
+            rot_guard.newly_retired.push((seq, retired));
         }
 
+        let new_writers = std::mem::take(&mut rot_guard.new_writers);
+        rot_guard.created_files.clear();
         let newly_retired = std::mem::take(&mut rot_guard.newly_retired);
         let newly_sized = std::mem::take(&mut rot_guard.newly_sized);
         rot_guard.committed = true;
@@ -1954,17 +1959,28 @@ impl<B: StorageBackend> VolumePool<B> {
                 if !existing_entries.is_empty()
                     && (!new_entries.is_empty() || existing_entries.len() > 1)
                 {
+                    if self.backend.exists(&journal_path).await {
+                        return Err(EraError::Io(std::io::Error::new(
+                            std::io::ErrorKind::AlreadyExists,
+                            format!(
+                                "unrecovered finalize journal already exists: {}",
+                                journal_path.display()
+                            ),
+                        )));
+                    }
                     let journal = FinalizeJournal {
                         snapshots: guard.snapshots.clone(),
                         new_entries: new_entries.clone(),
                         existing_entries: existing_entries.clone(),
                     };
                     let encoded = journal.encode()?;
-                    let mut jw = self.backend.create_exclusive(&journal_path).await?;
-                    guard.journal_path = Some(journal_path.clone());
+                    // Stage + sync the journal via `create_staged_replace` so a crash before
+                    // `close()` cannot publish a 0-byte or truncated live journal file.
+                    let mut jw = self.backend.create_staged_replace(&journal_path).await?;
                     jw.append(&encoded).await?;
                     jw.sync().await?;
                     jw.close().await?;
+                    guard.journal_path = Some(journal_path.clone());
                 }
 
                 for (target, staged) in &new_entries {
@@ -3448,5 +3464,132 @@ mod tests {
             let read_back = reader.read_block(loc).await.unwrap();
             assert_eq!(read_back.data.len(), 42_000);
         }
+    }
+
+    #[tokio::test]
+    async fn r2_audit_rotate_volumes_cancellation_cleans_created_new_volumes() {
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::task::{Context, Poll, Waker};
+
+        struct YieldOnceBeforeCloseWriter {
+            inner: <LocalStorageBackend as StorageBackend>::Writer,
+            yielded: Arc<AtomicBool>,
+        }
+
+        #[async_trait::async_trait]
+        impl StorageWriter for YieldOnceBeforeCloseWriter {
+            async fn append(&mut self, data: &[u8]) -> Result<u64> {
+                self.inner.append(data).await
+            }
+            async fn write_at(&mut self, offset: u64, data: &[u8]) -> Result<()> {
+                self.inner.write_at(offset, data).await
+            }
+            async fn truncate(&mut self, size: u64) -> Result<()> {
+                self.inner.truncate(size).await
+            }
+            async fn sync(&mut self) -> Result<()> {
+                self.inner.sync().await
+            }
+            async fn close(self) -> Result<()> {
+                self.inner.close().await
+            }
+            async fn close_without_commit(self) -> Result<Option<PathBuf>> {
+                if !self.yielded.swap(true, Ordering::SeqCst) {
+                    std::future::pending::<()>().await;
+                }
+                self.inner.close_without_commit().await
+            }
+            fn current_size(&self) -> u64 {
+                self.inner.current_size()
+            }
+        }
+
+        #[derive(Clone)]
+        struct CancelingCloseBackend {
+            inner: LocalStorageBackend,
+            yielded: Arc<AtomicBool>,
+        }
+
+        #[async_trait::async_trait]
+        impl StorageBackend for CancelingCloseBackend {
+            type Writer = YieldOnceBeforeCloseWriter;
+            type Reader = <LocalStorageBackend as StorageBackend>::Reader;
+
+            async fn create(&self, path: &Path) -> Result<Self::Writer> {
+                Ok(YieldOnceBeforeCloseWriter {
+                    inner: self.inner.create(path).await?,
+                    yielded: Arc::clone(&self.yielded),
+                })
+            }
+            async fn create_exclusive(&self, path: &Path) -> Result<Self::Writer> {
+                Ok(YieldOnceBeforeCloseWriter {
+                    inner: self.inner.create_exclusive(path).await?,
+                    yielded: Arc::clone(&self.yielded),
+                })
+            }
+            async fn rename_replace(&self, from: &Path, to: &Path) -> Result<()> {
+                self.inner.rename_replace(from, to).await
+            }
+            async fn create_staged_replace(&self, target: &Path) -> Result<Self::Writer> {
+                Ok(YieldOnceBeforeCloseWriter {
+                    inner: self.inner.create_staged_replace(target).await?,
+                    yielded: Arc::clone(&self.yielded),
+                })
+            }
+            async fn open_append(&self, path: &Path) -> Result<Self::Writer> {
+                Ok(YieldOnceBeforeCloseWriter {
+                    inner: self.inner.open_append(path).await?,
+                    yielded: Arc::clone(&self.yielded),
+                })
+            }
+            async fn open_read(&self, path: &Path) -> Result<Self::Reader> {
+                self.inner.open_read(path).await
+            }
+            async fn exists(&self, path: &Path) -> bool {
+                self.inner.exists(path).await
+            }
+            async fn delete(&self, path: &Path) -> Result<()> {
+                self.inner.delete(path).await
+            }
+            async fn stat(&self, path: &Path) -> Result<era_storage::StorageMetadata> {
+                self.inner.stat(path).await
+            }
+            async fn snapshot_for_rollback(&self, src: &Path, dst: &Path) -> Result<()> {
+                self.inner.snapshot_for_rollback(src, dst).await
+            }
+            fn remove_sync_on_drop(&self, path: &Path) {
+                self.inner.remove_sync_on_drop(path);
+            }
+        }
+
+        let temp_dir = TempDir::new().unwrap();
+        let backend = CancelingCloseBackend {
+            inner: LocalStorageBackend::new(temp_dir.path()),
+            yielded: Arc::new(AtomicBool::new(false)),
+        };
+        let base_path = temp_dir.path().join("cancel_rot.era");
+        let config = VolumePoolConfig::new(&base_path, 1);
+        let mut pool = VolumePool::create(backend.clone(), config, create_test_header())
+            .await
+            .unwrap();
+
+        {
+            let fut = pool.rotate_volumes();
+            let mut fut = std::pin::pin!(fut);
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(
+                matches!(Pin::as_mut(&mut fut).poll(&mut cx), Poll::Pending),
+                "close_without_commit is pending on first poll"
+            );
+            // Drop `fut` immediately to simulate Tokio task cancellation mid-rotation.
+        }
+
+        assert!(
+            !temp_dir.path().join("cancel_rot.era.001").exists(),
+            "canceling rotate_volumes must clean up newly created target volume `.001`"
+        );
     }
 }
