@@ -6,11 +6,11 @@ Orchestration layer for archive create/extract/verify/repair/repack. This file o
 
 | File | Lines | Purpose |
 |------|------:|---------|
-| `lib.rs` | 96 | Crate facade. Re-exports archive APIs, iterators, checkpoint types, recovery, repair, and repack entrypoints. |
-| `writer.rs` | 4349 | Archive creation (+ `writer/build.rs` 1318 LOC + `writer/checkpoint_append.rs` 500 LOC). MK generation, auth modes, VK wrapping, CDC→pack→encode→encrypt→volume. Append + create state machine. |
-| `reader.rs` | 5131 | Archive extraction (+ `reader/catalog_repair.rs` 749 LOC). Multi-volume discovery, VK unwrap, per-block HKDF key derivation, index/catalog replica repair, chunk reassembly. |
+| `lib.rs` | 97 | Crate facade. Re-exports archive APIs, iterators, checkpoint types, recovery, repair, and repack entrypoints. |
+| `writer.rs` | 4349 | Archive creation (+ `writer/build.rs` 1323 LOC + `writer/checkpoint_append.rs` 500 LOC). MK generation, auth modes, VK wrapping, CDC→pack→encode→encrypt→volume. Append + create state machine. |
+| `reader.rs` | 5126 | Archive extraction (+ `reader/catalog_repair.rs` 749 LOC). Multi-volume discovery, VK unwrap, per-block HKDF key derivation, index/catalog replica repair, chunk reassembly. |
 | `block_iter.rs` | 2378 | 5 iterator types (`StandardBlockIterator`, `ErasureBlockIterator`, `SessionBlockIterator`, `MultiVolumeSessionBlockIterator`, `SessionErasureBlockIterator`; + `multi_volume_session_tests.rs` 187 LOC). |
-| `repair.rs` | 3070 | RS-based shard recovery. Scans volumes for CRC/header failures, reconstructs via Reed-Solomon, applies O_NOFOLLOW repairs on blocking pool. |
+| `repair.rs` | 3148 | RS-based shard recovery. Scans volumes for CRC/header failures, reconstructs via Reed-Solomon, applies O_NOFOLLOW repairs on blocking pool. |
 | `checkpoint.rs` | 2443 | WAL-based binary checkpoints. V2.2+ stores as multi-chunk typed blocks in-volume. `commit()`, `sync()`, `save()`, `with_hmac_key()`, `load_or_create()`, `load_or_create_with_key()` DEPRECATED in favor of `new()` + `commit_to_volume()`. |
 | `recovery.rs` | 1109 | Crash recovery: checkpoint detection, in-progress file tracking, resume logic. |
 | `write_pipeline.rs` | 784 | Pipeline orchestration: encryption→erasure buffering→volume→index stages. |

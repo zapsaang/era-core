@@ -1,10 +1,10 @@
 # ERA-CORE KNOWLEDGE BASE
 
-**Generated:** 2026-12-08
-**Commit:** e71798c
+**Generated:** 2026-12-13
+**Commit:** 2ee3568
 **Branch:** feat_fly
 
-Post-quantum encrypted archival storage engine in Rust. 3-layer envelope encryption, FastCDC chunking, Reed-Solomon erasure coding, Shamir's secret sharing. 163.7k LOC (71.8k src + 89.2k tests + 2.7k benches/examples), 287 .rs files, 10 workspace members.
+Post-quantum encrypted archival storage engine in Rust. 3-layer envelope encryption, FastCDC chunking, Reed-Solomon erasure coding, Shamir's secret sharing. 164.7k LOC (72.5k src + 89.3k tests + 2.8k benches/examples), 287 .rs files, 10 workspace members.
 
 ## STRUCTURE
 

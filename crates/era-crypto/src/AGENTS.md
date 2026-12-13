@@ -7,14 +7,14 @@ Security primitives — all cryptographic operations and secure memory for the 3
 | File | Lines | Purpose |
 |------|-------|---------|
 | `lib.rs` | 70 | Crate facade. Re-exports AEAD, KDF, certificate, hybrid KEM, PEM support, secure-memory, timestamp, and key-session entrypoints. |
-| `key_session.rs` | 811 | `KeySession`: MK/IK/VK envelope state. HKDF derivation, VK wrap/unwrap, per-block key derivation, Shamir split/reconstruct. IK never persisted. |
+| `key_session.rs` | 834 | `KeySession`: MK/IK/VK envelope state. HKDF derivation, VK wrap/unwrap, per-block key derivation, Shamir split/reconstruct. IK never persisted. |
 | `aead.rs` | 668 | `AeadCipher` XChaCha20-Poly1305. Nonces are derived deterministically (BLAKE3 `ERA-NONCE-V2` over nonce_context/block_id/volume_index); `nonce_context` MUST be unique per archive — hard rule. |
 | `aead_context.rs` | 465 | Context-bound AEAD: AAD = archive_id ‖ epoch_id ‖ block_type ‖ volume_index ‖ block_id. |
 | `certificate.rs` | 766 | Legacy X25519 certificate key exchange. PEM I/O, key encapsulation/decapsulation, timestamp validation. |
 | `hybrid_kem.rs` | 588 | Hybrid KEM encapsulation/decapsulation combining X25519 and pure-Rust FIPS 203 `ML-KEM-768` (`fips203 0.5`). |
 | `hybrid_certificate.rs` | 246 | Post-quantum hybrid certificate (X25519 + ML-KEM-768) with PEM I/O, reusing `hybrid_kem`. |
 | `pem_support.rs` | 1187 | PEM loading/export for X25519 and hybrid keypairs. |
-| `secure_memory.rs` | 971 | `SecureBuffer<N>`: mlock + Zeroize on Drop. Page-level refcounted mlock, core dump prevention (prctl/ptrace). ONLY unsafe site in workspace src. |
+| `secure_memory.rs` | 971 | `SecureBuffer<N>`: mlock + Zeroize on Drop. Page-level refcounted mlock, core dump prevention (prctl/ptrace). Primary crypto unsafe site (paired with `era-storage/src/local.rs` `libc::linkat`). |
 | `kdf.rs` | 383 | HKDF derivation and Argon2id password → MK. Configurable memory/time cost. |
 | `key.rs` | 119 | Key type definitions and conversions. |
 | `hash.rs` | 98 | BLAKE3 content hashing, 256-bit output. |

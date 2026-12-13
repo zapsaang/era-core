@@ -13,7 +13,7 @@
 
 ## Adversarial Waves
 
-- `adversarial_audit_v1.rs` through `adversarial_audit_v9.rs` — successive adversarial baselines retained for regression lock-in (v5: state machine integrity, resume provenance; v9: splicing/corruption end-to-end; v2: skeptical baseline 53 cases)
+- `adversarial_audit_v1, v2, v3, v5, v9.rs` — successive adversarial baselines retained for regression lock-in (workspace-global numbering; v4, v6, v7, v8 live in `crates/era-index/tests/`; v5: state machine integrity, resume provenance; v9: splicing/corruption end-to-end; v2: skeptical baseline 5 cases)
 - `adversarial_e2e.rs`, `adversarial_resilience_tests.rs`, `aead_resilience_tests.rs`, `v81_adversarial_resilience.rs` — mixed corruption, random bit-flips, AEAD recovery, V8.1 format corruption
 
 ## Matrix Cluster
@@ -31,7 +31,7 @@
 ## Round 1, Round 2 & Hygiene Gates
 
 - `r1_checkpoint_recovery_tests.rs` (482), `r1_write_pipeline_tests.rs` (581), `r1_extraction_security_tests.rs` (432), `r1_read_verify_repair_tests.rs` (708) — Round 1 write/resume/extraction/commitment/repair security regression suites
-- `r2_differential_fixes_tests.rs` (444), `r2_debt_remediation_tests.rs` (327) — Round 2 append/resume nonce isolation, multi-checkpoint resume, corrupt shard header repair, multi-volume non-EC append, bounded Redb cache, KDF offloading
+- `r2_differential_fixes_tests.rs` (444), `r2_debt_remediation_tests.rs` (477) — Round 2 append/resume nonce isolation, multi-checkpoint resume, corrupt shard header repair, multi-volume non-EC append, bounded Redb cache, KDF offloading, Phase-2 finalize journal recovery
 - `r4_extraction_security_tests.rs`, `r4_manifest_and_index_repair_tests.rs`, `r4_read_verify_repair_tests.rs`, `r4_repack_security_tests.rs`, `r4_write_checkpoint_recovery_tests.rs` — Round 4/5 security and atomic recovery regression suites
 - `hygiene_guards_test.rs` (1798) — CI/fuzz/README PQ invariants, whole-workspace zero constant-true assertions, zero source-grep/suppression allows, zero production `thread_rng` and `dead_code`/`unused*`/`warnings`/`clippy::all` suppression
 
